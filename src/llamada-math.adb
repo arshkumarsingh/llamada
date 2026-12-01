@@ -2,6 +2,15 @@ with Ada.Numerics.Generic_Elementary_Functions;
 
 package body Llamada.Math is
 
+   --  These wrap libm, and IEEE special values are legitimate results:
+   --  exp (88.75) is +infinity in C, and Sigmoid relies on it.  Development
+   --  builds check float validity (-gnatVa), which treats infinity as
+   --  invalid data and raises, so the checks are off in this package.
+   --  Callers keep them: a NaN or infinity that comes out of here into a
+   --  kernel still raises there, which is why Sigmoid lives here and not
+   --  inline in SwiGLU.
+   pragma Validity_Checks (Off);
+
    package Elementary is new Ada.Numerics.Generic_Elementary_Functions (Real);
 
    --  IEEE 754 requires square root to be correctly rounded, so this has
@@ -23,5 +32,7 @@ package body Llamada.Math is
    function Cos (X : Real) return Real is (C_Cos (X));
 
    function Sin (X : Real) return Real is (Elementary.Sin (X));
+
+   function Sigmoid (X : Real) return Real is (1.0 / (1.0 + Exp (-X)));
 
 end Llamada.Math;

@@ -9,4 +9,10 @@ package Llamada.Math is
    function Cos (X : Real) return Real with Inline;
    function Sin (X : Real) return Real with Inline;
 
+   --  The logistic sigmoid 1 / (1 + exp (-X)), computed exactly as the
+   --  sub-expression in run.c's SwiGLU.  For X below about -88.72,
+   --  exp (-X) is +infinity and the result is 0.0, as in C; the infinity
+   --  stays inside this package (see the body).
+   function Sigmoid (X : Real) return Real with Inline;
+
 end Llamada.Math;

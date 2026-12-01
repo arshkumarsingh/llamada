@@ -109,4 +109,80 @@ package body Llamada.Kernels is
       end loop;
    end Rope;
 
+   procedure Attention
+     (Xb          : out Vector;
+      Att         : in out Vector;
+      Q           : Vector;
+      Key_Cache   : Matrix;
+      Value_Cache : Matrix;
+      Pos         : Natural;
+      Head_Size   : Positive)
+   is
+      Seq_Len  : constant Positive := Key_Cache'Length (1);
+      N_Heads  : constant Positive := Q'Length / Head_Size;
+      KV_Heads : constant Positive := Key_Cache'Length (2) / Head_Size;
+      KV_Mul   : constant Positive := N_Heads / KV_Heads;
+      --  run.c divides by sqrtf (head_size), the int converted to float.
+      Root     : constant Real := Math.Sqrt (Real (Head_Size));
+      K_Row    : constant Natural := Key_Cache'First (1);
+      K_Col    : constant Natural := Key_Cache'First (2);
+      V_Row    : constant Natural := Value_Cache'First (1);
+      V_Col    : constant Natural := Value_Cache'First (2);
+   begin
+      for H in 0 .. N_Heads - 1 loop
+         declare
+            Q_Base  : constant Natural := Q'First + H * Head_Size;
+            X_Base  : constant Natural := Xb'First + H * Head_Size;
+            --  Which key/value head this query head reads: h / kv_mul.
+            KV_Base : constant Natural := (H / KV_Mul) * Head_Size;
+            Scores  : Vector renames
+              Att (Att'First + H * Seq_Len .. Att'First + H * Seq_Len + Pos);
+         begin
+            for T in 0 .. Pos loop
+               declare
+                  Score : Real := 0.0;
+               begin
+                  for I in 0 .. Head_Size - 1 loop
+                     Score := Score
+                       + Q (Q_Base + I)
+                         * Key_Cache (K_Row + T, K_Col + KV_Base + I);
+                  end loop;
+                  Scores (Scores'First + T) := Score / Root;
+               end;
+            end loop;
+
+            Softmax (Scores);
+
+            for I in 0 .. Head_Size - 1 loop
+               Xb (X_Base + I) := 0.0;
+            end loop;
+            for T in 0 .. Pos loop
+               declare
+                  A : constant Real := Scores (Scores'First + T);
+               begin
+                  for I in 0 .. Head_Size - 1 loop
+                     Xb (X_Base + I) := Xb (X_Base + I)
+                       + A * Value_Cache (V_Row + T, V_Col + KV_Base + I);
+                  end loop;
+               end;
+            end loop;
+         end;
+      end loop;
+   end Attention;
+
+   procedure SwiGLU (Hb : in out Vector; Hb2 : Vector) is
+   begin
+      for K in 0 .. Hb'Length - 1 loop
+         declare
+            Val : Real := Hb (Hb'First + K);
+         begin
+            --  val *= (1.0f / (1.0f + expf(-val))): the parenthesised
+            --  sigmoid first, then the multiply, so the rounding matches.
+            Val := Val * Math.Sigmoid (Val);
+            Val := Val * Hb2 (Hb2'First + K);
+            Hb (Hb'First + K) := Val;
+         end;
+      end loop;
+   end SwiGLU;
+
 end Llamada.Kernels;

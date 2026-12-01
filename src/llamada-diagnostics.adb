@@ -8,6 +8,12 @@ with Llamada.Math;
 
 package body Llamada.Diagnostics is
 
+   --  A bit dump must print any bit pattern, infinities and NaNs included:
+   --  that is how a bad value gets seen.  Development builds' float
+   --  validity checks (-gnatVa) would raise on reading one instead, so they
+   --  are off in this harness.  The kernels it exercises keep theirs.
+   pragma Validity_Checks (Off);
+
    use Ada.Text_IO;
    use Interfaces;
    use Llamada.Kernels;
@@ -225,6 +231,28 @@ package body Llamada.Diagnostics is
          Put_Vector ("exp", R.all);
       end;
 
+      --  exp over [80, 128) in steps of 1/16, across the overflow to
+      --  infinity at about 88.72, where SwiGLU's exp (-x) can land.
+      declare
+         R : constant Vector_Access := new Vector (0 .. 767);
+      begin
+         for K in R'Range loop
+            R (K) := Llamada.Math.Exp (Real (1280 + K) / 16.0);
+         end loop;
+         Put_Vector ("exp_edge", R.all);
+      end;
+
+      --  Sigmoid over [-128, 128) in steps of 1/4, through the overflow
+      --  of exp (-x) below about -88.72 (C: 1.0f / (1.0f + expf(-x))).
+      declare
+         R : constant Vector_Access := new Vector (0 .. 1023);
+      begin
+         for K in R'Range loop
+            R (K) := Llamada.Math.Sigmoid (Real (K - 512) / 4.0);
+         end loop;
+         Put_Vector ("sigmoid", R.all);
+      end;
+
       --  pow as RoPE uses it, 10000 ** (hd / hs), for head sizes 32, 48,
       --  64 and 128 (the stories15M/42M/110M family and larger).
       declare
@@ -285,7 +313,28 @@ package body Llamada.Diagnostics is
       Logits  : constant Vector_Access := new Vector (0 .. C.Vocab_Size - 1);
       Big_X   : constant Vector_Access := new Vector (0 .. D + 9);
       Big_Out : constant Vector_Access := new Vector (0 .. D + 11);
+      Hb2     : constant Vector_Access := new Vector (0 .. C.Hidden_Dim - 1);
+
+      Seq     : constant Positive := C.Seq_Len;
+      HS      : constant Positive := Head_Size (C);
+      Keys    : constant Matrix_Access :=
+        new Matrix (0 .. Seq - 1, 0 .. KV_Dim (C) - 1);
+      Values  : constant Matrix_Access :=
+        new Matrix (0 .. Seq - 1, 0 .. KV_Dim (C) - 1);
+      Att     : constant Vector_Access :=
+        new Vector (0 .. C.N_Heads * Seq - 1);
    begin
+      --  Key and value caches from embedding rows: keys from row 100 + t
+      --  times 16 (exact), values from row 1000 + t.
+      for T in 0 .. Seq - 1 loop
+         for K in 0 .. KV_Dim (C) - 1 loop
+            Keys (T, K) :=
+              W.Token_Embedding ((100 + T) mod C.Vocab_Size, K) * 16.0;
+            Values (T, K) :=
+              W.Token_Embedding ((1000 + T) mod C.Vocab_Size, K);
+         end loop;
+      end loop;
+
       for Token of Natural_List'(1, C.Vocab_Size - 1) loop
          declare
             Tag : constant String := "tok" & Img (Token) & ".";
@@ -377,6 +426,28 @@ package body Llamada.Diagnostics is
             Put_Vector (Tag & "slice_rope_q.p2", Big_X (5 .. 4 + D));
             Put_Vector
               (Tag & "slice_rope_k.p2", Big_Out (7 .. 6 + KV_Dim (C)));
+
+            --  Attention at several positions, Q the row times 16.  Prints
+            --  the output and each head's softmaxed weights.
+            for K in X'Range loop
+               Q (K) := X (K) * 16.0;
+            end loop;
+            for Pos of Natural_List'(0, 1, 7, Seq - 1) loop
+               Attention
+                 (Xb.all, Att.all, Q.all, Keys.all, Values.all, Pos, HS);
+               Put_Vector (Tag & "attn_out.p" & Img (Pos), Xb.all);
+               for H in 0 .. C.N_Heads - 1 loop
+                  Put_Vector
+                    (Tag & "attn_w.p" & Img (Pos) & ".h" & Img (H),
+                     Att (H * Seq .. H * Seq + Pos));
+               end loop;
+            end loop;
+
+            --  SwiGLU chained as in forward: gate W1 x, up W3 x.
+            Matmul (Hb.all, X.all, LW.W1.all);
+            Matmul (Hb2.all, X.all, LW.W3.all);
+            SwiGLU (Hb.all, Hb2.all);
+            Put_Vector (Tag & "chain_swiglu", Hb.all);
          end;
       end loop;
 
@@ -411,6 +482,106 @@ package body Llamada.Diagnostics is
             Put_Vector ("rope_mqa_k.p7", K2.all);
          end;
       end if;
+
+      --  SwiGLU fed from the weights: gate is W2 row 0 times 256 (exact,
+      --  about +-25), up is W2 row 1.
+      for K in Hb'Range loop
+         Hb (K) := LW.W2 (0, K) * 256.0;
+         Hb2 (K) := LW.W2 (1, K);
+      end loop;
+      SwiGLU (Hb.all, Hb2.all);
+      Put_Vector ("swiglu", Hb.all);
+
+      --  The same SwiGLU on slices away from index 0; must equal swiglu.
+      declare
+         H     : constant Positive := C.Hidden_Dim;
+         Gate  : constant Vector_Access := new Vector (0 .. H + 9);
+         Up    : constant Vector_Access := new Vector (0 .. H + 9);
+      begin
+         for K in 0 .. H - 1 loop
+            Gate (5 + K) := LW.W2 (0, K) * 256.0;
+            Up (3 + K) := LW.W2 (1, K);
+         end loop;
+         SwiGLU (Gate (5 .. 4 + H), Up (3 .. 2 + H));
+         Put_Vector ("slice_swiglu", Gate (5 .. 4 + H));
+      end;
+
+      --  SwiGLU over [-128, 128) in steps of 1/4 with up = 1, so the
+      --  output is silu itself.  Below about -88.72, exp (-x) overflows to
+      --  infinity and C's result becomes x * (1 / (1 + inf)) = -0.0.
+      declare
+         Gate : constant Vector_Access := new Vector (0 .. 1023);
+         Up   : constant Vector_Access := new Vector (0 .. 1023);
+      begin
+         for K in Gate'Range loop
+            Gate (K) := Real (K - 512) / 4.0;
+            Up (K) := 1.0;
+         end loop;
+         SwiGLU (Gate.all, Up.all);
+         Put_Vector ("swiglu_grid", Gate.all);
+      end;
+
+      --  Grouped-query attention: two key/value heads shared by all query
+      --  heads (columns 0 .. 2 * HS - 1 of the caches above).
+      if C.N_Heads mod 2 = 0 then
+         declare
+            Keys2   : constant Matrix_Access :=
+              new Matrix (0 .. Seq - 1, 0 .. 2 * HS - 1);
+            Values2 : constant Matrix_Access :=
+              new Matrix (0 .. Seq - 1, 0 .. 2 * HS - 1);
+         begin
+            for T in 0 .. Seq - 1 loop
+               for K in 0 .. 2 * HS - 1 loop
+                  Keys2 (T, K) := Keys (T, K);
+                  Values2 (T, K) := Values (T, K);
+               end loop;
+            end loop;
+            for K in X'Range loop
+               Q (K) := X (K) * 16.0;
+            end loop;
+            Attention
+              (Xb.all, Att.all, Q.all, Keys2.all, Values2.all, 7, HS);
+            Put_Vector ("attn_gqa_out.p7", Xb.all);
+            for H in 0 .. C.N_Heads - 1 loop
+               Put_Vector
+                 ("attn_gqa_w.p7.h" & Img (H), Att (H * Seq .. H * Seq + 7));
+            end loop;
+         end;
+      end if;
+
+      --  Attention at position 7 with every array away from index 0: Q
+      --  and Xb as slices, Att inside a larger buffer, and caches whose
+      --  rows and columns start at 2 and 3.  Must equal attn_out.p7 and
+      --  attn_w.p7.h* for the last token.
+      declare
+         KV       : constant Positive := KV_Dim (C);
+         Keys3    : constant Matrix_Access :=
+           new Matrix (2 .. Seq + 1, 3 .. KV + 2);
+         Values3  : constant Matrix_Access :=
+           new Matrix (2 .. Seq + 1, 3 .. KV + 2);
+         Big_Att  : constant Vector_Access :=
+           new Vector (0 .. C.N_Heads * Seq + 3);
+         Att_Span : constant Natural := C.N_Heads * Seq;
+      begin
+         for T in 0 .. Seq - 1 loop
+            for K in 0 .. KV - 1 loop
+               Keys3 (2 + T, 3 + K) := Keys (T, K);
+               Values3 (2 + T, 3 + K) := Values (T, K);
+            end loop;
+         end loop;
+         for K in X'Range loop
+            Big_X (5 + K) := X (K) * 16.0;
+         end loop;
+         Attention
+           (Big_Out (7 .. 6 + D), Big_Att (2 .. 1 + Att_Span),
+            Big_X (5 .. 4 + D), Keys3.all, Values3.all, 7, HS);
+         Put_Vector ("slice_attn_out.p7", Big_Out (7 .. 6 + D));
+         for H in 0 .. C.N_Heads - 1 loop
+            Put_Vector
+              ("slice_attn_w.p7.h" & Img (H),
+               Big_Att (2 + H * Seq .. 2 + H * Seq + 7));
+         end loop;
+      end;
    end Dump_Kernels;
 
 end Llamada.Diagnostics;

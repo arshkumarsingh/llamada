@@ -30,11 +30,13 @@ it, then stop for the user's review before starting the next.
   it with libm bit for bit, with inputs fine enough to hit edge regions.
   If `Ada.Numerics` differs, import the C function there. So far `Cos` is
   imported (GNAT returns 1.0 below |x| ~3.45e-4); `Sqrt`, `Exp` (tested on
-  [-32, 32) only), `**` and `Sin` match through `Ada.Numerics`.
-- Overflow differs from C: an `Exp` result of infinity raises
-  `Constraint_Error` in development builds (`-gnatVa` validity checks),
-  where C carries the infinity on. SwiGLU's `expf(-val)` can overflow for
-  `val < -88.7`; test that case on both sides and in both profiles.
+  [-32, 32) and [80, 128)), `**` and `Sin` match through `Ada.Numerics`.
+- Infinities: development builds (`-gnatVa`) raise when an infinity
+  crosses a function boundary; C carries it on. `Llamada.Math` and
+  `Llamada.Diagnostics` have `pragma Validity_Checks (Off)`; kernels must
+  not. When a C expression relies on an intermediate infinity (SwiGLU's
+  sigmoid), move that whole sub-expression into `Llamada.Math` with the
+  same operations, so only a finite value reaches the kernel.
 - When `run.c` does something inline in `forward()` (RoPE, attention,
   SwiGLU), `ref_dump.c` lifts those lines verbatim into a function, with
   a comment naming the run.c line numbers. Change only variable plumbing.

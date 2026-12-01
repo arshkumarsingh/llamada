@@ -118,6 +118,17 @@ static void dump_math(Transformer *t) {
     for (int k = 0; k < 4096; k++) r[k] = expf((float)(k - 2048) / 64.0f);
     vec("exp", r, 4096);
 
+    /* exp over [80, 128) in steps of 1/16, across the overflow at ~88.72 */
+    for (int k = 0; k < 768; k++) r[k] = expf((float)(1280 + k) / 16.0f);
+    vec("exp_edge", r, 768);
+
+    /* sigmoid as SwiGLU computes it, over [-128, 128) in steps of 1/4 */
+    for (int k = 0; k < 1024; k++) {
+        float x = (float)(k - 512) / 4.0f;
+        r[k] = 1.0f / (1.0f + expf(-x));
+    }
+    vec("sigmoid", r, 1024);
+
     /* pow as RoPE uses it, 10000 ** (hd / hs), head sizes 32, 48, 64, 128 */
     int sizes[4] = {32, 48, 64, 128}, n = 0;
     for (int s = 0; s < 4; s++)
@@ -165,6 +176,69 @@ static void rope(float *q, float *k, int pos, int dim, int kv_dim, int head_size
     }
 }
 
+/* Multihead attention exactly as forward() does it inline (run.c lines
+ * 281-319), lifted into a function: s->q, s->att, s->xb, s->key_cache and
+ * s->value_cache became parameters, and so did p->n_heads, p->seq_len and
+ * forward()'s convenience variables. */
+static void attention(float *s_q, float *s_att, float *s_xb,
+                      float *key_cache, float *value_cache, int pos,
+                      int n_heads, int seq_len, int kv_dim, int kv_mul,
+                      int head_size, int loff) {
+        // multihead attention. iterate over all heads
+        int h;
+        #pragma omp parallel for private(h)
+        for (h = 0; h < n_heads; h++) {
+            // get the query vector for this head
+            float* q = s_q + h * head_size;
+            // attention scores for this head
+            float* att = s_att + h * seq_len;
+            // iterate over all timesteps, including the current one
+            for (int t = 0; t <= pos; t++) {
+                // get the key vector for this head and at this timestep
+                float* k = key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+                // calculate the attention score as the dot product of q and k
+                float score = 0.0f;
+                for (int i = 0; i < head_size; i++) {
+                    score += q[i] * k[i];
+                }
+                score /= sqrtf(head_size);
+                // save the score to the attention buffer
+                att[t] = score;
+            }
+
+            // softmax the scores to get attention weights, from 0..pos inclusively
+            softmax(att, pos + 1);
+
+            // weighted sum of the values, store back into xb
+            float* xb = s_xb + h * head_size;
+            memset(xb, 0, head_size * sizeof(float));
+            for (int t = 0; t <= pos; t++) {
+                // get the value vector for this head and at this timestep
+                float* v = value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+                // get the attention weight for this timestep
+                float a = att[t];
+                // accumulate the weighted value into xb
+                for (int i = 0; i < head_size; i++) {
+                    xb[i] += a * v[i];
+                }
+            }
+        }
+}
+
+/* SwiGLU exactly as forward() does it inline (run.c lines 337-345),
+ * lifted into a function: s->hb and s->hb2 became parameters. */
+static void swiglu(float *s_hb, float *s_hb2, int hidden_dim) {
+        // SwiGLU non-linearity
+        for (int i = 0; i < hidden_dim; i++) {
+            float val = s_hb[i];
+            // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
+            val *= (1.0f / (1.0f + expf(-val)));
+            // elementwise multiply with w3(x)
+            val *= s_hb2[i];
+            s_hb[i] = val;
+        }
+}
+
 static void dump_kernels(Transformer *t) {
     Config *p = &t->config;
     TransformerWeights *w = &t->weights;
@@ -183,8 +257,26 @@ static void dump_kernels(Transformer *t) {
     float *logits = calloc(p->vocab_size, sizeof(float));
     float *big_x = calloc(dim + 10, sizeof(float));
     float *big_out = calloc(dim + 12, sizeof(float));
+    float *hb2 = calloc(hidden_dim, sizeof(float));
     int tokens[2] = {1, p->vocab_size - 1};
     char name[64];
+
+    int seq = p->seq_len;
+    int head_size = dim / p->n_heads;
+    int kv_mul = p->n_heads / p->n_kv_heads;
+    float *keys = calloc((size_t)seq * kv_dim, sizeof(float));
+    float *values = calloc((size_t)seq * kv_dim, sizeof(float));
+    float *att = calloc((size_t)p->n_heads * seq, sizeof(float));
+
+    /* key and value caches from embedding rows: keys from row 100 + t
+     * times 16 (exact), values from row 1000 + t */
+    for (int t = 0; t < seq; t++)
+        for (int k2 = 0; k2 < kv_dim; k2++) {
+            keys[(size_t)t * kv_dim + k2] =
+                w->token_embedding_table[(size_t)((100 + t) % p->vocab_size) * dim + k2] * 16.0f;
+            values[(size_t)t * kv_dim + k2] =
+                w->token_embedding_table[(size_t)((1000 + t) % p->vocab_size) * dim + k2];
+        }
 
     for (int i = 0; i < 2; i++) {
         int token = tokens[i];
@@ -260,6 +352,28 @@ static void dump_kernels(Transformer *t) {
         rope(big_x + 5, big_out + 7, 2, dim, kv_dim, dim / p->n_heads);
         vec(tag(name, sizeof name, token, "slice_rope_q.p2"), big_x + 5, dim);
         vec(tag(name, sizeof name, token, "slice_rope_k.p2"), big_out + 7, kv_dim);
+
+        /* attention at several positions, q the row times 16; prints the
+         * output and each head's softmaxed weights */
+        for (int j = 0; j < dim; j++) q[j] = x[j] * 16.0f;
+        int apos[4] = {0, 1, 7, seq - 1};
+        for (int j = 0; j < 4; j++) {
+            char what[48];
+            attention(q, att, xb, keys, values, apos[j], p->n_heads, seq,
+                      kv_dim, kv_mul, head_size, 0);
+            snprintf(what, sizeof what, "attn_out.p%d", apos[j]);
+            vec(tag(name, sizeof name, token, what), xb, dim);
+            for (int h = 0; h < p->n_heads; h++) {
+                snprintf(what, sizeof what, "attn_w.p%d.h%d", apos[j], h);
+                vec(tag(name, sizeof name, token, what), att + h * seq, apos[j] + 1);
+            }
+        }
+
+        /* SwiGLU chained as in forward(): gate w1 x, up w3 x */
+        matmul(hb, x, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
+        matmul(hb2, x, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
+        swiglu(hb, hb2, hidden_dim);
+        vec(tag(name, sizeof name, token, "chain_swiglu"), hb, hidden_dim);
     }
 
     /* w2 takes hidden_dim inputs; use row 0 of w2 itself as the input */
@@ -287,8 +401,78 @@ static void dump_kernels(Transformer *t) {
         free(k2);
     }
 
+    /* SwiGLU fed from the weights: gate is w2 row 0 times 256 (exact),
+     * up is w2 row 1 */
+    for (int j = 0; j < hidden_dim; j++) {
+        hb[j] = w->w2[l*dim*hidden_dim + j] * 256.0f;
+        hb2[j] = w->w2[l*dim*hidden_dim + hidden_dim + j];
+    }
+    swiglu(hb, hb2, hidden_dim);
+    vec("swiglu", hb, hidden_dim);
+
+    /* the Ada side repeats this on slices away from index 0; C has no
+     * bounds to move, so the same call is printed under that name */
+    for (int j = 0; j < hidden_dim; j++) {
+        hb[j] = w->w2[l*dim*hidden_dim + j] * 256.0f;
+        hb2[j] = w->w2[l*dim*hidden_dim + hidden_dim + j];
+    }
+    swiglu(hb, hb2, hidden_dim);
+    vec("slice_swiglu", hb, hidden_dim);
+
+    /* SwiGLU over [-128, 128) in steps of 1/4 with up = 1: silu itself,
+     * through the overflow of expf(-x) below about -88.72 */
+    {
+        float *gate = calloc(1024, sizeof(float));
+        float *up = calloc(1024, sizeof(float));
+        for (int j = 0; j < 1024; j++) {
+            gate[j] = (float)(j - 512) / 4.0f;
+            up[j] = 1.0f;
+        }
+        swiglu(gate, up, 1024);
+        vec("swiglu_grid", gate, 1024);
+        free(gate);
+        free(up);
+    }
+
+    /* grouped-query attention: two key/value heads shared by all query
+     * heads (columns 0 .. 2*head_size-1 of the caches above) */
+    if (p->n_heads % 2 == 0) {
+        int kv2 = 2 * head_size;
+        float *keys2 = calloc((size_t)seq * kv2, sizeof(float));
+        float *values2 = calloc((size_t)seq * kv2, sizeof(float));
+        for (int t = 0; t < seq; t++)
+            for (int j = 0; j < kv2; j++) {
+                keys2[(size_t)t * kv2 + j] = keys[(size_t)t * kv_dim + j];
+                values2[(size_t)t * kv2 + j] = values[(size_t)t * kv_dim + j];
+            }
+        for (int j = 0; j < dim; j++) q[j] = x[j] * 16.0f;
+        attention(q, att, xb, keys2, values2, 7, p->n_heads, seq, kv2,
+                  p->n_heads / 2, head_size, 0);
+        vec("attn_gqa_out.p7", xb, dim);
+        for (int h = 0; h < p->n_heads; h++) {
+            char what[32];
+            snprintf(what, sizeof what, "attn_gqa_w.p7.h%d", h);
+            vec(what, att + h * seq, 8);
+        }
+        free(keys2);
+        free(values2);
+    }
+
+    /* the Ada side repeats attention at position 7 (last token) with
+     * every array away from index 0; C prints the same call under that
+     * name */
+    for (int j = 0; j < dim; j++) q[j] = x[j] * 16.0f;
+    attention(q, att, xb, keys, values, 7, p->n_heads, seq, kv_dim, kv_mul,
+              head_size, 0);
+    vec("slice_attn_out.p7", xb, dim);
+    for (int h = 0; h < p->n_heads; h++) {
+        char what[32];
+        snprintf(what, sizeof what, "slice_attn_w.p7.h%d", h);
+        vec(what, att + h * seq, 8);
+    }
+
     free(x); free(xb); free(y); free(q); free(k); free(hb); free(logits);
-    free(big_x); free(big_out);
+    free(big_x); free(big_out); free(hb2); free(keys); free(values); free(att);
 }
 
 /* ------------------------------------------------------------------ main */

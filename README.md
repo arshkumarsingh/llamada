@@ -11,14 +11,15 @@ The name is *llama* + *Ada*, and *llamada* is Spanish for "a call".
 
 Milestone 1 is done: the checkpoint loader reads `stories15M.bin` and is
 verified bit for bit against `run.c`'s own loader. Milestone 2 is under
-way: `rmsnorm`, `matmul`, `softmax` and RoPE match `run.c` on every
-output element.
+way: every building block of `forward()` (`rmsnorm`, `matmul`, `softmax`,
+RoPE, attention, SwiGLU) matches `run.c` on every output element. What
+remains is assembling them into the full forward pass.
 
 ```text
 > .\scripts\check.ps1
 OK   weights  29 lines match run.c bit for bit
-OK   math     1917 lines match run.c bit for bit
-OK   kernels  22006 lines match run.c bit for bit
+OK   math     2141 lines match run.c bit for bit
+OK   kernels  23310 lines match run.c bit for bit
 ```
 
 ```text
@@ -36,7 +37,8 @@ loaded in   24 ms
 2. [ ] Forward pass: logits match `run.c` to within 1e-5
    - [x] `rmsnorm`, `matmul` (bit-identical, development and release builds)
    - [x] `softmax`, RoPE (bit-identical, both builds)
-   - [ ] Attention, SwiGLU, then the full `forward`
+   - [x] Attention, SwiGLU (bit-identical, both builds, overflow included)
+   - [ ] The full `forward`: embedding, layers, KV cache, residuals, logits
 3. [ ] Greedy generation (`-t 0`), token for token identical to `run.c`
 4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
 5. [ ] Typed-index rewrite and SPARK-proven kernels
@@ -55,10 +57,13 @@ loaded in   24 ms
   kernel at fault. Each check was made to fail on purpose before it was
   trusted: a transposed matrix for `weights`, `sqrt` nudged by one ULP for
   `math`, and for `kernels` a regrouped multiply, a double accumulator,
-  `x * (1/sum)` in place of `x / sum`, and RoPE turning the wrong way.
-- **RoPE's oracle is a lifted copy.** `run.c` does RoPE inline in
-  `forward()`, so `ref_dump.c` carries those 16 lines verbatim as a
-  function. The full-`forward` check will cover the original in place.
+  `x * (1/sum)` in place of `x / sum`, RoPE turning the wrong way,
+  attention scaled by `1/sqrt` instead of divided by `sqrt`, query heads
+  mapped to the wrong key/value head, and SwiGLU's multiply regrouped.
+- **Three oracles are lifted copies.** `run.c` does RoPE, attention and
+  SwiGLU inline in `forward()`, so `ref_dump.c` carries those lines
+  verbatim as functions, changing only how the variables arrive. The
+  full-`forward` check will cover the originals in place.
 - **Speed.** GNAT is a GCC front end, and `scripts/build-ref.ps1` builds
   `run.c` with the GCC inside the same Alire toolchain. A tokens-per-second
   gap between the two comes from the code, not the compiler.
@@ -95,7 +100,7 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
 | `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix` |
 | `src/llamada-model.ad[sb]` | `Config`, per-layer `Weights`, `Load` |
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
-| `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul` |
+| `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU` |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_main.adb` | Command-line driver (`bin/llamada`) |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece (`bin/llamada_dump`) |
@@ -138,20 +143,32 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
   for any `|x| < sqrt (epsilon)` (about 3.45e-4), while `cosf` already
   gives the float just below 1.0 from about 2.44e-4. RoPE produces angles
   in that gap at positions 1 and 2, so `Llamada.Math.Cos` imports `cosf`
-  directly. `Exp` (on [-32, 32)), `**` (RoPE's exponents) and `Sin` (0 to
-  256) match C on every tested input and stay with `Ada.Numerics`.
+  directly. `Exp` (on [-32, 32) and through overflow at [80, 128)), `**`
+  (RoPE's exponents) and `Sin` (0 to 256) match C on every tested input
+  and stay with `Ada.Numerics`.
 - **Softmax subtracts the max for safety, not style.** `exp` overflows
   float above ln(FLT_MAX) ≈ 88.7. With the subtraction removed, the
   ×256-scaled test row overflowed, and the development build's validity
   checks (`-gnatVa`) stopped with `Constraint_Error … invalid data`
   instead of carrying an infinity forward.
-- **The same check will meet SwiGLU.** `run.c` computes `expf(-val)`,
-  which overflows to infinity for `val` below about -88.7 and still ends
-  in a finite result in C. Expect the development build to raise there;
-  test such a value on both sides and in both profiles.
-- **Multi-query attention is only tested synthetically.** stories15M has
-  as many key/value heads as query heads, so the "K shorter than Q" RoPE
-  path is exercised by a hand-built case (`rope_mqa_*`), not by a model.
+- **Infinity is legal inside SwiGLU, nowhere else.** `run.c` computes
+  `val * (1 / (1 + expf(-val)))`; for `val` below about -88.72, `expf`
+  returns +infinity and the result is a clean -0.0. Release builds match
+  that. Development builds' validity checks (`-gnatVa`) treat any
+  infinity crossing a function boundary as invalid data, so
+  `Llamada.Math` turns them off and owns the whole sigmoid,
+  `1 / (1 + exp (-x))`, so only a finite value comes out. Kernels keep the
+  checks: an infinite `exp` result stored in an activation raised in both
+  cases tried (SwiGLU before the sigmoid moved, softmax without the max
+  subtraction). An infinity from a kernel's own arithmetic hasn't been
+  tried. The dump harness turns the checks off too, since it has to be
+  able to print any bit pattern.
+- **Grouped-query attention is only tested synthetically.** stories15M
+  has as many key/value heads as query heads, so sharing a key/value head
+  between query heads (RoPE's shorter K, attention's head mapping) is
+  exercised by hand-built cases (`rope_mqa_*`, `attn_gqa_*`). Mapping
+  query head `h` to `h mod kv_heads` instead of `h / kv_mul` fails only
+  those cases; with this model the two are the same head.
 
 ## Credits
 
