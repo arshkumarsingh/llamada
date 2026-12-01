@@ -33,4 +33,8 @@ package Llamada.Diagnostics is
    --  positions 0, 1, 2 and the last.
    procedure Dump_Forward (CP : Llamada.Model.Checkpoint);
 
+   --  Piece "generate": greedy generation at the level of token ids, from
+   --  an empty prompt and from prompts given as ids, plus argmax ties.
+   procedure Dump_Generate (CP : Llamada.Model.Checkpoint);
+
 end Llamada.Diagnostics;

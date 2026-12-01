@@ -3,8 +3,10 @@ with Ada.Strings.Fixed;
 with Ada.Text_IO;
 with Ada.Unchecked_Conversion;
 
+with Llamada.Generation;
 with Llamada.Kernels;
 with Llamada.Math;
+with Llamada.Sampling;
 with Llamada.Transformer;
 
 package body Llamada.Diagnostics is
@@ -57,18 +59,6 @@ package body Llamada.Diagnostics is
       end loop;
       return H;
    end Fnv;
-
-   --  The first index holding the maximum, like run.c's sample_argmax.
-   function Argmax (V : Vector) return Natural is
-      Best : Natural := V'First;
-   begin
-      for I in V'First + 1 .. V'Last loop
-         if V (I) > V (Best) then
-            Best := I;
-         end if;
-      end loop;
-      return Best - V'First;
-   end Argmax;
 
    function Name (T : Layer_Tensor) return String is
      (Ada.Characters.Handling.To_Lower (Layer_Tensor'Image (T)));
@@ -628,7 +618,7 @@ package body Llamada.Diagnostics is
             Put_Line
               ("pos " & Img (Pos)
                & " token " & Img (Token)
-               & " argmax " & Img (Argmax (S.Logits.all))
+               & " argmax " & Img (Llamada.Sampling.Argmax (S.Logits.all))
                & " fnv " & Hex (Fnv (S.Logits.all)));
             if Pos <= 2 or else Pos = C.Seq_Len - 1 then
                Put_Vector ("logits.p" & Img (Pos), S.Logits.all);
@@ -636,5 +626,71 @@ package body Llamada.Diagnostics is
          end;
       end loop;
    end Dump_Forward;
+
+   procedure Dump_Generate (CP : Llamada.Model.Checkpoint) is
+      use Llamada.Generation;
+      use Llamada.Sampling;
+
+      S         : Llamada.Transformer.Run_State;
+      Positions : Natural;
+
+      --  The ids-as-text stand-in tokenizer in ref_dump.c makes run.c's
+      --  real generate () print each next token on its own line.
+      procedure Put_Next (Prev, Next : Natural) is
+         pragma Unreferenced (Prev);
+      begin
+         Put_Line (Img (Next));
+      end Put_Next;
+
+      procedure Put_Pair (Prev, Next : Natural) is
+      begin
+         Put_Line (Img (Prev) & " " & Img (Next));
+      end Put_Pair;
+
+      function Image (Prompt : Token_Array) return String is
+        (if Prompt'Length = 1 then Img (Prompt (Prompt'First))
+         else Img (Prompt (Prompt'First)) & ","
+              & Image (Prompt (Prompt'First + 1 .. Prompt'Last)));
+
+      --  Prompts given as ids, against the loop lifted from generate ().
+      procedure Run (Name : String; Prompt : Token_Array; Steps : Positive)
+      is
+      begin
+         Put_Line
+           ("case " & Name & " steps " & Img (Steps)
+            & " prompt " & Image (Prompt));
+         Generate (CP, S, Prompt, Steps, Put_Pair'Access, Positions);
+         Put_Line ("end pos " & Img (Positions));
+      end Run;
+
+      Once_Upon_A_Time : constant Token_Array := (BOS, 9038, 2501, 263, 931);
+   begin
+      Llamada.Transformer.Allocate (S, CP.Cfg);
+
+      --  An empty prompt (just BOS), against run.c's own generate (),
+      --  which ends with a newline.
+      for Steps of Natural_List'(CP.Cfg.Seq_Len, 1) loop
+         Put_Line ("case bos steps " & Img (Steps));
+         Generate (CP, S, (1 => BOS), Steps, Put_Next'Access, Positions);
+         New_Line;
+      end loop;
+
+      Run ("once_upon_a_time", Once_Upon_A_Time, 64);
+      --  Greedy from BOS writes " Once upon a time" by itself, so the case
+      --  above cannot tell forcing from sampling.  Reversed, the prompt is
+      --  nothing the model would choose.
+      Run ("reversed_prompt", (BOS, 931, 263, 2501, 9038), 16);
+      Run ("prompt_longer_than_steps", Once_Upon_A_Time, 3);
+      Run ("bos_inside_prompt", (BOS, 9038, BOS, 2501), 10);
+
+      --  Ties, which real logits almost never produce: the first of
+      --  equal maxima must win.
+      Put_Line
+        ("argmax ties "
+         & Img (Argmax (Vector'(0.0, 3.0, 1.0, 3.0, 2.0, 3.0))) & " "
+         & Img (Argmax (Vector'(2.0, 2.0, 2.0))) & " "
+         & Img (Argmax (Vector'(-1.0, -2.0, -1.0))) & " "
+         & Img (Argmax (Vector'(1 => 5.0))));
+   end Dump_Generate;
 
 end Llamada.Diagnostics;

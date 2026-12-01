@@ -505,10 +505,115 @@ static void dump_forward(Transformer *t) {
     }
 }
 
+/* --------------------------------------------------------------- generate */
+
+/* A stand-in for tokenizer.bin whose pieces are the token ids followed by
+ * a newline ("9038\n"). With it, run.c's real generate() prints one id per
+ * line: encode("") gives just BOS, decode() finds no leading space to strip
+ * and no <0xHH> byte token, and safe_printf() prints every piece, since
+ * none is a single character. Only usable for an empty prompt, since
+ * encode() would run BPE merges over these strings. */
+static void build_id_tokenizer(Tokenizer *t, int vocab_size) {
+    t->vocab_size = vocab_size;
+    t->vocab = malloc(vocab_size * sizeof(char *));
+    t->vocab_scores = calloc(vocab_size, sizeof(float));
+    t->sorted_vocab = NULL;
+    t->max_token_length = 16;
+    for (int i = 0; i < 256; i++) {
+        t->byte_pieces[i * 2] = (unsigned char)i;
+        t->byte_pieces[i * 2 + 1] = '\0';
+    }
+    for (int i = 0; i < vocab_size; i++) {
+        t->vocab[i] = malloc(16);
+        snprintf(t->vocab[i], 16, "%d\n", i);
+    }
+}
+
+/* generate()'s main loop (run.c lines 742-773) for prompts given as token
+ * ids, since the encoder arrives in milestone 4. Unchanged except: the
+ * prompt arrives as ids, each step prints "prev next" instead of decoding
+ * and printing a piece, the timer is gone, and the final pos is printed.
+ * forward() and sample() are run.c's own. */
+static void generate_ids(Transformer *transformer, Sampler *sampler,
+                         int *prompt_tokens, int num_prompt_tokens, int steps) {
+    // start the main loop
+    int next;        // will store the next token in the sequence
+    int token = prompt_tokens[0]; // kick off with the first token in the prompt
+    int pos = 0;     // position in the sequence
+    while (pos < steps) {
+
+        // forward the transformer to get logits for the next token
+        float* logits = forward(transformer, token, pos);
+
+        // advance the state machine
+        if (pos < num_prompt_tokens - 1) {
+            // if we are still processing the input prompt, force the next prompt token
+            next = prompt_tokens[pos + 1];
+        } else {
+            // otherwise sample the next token from the logits
+            next = sample(sampler, logits);
+        }
+        pos++;
+
+        // data-dependent terminating condition: the BOS (=1) token delimits sequences
+        if (next == 1) { break; }
+
+        printf("%d %d\n", token, next);   /* in place of decode + safe_printf */
+        token = next;
+    }
+    printf("end pos %d\n", pos);
+}
+
+static void run_ids(Transformer *t, Sampler *sampler, const char *name,
+                    int *prompt, int n, int steps) {
+    printf("case %s steps %d prompt ", name, steps);
+    for (int i = 0; i < n; i++) printf(i ? ",%d" : "%d", prompt[i]);
+    printf("\n");
+    generate_ids(t, sampler, prompt, n, steps);
+}
+
+static void dump_generate(Transformer *t) {
+    Config *p = &t->config;
+    Tokenizer tokenizer;
+    Sampler sampler;
+    build_id_tokenizer(&tokenizer, p->vocab_size);
+    /* temperature 0: sample() is sample_argmax, topp and seed unused */
+    build_sampler(&sampler, p->vocab_size, 0.0f, 0.9f, 1);
+
+    /* an empty prompt (just BOS), through run.c's own generate() */
+    int bos_steps[2] = {p->seq_len, 1};
+    for (int i = 0; i < 2; i++) {
+        printf("case bos steps %d\n", bos_steps[i]);
+        fflush(stdout);
+        generate(t, &tokenizer, &sampler, NULL, bos_steps[i]);
+        fflush(stdout);
+    }
+
+    int once_upon_a_time[5] = {1, 9038, 2501, 263, 931};
+    int reversed[5] = {1, 931, 263, 2501, 9038};
+    int bos_inside[4] = {1, 9038, 1, 2501};
+    run_ids(t, &sampler, "once_upon_a_time", once_upon_a_time, 5, 64);
+    /* greedy from BOS writes " Once upon a time" by itself, so the case
+     * above cannot tell forcing from sampling; reversed, it can */
+    run_ids(t, &sampler, "reversed_prompt", reversed, 5, 16);
+    run_ids(t, &sampler, "prompt_longer_than_steps", once_upon_a_time, 5, 3);
+    run_ids(t, &sampler, "bos_inside_prompt", bos_inside, 4, 10);
+
+    /* ties, which real logits almost never produce: the first of equal
+     * maxima must win */
+    float t1[6] = {0, 3, 1, 3, 2, 3}, t2[3] = {2, 2, 2}, t3[3] = {-1, -2, -1},
+          t4[1] = {5};
+    printf("argmax ties %d %d %d %d\n", sample_argmax(t1, 6),
+           sample_argmax(t2, 3), sample_argmax(t3, 3), sample_argmax(t4, 1));
+
+    free_sampler(&sampler);
+    free_tokenizer(&tokenizer);
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward> <checkpoint.bin>\n";
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate> <checkpoint.bin>\n";
     if (argc != 3) {
         fprintf(stderr, "%s", usage);
         return 1;
@@ -517,7 +622,8 @@ int main(int argc, char *argv[]) {
         strcmp(argv[1], "weights") == 0 ? dump_weights :
         strcmp(argv[1], "math") == 0    ? dump_math :
         strcmp(argv[1], "kernels") == 0 ? dump_kernels :
-        strcmp(argv[1], "forward") == 0 ? dump_forward : NULL;
+        strcmp(argv[1], "forward") == 0 ? dump_forward :
+        strcmp(argv[1], "generate") == 0 ? dump_generate : NULL;
     if (!dump) {
         fprintf(stderr, "%s", usage);
         return 1;

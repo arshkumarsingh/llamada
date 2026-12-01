@@ -13,7 +13,10 @@ Milestone 1 is done: the checkpoint loader reads `stories15M.bin` and is
 verified bit for bit against `run.c`'s own loader. Milestone 2 is done:
 the full forward pass produces the same logits as `run.c`'s `forward()`,
 bit for bit, at every position of a 256-token sequence, in development
-and release builds. Next is milestone 3, greedy generation.
+and release builds. Milestone 3 is under way: greedy generation matches
+`run.c` token for token, including where it stops. What remains is
+turning tokens into text and a `run.c`-style command line, so `llamada`
+can print the story itself.
 
 ```text
 > .\scripts\check.ps1
@@ -21,11 +24,12 @@ OK   weights  29 lines match run.c bit for bit
 OK   math     2141 lines match run.c bit for bit
 OK   kernels  23310 lines match run.c bit for bit
 OK   forward  16256 lines match run.c bit for bit
+OK   generate 319 lines match run.c bit for bit
 ```
 
-The development build runs this in about a minute, almost all of it
-`forward` (`-Og` with every check on); in the release build `forward`
-takes about 3 s.
+The development build runs this in about two and a half minutes, almost
+all of it `forward` and `generate` (`-Og` with every check on); the
+release build in about 10 s.
 
 ```text
 > bin\llamada models\stories15M.bin
@@ -46,6 +50,9 @@ loaded in   24 ms
    - [x] The full `forward`: embedding, layers, KV cache, residuals, logits
      (bit-identical at all 256 positions, both builds)
 3. [ ] Greedy generation (`-t 0`), token for token identical to `run.c`
+   - [x] The generation loop and greedy choice, on token ids (both builds)
+   - [ ] Decoding tokens to text, and `llamada <ckpt> -t 0` printing the
+     same bytes as `run_c.exe <ckpt> -t 0`
 4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
 5. [ ] Typed-index rewrite and SPARK-proven kernels
 6. [ ] Training, measured against stories15M's validation loss of 1.072
@@ -57,11 +64,15 @@ loaded in   24 ms
   reorders float arithmetic).
 - **Piece by piece.** `tools/ref_dump.c` runs `run.c`'s own functions and
   `bin/llamada_dump` runs the Ada port, with the same subcommand per piece
-  (`weights`, `math`, `kernels`, `forward`) and the same output: exact
-  bit patterns. `forward` runs a fixed 256-token sequence through
-  `run.c`'s real `forward()` and prints, per position, the argmax and an
-  order-sensitive hash of all 32,000 logits (every logit for positions 0,
-  1, 2 and 255).
+  (`weights`, `math`, `kernels`, `forward`, `generate`) and the same
+  output: exact bit patterns. `forward` runs a fixed 256-token sequence
+  through `run.c`'s real `forward()` and prints, per position, the argmax
+  and an order-sensitive hash of all 32,000 logits (every logit for
+  positions 0, 1, 2 and 255). `generate` runs greedy generation; for an
+  empty prompt the C side calls `run.c`'s real `generate()`, with a
+  stand-in tokenizer whose "pieces" are the token ids, so it prints ids
+  instead of text. Prompts given as ids use `generate()`'s loop lifted
+  verbatim, since `encode()` would mangle the stand-in vocabulary.
   `scripts/check.ps1` compares them line by line. Each kernel is fed from
   the weights rather than another kernel's output, so a failure names the
   kernel at fault. Each check was made to fail on purpose before it was
@@ -71,7 +82,15 @@ loaded in   24 ms
   attention scaled by `1/sqrt` instead of divided by `sqrt`, query heads
   mapped to the wrong key/value head, and SwiGLU's multiply regrouped;
   for `forward`, keys cached before RoPE (only position 0 still matched)
-  and the FFN's gate and up projections swapped.
+  and the FFN's gate and up projections swapped; for `generate`, no stop
+  on BOS, argmax taking the last of equal maxima (only the hand-built
+  ties caught that: real logits never tie), and forcing one prompt token
+  too few (only the reversed prompt caught that: greedy from BOS writes
+  " Once upon a time" by itself, so forcing that prompt looks the same as
+  sampling it). Forcing one token too many didn't reach the comparison at
+  all: Ada's index check stopped it, release build included. C has no
+  such check; `generate()` would read an unset element of its prompt
+  buffer.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -118,6 +137,8 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
 | `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU` |
 | `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
+| `src/llamada-sampling.ad[sb]` | Choosing the next token (`Argmax` for now) |
+| `src/llamada-generation.ad[sb]` | The generation loop, on token ids |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_main.adb` | Command-line driver (`bin/llamada`) |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece (`bin/llamada_dump`) |
@@ -189,6 +210,13 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
   query head `h` to `h mod kv_heads` instead of `h / kv_mul` fails only
   those cases; with this model the two are the same head. The loader and
   `Forward` have never run a model with fewer key/value heads.
+- **Only BOS stops generation.** `run.c` ends a story when the model
+  predicts token 1 (BOS, `<s>`), the token that starts every sequence;
+  the end-of-sequence token 2 (`</s>`) stops nothing. Greedy from an
+  empty prompt, stories15M writes 221 tokens and then predicts BOS.
+- **`run.c` reports speed on stderr.** Its `generate()` prints
+  `achieved tok/s: …` to stderr, so it shows up when `check.ps1` runs the
+  `generate` piece; only stdout is compared.
 
 ## Credits
 

@@ -14,9 +14,14 @@ it, then stop for the user's review before starting the next.
 - Build Ada with `alr build`; build the C side with
   `scripts/build-ref.ps1`. Never `-Ofast` or `-ffast-math` on either side.
   Run `scripts/check.ps1` under both `alr build` and `alr build --release`.
-  The `forward` piece takes about a minute in the development build; for
-  mutation runs, iterate with `--release` and `-Piece forward`, then do the
-  final full check in development.
+  The `forward` and `generate` pieces take about a minute each in the
+  development build; for mutation runs, iterate with `--release` and
+  `-Piece <name>`, then do the final full check in development.
+- Prefer calling run.c's real functions over lifted copies. `generate`
+  calls the real `generate()` through a stand-in tokenizer whose pieces
+  are the token ids ("9038\n"); only prompts given as ids need the lifted
+  loop. Add hand-built inputs for paths real data never takes (argmax
+  ties, BOS inside a prompt).
   Development builds check contracts only because `alire.toml` sets
   `development.contracts = "Yes"`; release leaves them off. Leave `bin/`
   holding the development build. Before adding any `-march` flag, pin
