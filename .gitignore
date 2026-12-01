@@ -1,0 +1,11 @@
+# Alire / gprbuild output
+/obj/
+/bin/
+/alire/
+/config/
+
+# Checkpoints are large and downloaded, never committed
+/models/
+
+# Scratch output from the check scripts
+/out/

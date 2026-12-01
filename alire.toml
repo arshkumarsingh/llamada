@@ -1,0 +1,4 @@
+name = "llamada"
+description = "Llama-style transformer inference in Ada, ported from llama2.c"
+version = "0.1.0-dev"
+executables = ["llamada"]

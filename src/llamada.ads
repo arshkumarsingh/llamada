@@ -1,0 +1,22 @@
+with Interfaces;
+
+--  Root of the llamada crate: a Llama-style transformer engine in Ada,
+--  ported from Andrej Karpathy's llama2.c (run.c).
+package Llamada is
+
+   --  Checkpoints store little-endian IEEE-754 binary32 values and run.c
+   --  computes in C float, so every tensor element is one of these.
+   subtype Real is Interfaces.IEEE_Float_32;
+
+   type Vector is array (Natural range <>) of Real;
+
+   --  Row-major, exactly like the checkpoint: M (Row, Col) is element
+   --  Row * Cols + Col of the flat C array.  Rows are the output side of a
+   --  matmul and columns the input side, so W (D, N) maps N inputs to D
+   --  outputs, as in run.c's matmul (xout, x, w, n, d).
+   type Matrix is array (Natural range <>, Natural range <>) of Real;
+
+   type Vector_Access is access Vector;
+   type Matrix_Access is access Matrix;
+
+end Llamada;
