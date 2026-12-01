@@ -23,8 +23,8 @@ package Llamada.Diagnostics is
    --  checkpoint, to compare with C's libm.
    procedure Dump_Math (CP : Llamada.Model.Checkpoint);
 
-   --  Piece "kernels": every output element of RMS_Norm and Matmul on
-   --  inputs taken from the (already verified) weights.
+   --  Piece "kernels": every output element of each Llamada.Kernels
+   --  procedure on inputs taken from the (already verified) weights.
    procedure Dump_Kernels (CP : Llamada.Model.Checkpoint);
 
 end Llamada.Diagnostics;

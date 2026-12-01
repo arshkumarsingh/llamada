@@ -11,13 +11,14 @@ The name is *llama* + *Ada*, and *llamada* is Spanish for "a call".
 
 Milestone 1 is done: the checkpoint loader reads `stories15M.bin` and is
 verified bit for bit against `run.c`'s own loader. Milestone 2 is under
-way: `rmsnorm` and `matmul` match `run.c` on every output element.
+way: `rmsnorm`, `matmul`, `softmax` and RoPE match `run.c` on every
+output element.
 
 ```text
 > .\scripts\check.ps1
 OK   weights  29 lines match run.c bit for bit
-OK   math     108 lines match run.c bit for bit
-OK   kernels  8660 lines match run.c bit for bit
+OK   math     1917 lines match run.c bit for bit
+OK   kernels  22006 lines match run.c bit for bit
 ```
 
 ```text
@@ -34,7 +35,8 @@ loaded in   24 ms
 1. [x] Load the checkpoint (identical to `run.c`'s view)
 2. [ ] Forward pass: logits match `run.c` to within 1e-5
    - [x] `rmsnorm`, `matmul` (bit-identical, development and release builds)
-   - [ ] `softmax`, RoPE, attention, SwiGLU, then the full `forward`
+   - [x] `softmax`, RoPE (bit-identical, both builds)
+   - [ ] Attention, SwiGLU, then the full `forward`
 3. [ ] Greedy generation (`-t 0`), token for token identical to `run.c`
 4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
 5. [ ] Typed-index rewrite and SPARK-proven kernels
@@ -52,7 +54,11 @@ loaded in   24 ms
   the weights rather than another kernel's output, so a failure names the
   kernel at fault. Each check was made to fail on purpose before it was
   trusted: a transposed matrix for `weights`, `sqrt` nudged by one ULP for
-  `math`, a regrouped multiply and a double accumulator for `kernels`.
+  `math`, and for `kernels` a regrouped multiply, a double accumulator,
+  `x * (1/sum)` in place of `x / sum`, and RoPE turning the wrong way.
+- **RoPE's oracle is a lifted copy.** `run.c` does RoPE inline in
+  `forward()`, so `ref_dump.c` carries those 16 lines verbatim as a
+  function. The full-`forward` check will cover the original in place.
 - **Speed.** GNAT is a GCC front end, and `scripts/build-ref.ps1` builds
   `run.c` with the GCC inside the same Alire toolchain. A tokens-per-second
   gap between the two comes from the code, not the compiler.
@@ -127,6 +133,25 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
 - **`Real` is a derived type, not a subtype** of `IEEE_Float_32`. A
   subtype would leave `+` and `*` behind in package `Interfaces`,
   invisible to the kernels.
+- **GNAT's `Cos` rounds small angles to exactly 1.0.**
+  `Ada.Numerics.Elementary_Functions` wraps C's `cosf` but returns `1.0`
+  for any `|x| < sqrt (epsilon)` (about 3.45e-4), while `cosf` already
+  gives the float just below 1.0 from about 2.44e-4. RoPE produces angles
+  in that gap at positions 1 and 2, so `Llamada.Math.Cos` imports `cosf`
+  directly. `Exp` (on [-32, 32)), `**` (RoPE's exponents) and `Sin` (0 to
+  256) match C on every tested input and stay with `Ada.Numerics`.
+- **Softmax subtracts the max for safety, not style.** `exp` overflows
+  float above ln(FLT_MAX) ≈ 88.7. With the subtraction removed, the
+  ×256-scaled test row overflowed, and the development build's validity
+  checks (`-gnatVa`) stopped with `Constraint_Error … invalid data`
+  instead of carrying an infinity forward.
+- **The same check will meet SwiGLU.** `run.c` computes `expf(-val)`,
+  which overflows to infinity for `val` below about -88.7 and still ends
+  in a finite result in C. Expect the development build to raise there;
+  test such a value on both sides and in both profiles.
+- **Multi-query attention is only tested synthetically.** stories15M has
+  as many key/value heads as query heads, so the "K shorter than Q" RoPE
+  path is exercised by a hand-built case (`rope_mqa_*`), not by a model.
 
 ## Credits
 

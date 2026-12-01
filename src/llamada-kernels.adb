@@ -53,4 +53,60 @@ package body Llamada.Kernels is
       end loop;
    end Matmul;
 
+   procedure Softmax (X : in out Vector) is
+      Max_Val : Real := X (X'First);
+      Sum     : Real := 0.0;
+   begin
+      for I in X'First + 1 .. X'Last loop
+         if X (I) > Max_Val then
+            Max_Val := X (I);
+         end if;
+      end loop;
+
+      for V of X loop
+         V := Math.Exp (V - Max_Val);
+         Sum := Sum + V;
+      end loop;
+
+      for V of X loop
+         V := V / Sum;
+      end loop;
+   end Softmax;
+
+   --  Turn the pair (V (I), V (I + 1)) by the angle whose cosine and sine
+   --  are Fcr and Fci: complex multiplication by Fcr + i Fci.
+   procedure Rotate (V : in out Vector; I : Integer; Fcr, Fci : Real) is
+      V0 : constant Real := V (I);
+      V1 : constant Real := V (I + 1);
+   begin
+      V (I)     := V0 * Fcr - V1 * Fci;
+      V (I + 1) := V0 * Fci + V1 * Fcr;
+   end Rotate;
+
+   procedure Rope
+     (Q, K      : in out Vector;
+      Pos       : Natural;
+      Head_Size : Positive)
+   is
+   begin
+      for Pair in 0 .. Q'Length / 2 - 1 loop
+         declare
+            I        : constant Natural := 2 * Pair;
+            Head_Dim : constant Natural := I mod Head_Size;
+            --  Same expressions as run.c: int-to-float conversions, then
+            --  1.0f / powf (10000.0f, head_dim / (float) head_size).
+            Freq     : constant Real :=
+              1.0 / Math.Pow (10_000.0, Real (Head_Dim) / Real (Head_Size));
+            Val      : constant Real := Real (Pos) * Freq;
+            Fcr      : constant Real := Math.Cos (Val);
+            Fci      : constant Real := Math.Sin (Val);
+         begin
+            Rotate (Q, Q'First + I, Fcr, Fci);
+            if I < K'Length then
+               Rotate (K, K'First + I, Fcr, Fci);
+            end if;
+         end;
+      end loop;
+   end Rope;
+
 end Llamada.Kernels;

@@ -8,4 +8,20 @@ package body Llamada.Math is
    --  to agree with sqrtf; the math check proves it on real inputs.
    function Sqrt (X : Real) return Real is (Elementary.Sqrt (X));
 
+   function Exp (X : Real) return Real is (Elementary.Exp (X));
+
+   function Pow (X, Y : Real) return Real is (Elementary."**" (X, Y));
+
+   --  Not Elementary.Cos: GNAT's returns exactly 1.0 whenever |X| is
+   --  below sqrt (Float epsilon), about 3.45e-4, but cosf already gives
+   --  the float just below 1.0 (16#3F7FFFFF#) from about 2.44e-4.  RoPE
+   --  lands in that gap (position 1, head_dim 42 of 48: 3.2e-4), so call
+   --  C's cosf directly, the function GNAT's own version wraps.
+   function C_Cos (X : Real) return Real
+     with Import, Convention => C, External_Name => "cosf";
+
+   function Cos (X : Real) return Real is (C_Cos (X));
+
+   function Sin (X : Real) return Real is (Elementary.Sin (X));
+
 end Llamada.Math;

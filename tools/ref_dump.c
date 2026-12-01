@@ -110,8 +110,59 @@ static void dump_math(Transformer *t) {
     for (int k = 0; k < 3 * dim; k++) out[k] = sqrtf(in[k]);
     vec("sqrt", out, 3 * dim);
 
+    /* the other functions take inputs built from integers by exact
+     * operations (dividing by powers of two), identical on both sides */
+
+    /* exp over [-32, 32) in steps of 1/64 */
+    float *r = calloc(5120, sizeof(float));
+    for (int k = 0; k < 4096; k++) r[k] = expf((float)(k - 2048) / 64.0f);
+    vec("exp", r, 4096);
+
+    /* pow as RoPE uses it, 10000 ** (hd / hs), head sizes 32, 48, 64, 128 */
+    int sizes[4] = {32, 48, 64, 128}, n = 0;
+    for (int s = 0; s < 4; s++)
+        for (int hd = 0; hd < sizes[s]; hd += 2)
+            r[n++] = powf(10000.0f, hd / (float)sizes[s]);
+    vec("pow", r, n);
+
+    /* cos and sin on three grids: k / 2^20 and k / 2^14 (512 each),
+     * then k / 16 up to 256 */
+    float *a = calloc(5120, sizeof(float));
+    for (int k = 0; k < 512; k++) {
+        a[k] = (float)k / 1048576.0f;
+        a[512 + k] = (float)k / 16384.0f;
+    }
+    for (int k = 0; k < 4096; k++) a[1024 + k] = (float)k / 16.0f;
+    for (int k = 0; k < 5120; k++) r[k] = cosf(a[k]);
+    vec("cos", r, 5120);
+    for (int k = 0; k < 5120; k++) r[k] = sinf(a[k]);
+    vec("sin", r, 5120);
+
     free(in);
     free(out);
+    free(r);
+    free(a);
+}
+
+/* RoPE exactly as forward() does it inline (run.c lines 264-279), lifted
+ * into a function: s->q and s->k became the q and k parameters, and the
+ * convenience variables forward() declares became the other ones. */
+static void rope(float *q, float *k, int pos, int dim, int kv_dim, int head_size) {
+    for (int i = 0; i < dim; i+=2) {
+        int head_dim = i % head_size;
+        float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
+        float val = pos * freq;
+        float fcr = cosf(val);
+        float fci = sinf(val);
+        int rotn = i < kv_dim ? 2 : 1; // how many vectors? 2 = q & k, 1 = q only
+        for (int v = 0; v < rotn; v++) {
+            float* vec = v == 0 ? q : k; // the vector to rotate (query or key)
+            float v0 = vec[i];
+            float v1 = vec[i+1];
+            vec[i]   = v0 * fcr - v1 * fci;
+            vec[i+1] = v0 * fci + v1 * fcr;
+        }
+    }
 }
 
 static void dump_kernels(Transformer *t) {
@@ -169,12 +220,72 @@ static void dump_kernels(Transformer *t) {
         vec(tag(name, sizeof name, token, "slice_rmsnorm_att"), big_out + 7, dim);
         rmsnorm(big_x + 5, big_x + 5, w->rms_final_weight, dim);
         vec(tag(name, sizeof name, token, "slice_rmsnorm_final_inplace"), big_x + 5, dim);
+
+        /* softmax over the row scaled by 256 (exact) */
+        for (int j = 0; j < dim; j++) y[j] = x[j] * 256.0f;
+        softmax(y, dim);
+        vec(tag(name, sizeof name, token, "softmax_row"), y, dim);
+
+        /* one score, as at position 0, away from index 0; must be 1.0 */
+        big_x[5] = x[0];
+        softmax(big_x + 5, 1);
+        vec(tag(name, sizeof name, token, "softmax_one"), big_x + 5, 1);
+
+        /* chained, as in sampling: softmax over the logits above */
+        softmax(logits, p->vocab_size);
+        vec(tag(name, sizeof name, token, "chain_softmax_logits"), logits, p->vocab_size);
+
+        /* RoPE at several positions, each from fresh inputs: q is the row,
+         * k the first kv_dim values of embedding row 2 */
+        int positions[6] = {0, 1, 2, 3, 100, p->seq_len - 1};
+        for (int j = 0; j < 6; j++) {
+            char what[32];
+            memcpy(q, x, dim * sizeof(*q));
+            memcpy(k, w->token_embedding_table + 2 * dim, kv_dim * sizeof(*k));
+            rope(q, k, positions[j], dim, kv_dim, dim / p->n_heads);
+            snprintf(what, sizeof what, "rope_q.p%d", positions[j]);
+            vec(tag(name, sizeof name, token, what), q, dim);
+            snprintf(what, sizeof what, "rope_k.p%d", positions[j]);
+            vec(tag(name, sizeof name, token, what), k, kv_dim);
+        }
+
+        /* softmax and RoPE on slices away from index 0; each must equal
+         * its plain case above (softmax_row, rope_q.p2 and rope_k.p2) */
+        for (int j = 0; j < dim; j++) big_x[5 + j] = x[j] * 256.0f;
+        softmax(big_x + 5, dim);
+        vec(tag(name, sizeof name, token, "slice_softmax_row"), big_x + 5, dim);
+
+        memcpy(big_x + 5, x, dim * sizeof(*x));
+        memcpy(big_out + 7, w->token_embedding_table + 2 * dim, kv_dim * sizeof(float));
+        rope(big_x + 5, big_out + 7, 2, dim, kv_dim, dim / p->n_heads);
+        vec(tag(name, sizeof name, token, "slice_rope_q.p2"), big_x + 5, dim);
+        vec(tag(name, sizeof name, token, "slice_rope_k.p2"), big_out + 7, kv_dim);
     }
 
     /* w2 takes hidden_dim inputs; use row 0 of w2 itself as the input */
     float *xh = w->w2 + l*dim*hidden_dim;
     matmul(y, xh, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
     vec("matmul_w2", y, dim);
+
+    /* softmax at vocabulary size: embedding column 0, times 64 */
+    for (int t = 0; t < p->vocab_size; t++)
+        logits[t] = w->token_embedding_table[(size_t)t * dim] * 64.0f;
+    softmax(logits, p->vocab_size);
+    vec("softmax_vocab", logits, p->vocab_size);
+
+    /* RoPE with fewer key heads than query heads (multi-query): k covers
+     * two heads, so the rest of q is rotated alone. x still holds the
+     * last token's row. */
+    if (p->n_heads >= 2) {
+        int head_size = dim / p->n_heads;
+        float *k2 = calloc(2 * head_size, sizeof(float));
+        memcpy(q, x, dim * sizeof(*q));
+        memcpy(k2, w->token_embedding_table + 2 * dim, 2 * head_size * sizeof(*k2));
+        rope(q, k2, 7, dim, 2 * head_size, head_size);
+        vec("rope_mqa_q.p7", q, dim);
+        vec("rope_mqa_k.p7", k2, 2 * head_size);
+        free(k2);
+    }
 
     free(x); free(xb); free(y); free(q); free(k); free(hb); free(logits);
     free(big_x); free(big_out);

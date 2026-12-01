@@ -81,6 +81,8 @@ package body Llamada.Diagnostics is
          & " bitsum=" & Trim (Unsigned_64'Image (FP.Sum)));
    end Put;
 
+   type Natural_List is array (Positive range <>) of Natural;
+
    --  Every element's bits, eight per line, indexed from 0 whatever
    --  V'First is.  Same format as vec() in ref_dump.c.
    procedure Put_Vector (Label : String; V : Vector) is
@@ -208,6 +210,62 @@ package body Llamada.Diagnostics is
          Output (K) := Llamada.Math.Sqrt (Input (K));
       end loop;
       Put_Vector ("sqrt", Output.all);
+
+      --  The other functions take inputs built from integers by exact
+      --  operations (dividing by powers of two), identical on both sides.
+
+      --  exp over [-32, 32) in steps of 1/64: softmax's x - max <= 0 and
+      --  SwiGLU's -x of either sign.
+      declare
+         R : constant Vector_Access := new Vector (0 .. 4095);
+      begin
+         for K in R'Range loop
+            R (K) := Llamada.Math.Exp (Real (K - 2048) / 64.0);
+         end loop;
+         Put_Vector ("exp", R.all);
+      end;
+
+      --  pow as RoPE uses it, 10000 ** (hd / hs), for head sizes 32, 48,
+      --  64 and 128 (the stories15M/42M/110M family and larger).
+      declare
+         R : constant Vector_Access := new Vector (0 .. 135);
+         N : Natural := 0;
+      begin
+         for HS of Natural_List'(32, 48, 64, 128) loop
+            for HD in 0 .. HS / 2 - 1 loop
+               R (N) :=
+                 Llamada.Math.Pow (10_000.0, Real (2 * HD) / Real (HS));
+               N := N + 1;
+            end loop;
+         end loop;
+         Put_Vector ("pow", R (0 .. N - 1));
+      end;
+
+      --  cos and sin on three grids: tiny angles k / 2**20 and small ones
+      --  k / 2**14 (512 each, around where cos first drops below 1.0),
+      --  then k / 16 up to 256, the range of RoPE's pos * freq.
+      declare
+         A : constant Vector_Access := new Vector (0 .. 5119);
+         R : constant Vector_Access := new Vector (0 .. 5119);
+      begin
+         for K in 0 .. 511 loop
+            A (K)       := Real (K) / 1_048_576.0;
+            A (512 + K) := Real (K) / 16_384.0;
+         end loop;
+         for K in 0 .. 4095 loop
+            A (1024 + K) := Real (K) / 16.0;
+         end loop;
+
+         for K in A'Range loop
+            R (K) := Llamada.Math.Cos (A (K));
+         end loop;
+         Put_Vector ("cos", R.all);
+
+         for K in A'Range loop
+            R (K) := Llamada.Math.Sin (A (K));
+         end loop;
+         Put_Vector ("sin", R.all);
+      end;
    end Dump_Math;
 
    procedure Dump_Kernels (CP : Llamada.Model.Checkpoint) is
@@ -216,8 +274,6 @@ package body Llamada.Diagnostics is
       D  : constant Positive := C.Dim;
       LW : Layer_Weights renames
         W.Layers (if C.N_Layers > 1 then 1 else 0);
-
-      type Token_List is array (Positive range <>) of Natural;
 
       X       : constant Vector_Access := new Vector (0 .. D - 1);
       Xb      : constant Vector_Access := new Vector (0 .. D - 1);
@@ -230,7 +286,7 @@ package body Llamada.Diagnostics is
       Big_X   : constant Vector_Access := new Vector (0 .. D + 9);
       Big_Out : constant Vector_Access := new Vector (0 .. D + 11);
    begin
-      for Token of Token_List'(1, C.Vocab_Size - 1) loop
+      for Token of Natural_List'(1, C.Vocab_Size - 1) loop
          declare
             Tag : constant String := "tok" & Img (Token) & ".";
          begin
@@ -272,6 +328,55 @@ package body Llamada.Diagnostics is
             RMS_Norm (Big_X (5 .. 4 + D), W.RMS_Final.all);
             Put_Vector
               (Tag & "slice_rmsnorm_final_inplace", Big_X (5 .. 4 + D));
+
+            --  Softmax over the row scaled by 256 (exact): scores spread
+            --  over a wide range, like attention scores.
+            for K in X'Range loop
+               Y (K) := X (K) * 256.0;
+            end loop;
+            Softmax (Y.all);
+            Put_Vector (Tag & "softmax_row", Y.all);
+
+            --  One score, as at position 0, on a slice not at index 0.
+            --  Must give exactly 1.0.
+            Big_X (5) := X (0);
+            Softmax (Big_X (5 .. 5));
+            Put_Vector (Tag & "softmax_one", Big_X (5 .. 5));
+
+            --  Chained, as in sampling: softmax over the logits above.
+            Softmax (Logits.all);
+            Put_Vector (Tag & "chain_softmax_logits", Logits.all);
+
+            --  RoPE at several positions, each from fresh inputs: Q is
+            --  the row, K the first KV_Dim values of embedding row 2.
+            for Pos of Natural_List'(0, 1, 2, 3, 100, C.Seq_Len - 1) loop
+               Q.all := X.all;
+               for K in Kv'Range loop
+                  Kv (K) := W.Token_Embedding (2, K);
+               end loop;
+               Rope (Q.all, Kv.all, Pos, Head_Size (C));
+               Put_Vector (Tag & "rope_q.p" & Img (Pos), Q.all);
+               Put_Vector (Tag & "rope_k.p" & Img (Pos), Kv.all);
+            end loop;
+
+            --  Softmax and RoPE on slices away from index 0, as attention
+            --  will call them.  Each must equal its plain case above
+            --  (softmax_row, rope_q.p2 and rope_k.p2).
+            for K in X'Range loop
+               Big_X (5 + K) := X (K) * 256.0;
+            end loop;
+            Softmax (Big_X (5 .. 4 + D));
+            Put_Vector (Tag & "slice_softmax_row", Big_X (5 .. 4 + D));
+
+            Big_X (5 .. 4 + D) := X.all;
+            for K in 0 .. KV_Dim (C) - 1 loop
+               Big_Out (7 + K) := W.Token_Embedding (2, K);
+            end loop;
+            Rope (Big_X (5 .. 4 + D), Big_Out (7 .. 6 + KV_Dim (C)),
+                  2, Head_Size (C));
+            Put_Vector (Tag & "slice_rope_q.p2", Big_X (5 .. 4 + D));
+            Put_Vector
+              (Tag & "slice_rope_k.p2", Big_Out (7 .. 6 + KV_Dim (C)));
          end;
       end loop;
 
@@ -281,6 +386,31 @@ package body Llamada.Diagnostics is
       end loop;
       Matmul (Y.all, Xh.all, LW.W2.all);
       Put_Vector ("matmul_w2", Y.all);
+
+      --  Softmax at vocabulary size: embedding column 0, times 64.
+      for T in Logits'Range loop
+         Logits (T) := W.Token_Embedding (T, 0) * 64.0;
+      end loop;
+      Softmax (Logits.all);
+      Put_Vector ("softmax_vocab", Logits.all);
+
+      --  RoPE with fewer key heads than query heads (multi-query): K
+      --  covers two heads, so the rest of Q is rotated alone.  X still
+      --  holds the last token's row.
+      if C.N_Heads >= 2 then
+         declare
+            K2 : constant Vector_Access :=
+              new Vector (0 .. 2 * Head_Size (C) - 1);
+         begin
+            Q.all := X.all;
+            for K in K2'Range loop
+               K2 (K) := W.Token_Embedding (2, K);
+            end loop;
+            Rope (Q.all, K2.all, 7, Head_Size (C));
+            Put_Vector ("rope_mqa_q.p7", Q.all);
+            Put_Vector ("rope_mqa_k.p7", K2.all);
+         end;
+      end if;
    end Dump_Kernels;
 
 end Llamada.Diagnostics;

@@ -4,5 +4,9 @@
 package Llamada.Math is
 
    function Sqrt (X : Real) return Real with Inline;
+   function Exp (X : Real) return Real with Inline;
+   function Pow (X, Y : Real) return Real with Inline;  --  X ** Y
+   function Cos (X : Real) return Real with Inline;
+   function Sin (X : Real) return Real with Inline;
 
 end Llamada.Math;

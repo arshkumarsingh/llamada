@@ -26,6 +26,15 @@ it, then stop for the user's review before starting the next.
 - For token-for-token identity with `run.c`: same loop order, same
   grouping of operations, `Real` (float32) accumulators like C's `float`,
   and math functions that round like C's. All math goes through
-  `Llamada.Math`; add each new function (`expf`, `powf`, `cosf`, `sinf`)
-  to the `math` piece and compare it with libm bit for bit. If
-  `Ada.Numerics` differs, import the C function there.
+  `Llamada.Math`; add each new function to the `math` piece and compare
+  it with libm bit for bit, with inputs fine enough to hit edge regions.
+  If `Ada.Numerics` differs, import the C function there. So far `Cos` is
+  imported (GNAT returns 1.0 below |x| ~3.45e-4); `Sqrt`, `Exp` (tested on
+  [-32, 32) only), `**` and `Sin` match through `Ada.Numerics`.
+- Overflow differs from C: an `Exp` result of infinity raises
+  `Constraint_Error` in development builds (`-gnatVa` validity checks),
+  where C carries the infinity on. SwiGLU's `expf(-val)` can overflow for
+  `val < -88.7`; test that case on both sides and in both profiles.
+- When `run.c` does something inline in `forward()` (RoPE, attention,
+  SwiGLU), `ref_dump.c` lifts those lines verbatim into a function, with
+  a comment naming the run.c line numbers. Change only variable plumbing.

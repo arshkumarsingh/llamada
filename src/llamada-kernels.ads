@@ -23,4 +23,24 @@ package Llamada.Kernels is
    procedure Matmul (Xout : out Vector; X : Vector; W : Matrix)
      with Pre => W'Length (1) = Xout'Length and then W'Length (2) = X'Length;
 
+   --  run.c's softmax, in place: X := exp (X - max X) / sum.  Subtracting
+   --  the maximum first keeps every exponent <= 0, so nothing overflows.
+   procedure Softmax (X : in out Vector)
+     with Pre => X'Length > 0;
+
+   --  Rotary position embedding, as forward () in run.c does it inline:
+   --  each pair (I, I + 1) of Q and K turns by the angle
+   --    Pos * 10000 ** (-(I mod Head_Size) / Head_Size)
+   --  so pairs early in a head spin fast with position and late ones
+   --  slowly.  K may be shorter than Q (fewer key/value heads, as in
+   --  multi-query attention); Q's remaining pairs are then rotated alone.
+   procedure Rope
+     (Q, K      : in out Vector;
+      Pos       : Natural;
+      Head_Size : Positive)
+     with Pre => Head_Size mod 2 = 0
+                 and then Q'Length mod Head_Size = 0
+                 and then K'Length mod Head_Size = 0
+                 and then K'Length <= Q'Length;
+
 end Llamada.Kernels;
