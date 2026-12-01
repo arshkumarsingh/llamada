@@ -14,6 +14,9 @@ it, then stop for the user's review before starting the next.
 - Build Ada with `alr build`; build the C side with
   `scripts/build-ref.ps1`. Never `-Ofast` or `-ffast-math` on either side.
   Run `scripts/check.ps1` under both `alr build` and `alr build --release`.
+  The `forward` piece takes about a minute in the development build; for
+  mutation runs, iterate with `--release` and `-Piece forward`, then do the
+  final full check in development.
   Development builds check contracts only because `alire.toml` sets
   `development.contracts = "Yes"`; release leaves them off. Leave `bin/`
   holding the development build. Before adding any `-march` flag, pin

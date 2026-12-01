@@ -475,10 +475,40 @@ static void dump_kernels(Transformer *t) {
     free(big_x); free(big_out); free(hb2); free(keys); free(values); free(att);
 }
 
+/* ---------------------------------------------------------------- forward */
+
+/* an order-sensitive hash of every element's bits (FNV-1a over 32-bit
+ * words), the same as Fnv in llamada-diagnostics.adb */
+static uint64_t fnv(const float *v, int n) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (int i = 0; i < n; i++) {
+        h ^= bits(v[i]);
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+/* run.c's own forward() over every position of a fixed token sequence */
+static void dump_forward(Transformer *t) {
+    Config *p = &t->config;
+    for (int pos = 0; pos < p->seq_len; pos++) {
+        /* integer arithmetic, identical in Ada; pos 0 gets token 1 (BOS) */
+        int token = (pos * 7919 + 1) % p->vocab_size;
+        float *logits = forward(t, token, pos);
+        printf("pos %d token %d argmax %d fnv %016" PRIX64 "\n", pos, token,
+               sample_argmax(logits, p->vocab_size), fnv(logits, p->vocab_size));
+        if (pos <= 2 || pos == p->seq_len - 1) {
+            char what[32];
+            snprintf(what, sizeof what, "logits.p%d", pos);
+            vec(what, logits, p->vocab_size);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels> <checkpoint.bin>\n";
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward> <checkpoint.bin>\n";
     if (argc != 3) {
         fprintf(stderr, "%s", usage);
         return 1;
@@ -486,7 +516,8 @@ int main(int argc, char *argv[]) {
     void (*dump)(Transformer *) =
         strcmp(argv[1], "weights") == 0 ? dump_weights :
         strcmp(argv[1], "math") == 0    ? dump_math :
-        strcmp(argv[1], "kernels") == 0 ? dump_kernels : NULL;
+        strcmp(argv[1], "kernels") == 0 ? dump_kernels :
+        strcmp(argv[1], "forward") == 0 ? dump_forward : NULL;
     if (!dump) {
         fprintf(stderr, "%s", usage);
         return 1;

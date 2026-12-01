@@ -10,17 +10,22 @@ The name is *llama* + *Ada*, and *llamada* is Spanish for "a call".
 ## Status
 
 Milestone 1 is done: the checkpoint loader reads `stories15M.bin` and is
-verified bit for bit against `run.c`'s own loader. Milestone 2 is under
-way: every building block of `forward()` (`rmsnorm`, `matmul`, `softmax`,
-RoPE, attention, SwiGLU) matches `run.c` on every output element. What
-remains is assembling them into the full forward pass.
+verified bit for bit against `run.c`'s own loader. Milestone 2 is done:
+the full forward pass produces the same logits as `run.c`'s `forward()`,
+bit for bit, at every position of a 256-token sequence, in development
+and release builds. Next is milestone 3, greedy generation.
 
 ```text
 > .\scripts\check.ps1
 OK   weights  29 lines match run.c bit for bit
 OK   math     2141 lines match run.c bit for bit
 OK   kernels  23310 lines match run.c bit for bit
+OK   forward  16256 lines match run.c bit for bit
 ```
+
+The development build runs this in about a minute, almost all of it
+`forward` (`-Og` with every check on); in the release build `forward`
+takes about 3 s.
 
 ```text
 > bin\llamada models\stories15M.bin
@@ -34,11 +39,12 @@ loaded in   24 ms
 ## Milestones
 
 1. [x] Load the checkpoint (identical to `run.c`'s view)
-2. [ ] Forward pass: logits match `run.c` to within 1e-5
+2. [x] Forward pass: logits match `run.c` (goal 1e-5; got bit-identical)
    - [x] `rmsnorm`, `matmul` (bit-identical, development and release builds)
    - [x] `softmax`, RoPE (bit-identical, both builds)
    - [x] Attention, SwiGLU (bit-identical, both builds, overflow included)
-   - [ ] The full `forward`: embedding, layers, KV cache, residuals, logits
+   - [x] The full `forward`: embedding, layers, KV cache, residuals, logits
+     (bit-identical at all 256 positions, both builds)
 3. [ ] Greedy generation (`-t 0`), token for token identical to `run.c`
 4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
 5. [ ] Typed-index rewrite and SPARK-proven kernels
@@ -51,7 +57,11 @@ loaded in   24 ms
   reorders float arithmetic).
 - **Piece by piece.** `tools/ref_dump.c` runs `run.c`'s own functions and
   `bin/llamada_dump` runs the Ada port, with the same subcommand per piece
-  (`weights`, `math`, `kernels`) and the same output: exact bit patterns.
+  (`weights`, `math`, `kernels`, `forward`) and the same output: exact
+  bit patterns. `forward` runs a fixed 256-token sequence through
+  `run.c`'s real `forward()` and prints, per position, the argmax and an
+  order-sensitive hash of all 32,000 logits (every logit for positions 0,
+  1, 2 and 255).
   `scripts/check.ps1` compares them line by line. Each kernel is fed from
   the weights rather than another kernel's output, so a failure names the
   kernel at fault. Each check was made to fail on purpose before it was
@@ -59,11 +69,17 @@ loaded in   24 ms
   `math`, and for `kernels` a regrouped multiply, a double accumulator,
   `x * (1/sum)` in place of `x / sum`, RoPE turning the wrong way,
   attention scaled by `1/sqrt` instead of divided by `sqrt`, query heads
-  mapped to the wrong key/value head, and SwiGLU's multiply regrouped.
-- **Three oracles are lifted copies.** `run.c` does RoPE, attention and
-  SwiGLU inline in `forward()`, so `ref_dump.c` carries those lines
-  verbatim as functions, changing only how the variables arrive. The
-  full-`forward` check will cover the originals in place.
+  mapped to the wrong key/value head, and SwiGLU's multiply regrouped;
+  for `forward`, keys cached before RoPE (only position 0 still matched)
+  and the FFN's gate and up projections swapped.
+- **Text alone would not have caught those.** With keys cached unrotated,
+  65 of the 255 broken positions still predicted the same top token; with
+  the projections swapped, position 0 still predicted `' Once'`. Hence
+  comparing the bits of every logit, not generated text.
+- **Three oracles in `kernels` are lifted copies.** `run.c` does RoPE,
+  attention and SwiGLU inline in `forward()`, so `ref_dump.c` carries
+  those lines verbatim as functions. The `forward` piece calls `run.c`'s
+  real `forward()`, which covers the originals in place.
 - **Speed.** GNAT is a GCC front end, and `scripts/build-ref.ps1` builds
   `run.c` with the GCC inside the same Alire toolchain. A tokens-per-second
   gap between the two comes from the code, not the compiler.
@@ -101,6 +117,7 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
 | `src/llamada-model.ad[sb]` | `Config`, per-layer `Weights`, `Load` |
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
 | `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU` |
+| `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_main.adb` | Command-line driver (`bin/llamada`) |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece (`bin/llamada_dump`) |
@@ -116,7 +133,9 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
   (bounds)` and no initial value.
 - **A negative `vocab_size`** in the header means the classifier has its
   own weights after the RoPE tables; positive means it reuses the token
-  embedding.
+  embedding. stories15M shares, so that path was checked with a synthetic
+  checkpoint (header negated, a distinct classifier appended): every
+  piece, `forward` included, matched `run.c`.
 - **The file is tensor-major**: all layers' `wq`, then all layers' `wk`,
   and so on, not layer by layer.
 - **Windows has no `mmap`.** `run.c` builds with the repo's `win.c`. GCC
@@ -168,7 +187,8 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
   between query heads (RoPE's shorter K, attention's head mapping) is
   exercised by hand-built cases (`rope_mqa_*`, `attn_gqa_*`). Mapping
   query head `h` to `h mod kv_heads` instead of `h / kv_mul` fails only
-  those cases; with this model the two are the same head.
+  those cases; with this model the two are the same head. The loader and
+  `Forward` have never run a model with fewer key/value heads.
 
 ## Credits
 

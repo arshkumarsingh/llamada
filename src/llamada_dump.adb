@@ -14,13 +14,14 @@ procedure Llamada_Dump is
    use Ada.Text_IO;
 
    --  One literal per piece; 'Value parses the subcommand (any case).
-   type Piece is (Weights, Math, Kernels);
+   type Piece is (Weights, Math, Kernels, Forward);
 
    procedure Usage is
    begin
       Put_Line
         (Standard_Error,
-         "usage: llamada_dump <weights|math|kernels> <checkpoint.bin>");
+         "usage: llamada_dump <weights|math|kernels|forward>"
+         & " <checkpoint.bin>");
       Set_Exit_Status (Failure);
    end Usage;
 
@@ -46,6 +47,7 @@ begin
       when Weights => Llamada.Diagnostics.Dump_Weights (CP);
       when Math    => Llamada.Diagnostics.Dump_Math (CP);
       when Kernels => Llamada.Diagnostics.Dump_Kernels (CP);
+      when Forward => Llamada.Diagnostics.Dump_Forward (CP);
    end case;
 exception
    when E : Llamada.Model.Format_Error | Ada.IO_Exceptions.Name_Error =>

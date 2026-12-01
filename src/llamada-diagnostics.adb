@@ -5,6 +5,7 @@ with Ada.Unchecked_Conversion;
 
 with Llamada.Kernels;
 with Llamada.Math;
+with Llamada.Transformer;
 
 package body Llamada.Diagnostics is
 
@@ -41,6 +42,33 @@ package body Llamada.Diagnostics is
       end loop;
       return Result;
    end Hex;
+
+   function Hex (U : Unsigned_64) return String is
+     (Hex (Unsigned_32 (Shift_Right (U, 32)))
+      & Hex (Unsigned_32 (U and 16#FFFF_FFFF#)));
+
+   --  An order-sensitive hash of every element's bits (FNV-1a over 32-bit
+   --  words), the same as fnv() in ref_dump.c.
+   function Fnv (V : Vector) return Unsigned_64 is
+      H : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
+   begin
+      for X of V loop
+         H := (H xor Unsigned_64 (Bits (X))) * 16#0000_0100_0000_01B3#;
+      end loop;
+      return H;
+   end Fnv;
+
+   --  The first index holding the maximum, like run.c's sample_argmax.
+   function Argmax (V : Vector) return Natural is
+      Best : Natural := V'First;
+   begin
+      for I in V'First + 1 .. V'Last loop
+         if V (I) > V (Best) then
+            Best := I;
+         end if;
+      end loop;
+      return Best - V'First;
+   end Argmax;
 
    function Name (T : Layer_Tensor) return String is
      (Ada.Characters.Handling.To_Lower (Layer_Tensor'Image (T)));
@@ -583,5 +611,30 @@ package body Llamada.Diagnostics is
          end loop;
       end;
    end Dump_Kernels;
+
+   procedure Dump_Forward (CP : Llamada.Model.Checkpoint) is
+      use Llamada.Transformer;
+      C : Config renames CP.Cfg;
+      S : Run_State;
+   begin
+      Allocate (S, C);
+      for Pos in 0 .. C.Seq_Len - 1 loop
+         declare
+            --  A fixed sequence from integer arithmetic, identical in C;
+            --  position 0 gets token 1, the BOS token.
+            Token : constant Natural := (Pos * 7919 + 1) mod C.Vocab_Size;
+         begin
+            Forward (CP, S, Token, Pos);
+            Put_Line
+              ("pos " & Img (Pos)
+               & " token " & Img (Token)
+               & " argmax " & Img (Argmax (S.Logits.all))
+               & " fnv " & Hex (Fnv (S.Logits.all)));
+            if Pos <= 2 or else Pos = C.Seq_Len - 1 then
+               Put_Vector ("logits.p" & Img (Pos), S.Logits.all);
+            end if;
+         end;
+      end loop;
+   end Dump_Forward;
 
 end Llamada.Diagnostics;

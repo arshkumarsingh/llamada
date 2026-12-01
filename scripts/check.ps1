@@ -9,7 +9,7 @@
 #
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
-    [ValidateSet('all', 'weights', 'math', 'kernels')]
+    [ValidateSet('all', 'weights', 'math', 'kernels', 'forward')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [int]$Show = 10   # mismatching lines to print per piece
@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$pieces = if ($Piece -eq 'all') { 'weights', 'math', 'kernels' } else { , $Piece }
+$pieces = if ($Piece -eq 'all') { 'weights', 'math', 'kernels', 'forward' } else { , $Piece }
 $failed = 0
 
 foreach ($p in $pieces) {

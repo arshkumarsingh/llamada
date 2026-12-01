@@ -27,4 +27,10 @@ package Llamada.Diagnostics is
    --  procedure on inputs taken from the (already verified) weights.
    procedure Dump_Kernels (CP : Llamada.Model.Checkpoint);
 
+   --  Piece "forward": the full forward pass over every position of a
+   --  fixed token sequence.  Per position, the argmax and an
+   --  order-sensitive hash of all the logits' bits; every logit for
+   --  positions 0, 1, 2 and the last.
+   procedure Dump_Forward (CP : Llamada.Model.Checkpoint);
+
 end Llamada.Diagnostics;
