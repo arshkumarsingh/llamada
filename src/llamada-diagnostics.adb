@@ -3,10 +3,14 @@ with Ada.Strings.Fixed;
 with Ada.Text_IO;
 with Ada.Unchecked_Conversion;
 
+with Llamada.Kernels;
+with Llamada.Math;
+
 package body Llamada.Diagnostics is
 
    use Ada.Text_IO;
    use Interfaces;
+   use Llamada.Kernels;
    use Llamada.Model;
 
    function Bits is new Ada.Unchecked_Conversion (Real, Unsigned_32);
@@ -76,6 +80,21 @@ package body Llamada.Diagnostics is
          & " last=" & Hex (FP.Last)
          & " bitsum=" & Trim (Unsigned_64'Image (FP.Sum)));
    end Put;
+
+   --  Every element's bits, eight per line, indexed from 0 whatever
+   --  V'First is.  Same format as vec() in ref_dump.c.
+   procedure Put_Vector (Label : String; V : Vector) is
+      Start : Natural := 0;
+   begin
+      while Start < V'Length loop
+         Put (Label & "[" & Img (Start) & "]");
+         for K in Start .. Natural'Min (Start + 8, V'Length) - 1 loop
+            Put (" " & Hex (Bits (V (V'First + K))));
+         end loop;
+         New_Line;
+         Start := Start + 8;
+      end loop;
+   end Put_Vector;
 
    procedure Probe (Label : String; M : Matrix; Layer, Row, Col : Natural) is
    begin
@@ -170,5 +189,98 @@ package body Llamada.Diagnostics is
          end if;
       end loop;
    end Dump_Weights;
+
+   procedure Dump_Math (CP : Llamada.Model.Checkpoint) is
+      D      : constant Positive := CP.Cfg.Dim;
+      L0     : Layer_Weights renames CP.W.Layers (0);
+      Input  : constant Vector_Access := new Vector (0 .. 3 * D - 1);
+      Output : constant Vector_Access := new Vector (0 .. 3 * D - 1);
+   begin
+      --  Positive values spanning several magnitudes: an embedding row
+      --  (~0.01-0.1), norm weights (~1-8) and a W1 row (~0.01).
+      for K in 0 .. D - 1 loop
+         Input (K)         := abs CP.W.Token_Embedding (1, K);
+         Input (D + K)     := abs L0.RMS_Att (K);
+         Input (2 * D + K) := abs L0.W1 (0, K);
+      end loop;
+
+      for K in Input'Range loop
+         Output (K) := Llamada.Math.Sqrt (Input (K));
+      end loop;
+      Put_Vector ("sqrt", Output.all);
+   end Dump_Math;
+
+   procedure Dump_Kernels (CP : Llamada.Model.Checkpoint) is
+      C  : Config renames CP.Cfg;
+      W  : Weights renames CP.W;
+      D  : constant Positive := C.Dim;
+      LW : Layer_Weights renames
+        W.Layers (if C.N_Layers > 1 then 1 else 0);
+
+      type Token_List is array (Positive range <>) of Natural;
+
+      X       : constant Vector_Access := new Vector (0 .. D - 1);
+      Xb      : constant Vector_Access := new Vector (0 .. D - 1);
+      Y       : constant Vector_Access := new Vector (0 .. D - 1);
+      Q       : constant Vector_Access := new Vector (0 .. D - 1);
+      Kv      : constant Vector_Access := new Vector (0 .. KV_Dim (C) - 1);
+      Hb      : constant Vector_Access := new Vector (0 .. C.Hidden_Dim - 1);
+      Xh      : constant Vector_Access := new Vector (0 .. C.Hidden_Dim - 1);
+      Logits  : constant Vector_Access := new Vector (0 .. C.Vocab_Size - 1);
+      Big_X   : constant Vector_Access := new Vector (0 .. D + 9);
+      Big_Out : constant Vector_Access := new Vector (0 .. D + 11);
+   begin
+      for Token of Token_List'(1, C.Vocab_Size - 1) loop
+         declare
+            Tag : constant String := "tok" & Img (Token) & ".";
+         begin
+            for K in X'Range loop
+               X (K) := W.Token_Embedding (Token, K);
+            end loop;
+
+            --  Each kernel is fed from the weights, which the weights
+            --  check has already proven identical, so a failure names
+            --  the kernel at fault.
+            RMS_Norm (Xb.all, X.all, LW.RMS_Att.all);
+            Put_Vector (Tag & "rmsnorm_att", Xb.all);
+
+            Y.all := X.all;
+            RMS_Norm (Y.all, W.RMS_Final.all);
+            Put_Vector (Tag & "rmsnorm_final_inplace", Y.all);
+
+            Matmul (Q.all, X.all, LW.Wq.all);
+            Put_Vector (Tag & "matmul_wq", Q.all);
+            Matmul (Kv.all, X.all, LW.Wk.all);
+            Put_Vector (Tag & "matmul_wk", Kv.all);
+            Matmul (Hb.all, X.all, LW.W1.all);
+            Put_Vector (Tag & "matmul_w1", Hb.all);
+            Matmul (Logits.all, X.all, W.Classifier.all);
+            Put_Vector (Tag & "matmul_wcls", Logits.all);
+
+            --  Chained, as in forward: the attention norm feeds Wq.
+            Matmul (Q.all, Xb.all, LW.Wq.all);
+            Put_Vector (Tag & "chain_wq", Q.all);
+
+            --  Inputs and outputs as slices that do not start at 0.  Each
+            --  must print the same bits as its plain case above.
+            Big_X (5 .. 4 + D) := X.all;
+            Matmul (Big_Out (7 .. 6 + D), Big_X (5 .. 4 + D), LW.Wq.all);
+            Put_Vector (Tag & "slice_wq", Big_Out (7 .. 6 + D));
+            RMS_Norm (Big_Out (7 .. 6 + D), Big_X (5 .. 4 + D),
+                      LW.RMS_Att.all);
+            Put_Vector (Tag & "slice_rmsnorm_att", Big_Out (7 .. 6 + D));
+            RMS_Norm (Big_X (5 .. 4 + D), W.RMS_Final.all);
+            Put_Vector
+              (Tag & "slice_rmsnorm_final_inplace", Big_X (5 .. 4 + D));
+         end;
+      end loop;
+
+      --  W2 takes Hidden_Dim inputs; use row 0 of W2 itself as the input.
+      for K in Xh'Range loop
+         Xh (K) := LW.W2 (0, K);
+      end loop;
+      Matmul (Y.all, Xh.all, LW.W2.all);
+      Put_Vector ("matmul_w2", Y.all);
+   end Dump_Kernels;
 
 end Llamada.Diagnostics;

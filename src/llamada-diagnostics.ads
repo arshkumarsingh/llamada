@@ -1,6 +1,10 @@
 with Llamada.Model;
 
 --  Ways to look at a loaded checkpoint from the command line.
+--
+--  The Dump_ procedures print exact bit patterns in the same format that
+--  tools/ref_dump.c prints for run.c, one subcommand per piece of the port,
+--  so scripts/check.ps1 can compare the two outputs line by line.
 package Llamada.Diagnostics is
 
    --  A human-readable overview: shape, parameter count, load time.
@@ -9,14 +13,18 @@ package Llamada.Diagnostics is
       CP           : Llamada.Model.Checkpoint;
       Load_Seconds : Duration);
 
-   --  The loader's view of every tensor as exact bit patterns, in the same
-   --  format tools/ref_dump.c prints for run.c's view, so the two outputs
-   --  can be compared line by line (scripts/check-loader.ps1).
-   --
-   --  Per tensor: first and last element and the wrap-around sum of all
-   --  bit patterns.  A sum cannot see a transposed square matrix, so it
-   --  also prints probe elements (layer, row, col) on both sides of the
-   --  diagonal.
+   --  Piece "weights": the loader's view of every tensor.  Per tensor, the
+   --  first and last element and the wrap-around sum of all bit patterns.
+   --  A sum cannot see a transposed square matrix, so it also prints probe
+   --  elements (layer, row, col) on both sides of the diagonal.
    procedure Dump_Weights (CP : Llamada.Model.Checkpoint);
+
+   --  Piece "math": Llamada.Math's functions over inputs taken from the
+   --  checkpoint, to compare with C's libm.
+   procedure Dump_Math (CP : Llamada.Model.Checkpoint);
+
+   --  Piece "kernels": every output element of RMS_Norm and Matmul on
+   --  inputs taken from the (already verified) weights.
+   procedure Dump_Kernels (CP : Llamada.Model.Checkpoint);
 
 end Llamada.Diagnostics;

@@ -6,7 +6,9 @@ package Llamada is
 
    --  Checkpoints store little-endian IEEE-754 binary32 values and run.c
    --  computes in C float, so every tensor element is one of these.
-   subtype Real is Interfaces.IEEE_Float_32;
+   --  A derived type (not a subtype), so its operators are declared here
+   --  and visible in every child package without "use Interfaces".
+   type Real is new Interfaces.IEEE_Float_32;
 
    type Vector is array (Natural range <>) of Real;
 
