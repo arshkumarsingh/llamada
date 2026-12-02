@@ -21,7 +21,10 @@ it, then stop for the user's review before starting the next.
   same compiled code (cause unknown): confirm which build is in `bin/` by
   contents, not by how long it takes (a development `llamada_dump.exe`
   contains "failed precondition" strings, a release one none), and don't
-  quote single timings as speed results.
+  quote single timings as speed results. Speed results come from
+  `scripts/speed.ps1`: ratios to `run.c` within rotated rounds, an A/A
+  pair for the noise, and each build's check sites counted in its
+  disassembly, so a build that claims to drop checks shows it.
 - `llamada` mirrors `run.c`'s command line. Options `run.c` would act on
   but the port can't yet must be refused with a message; options `run.c`
   itself ignores in that situation (`-p`, `-s` at temperature 0, `-y`
@@ -57,8 +60,9 @@ it, then stop for the user's review before starting the next.
   `--RTS` (from `gcc -print-file-name=adainclude`), prove with `--steps`
   and all provers, never a time limit, and clear
   `obj/<profile>/gnatprove` after renaming a unit. Run-time assertion
-  policy goes in `llamada.adc` (a pragma inside a generic body does not
-  reach instances made in other units); time one sampled development run
+  policy goes in `llamada.adc`: a pragma in `Llamada.Generic_Kernels`'
+  package body, outside the generic bodies, reaches no instance (one
+  first in each generic body does). Time one sampled development run
   after touching a loop invariant.
 - Tensors stay on the heap: `new Matrix (bounds)`, no aggregate
   initializers, never return a tensor from a function.

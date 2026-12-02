@@ -28,6 +28,8 @@
 #
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
+#   .\scripts\check.ps1 -Piece text -Llamada out\speed\proved\llamada.exe
+#                                         # "text" on another build
 #
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
@@ -36,6 +38,7 @@ param(
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
+    [string]$Llamada = 'bin\llamada.exe',   # the program "text" runs
     [int]$Show = 10   # mismatching lines to print per piece
 )
 $ErrorActionPreference = 'Stop'
@@ -137,7 +140,7 @@ function Test-Text {
         $ref, $case = $run
         $argLine = "$Checkpoint -z $Tokenizer $case"
         $cExit = Invoke-ToFile $ref $argLine 'out\text_c.out'
-        $aExit = Invoke-ToFile 'bin\llamada.exe' $argLine 'out\text_ada.out'
+        $aExit = Invoke-ToFile $Llamada $argLine 'out\text_ada.out'
         $c = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\text_c.out'))
         $a = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\text_ada.out'))
         $same = ($cExit -eq $aExit) -and

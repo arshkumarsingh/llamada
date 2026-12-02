@@ -21,7 +21,7 @@ on every vocabulary piece and a set of hand-picked texts; sampling
 `sample_topp` bit for bit, ties included; and `llamada` prints the same
 bytes as `run.c` for greedy and seeded runs, with or without a prompt
 (for non-ASCII prompts, `run.c` running with a UTF-8 code page; see
-"Things that bite"). Milestone 5 is under way: the kernels are generic
+"Things that bite"). Milestone 5 is done: the kernels are generic
 over their index types, and `Llamada.Shapes` gives each dimension of a
 model its own index type, so a kernel call with the wrong shapes is a
 compile error. `llamada` now runs on those types: it reads the header,
@@ -31,7 +31,11 @@ instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
 proves every index, range, overflow, division and initialization check
 in them, for the engine's typed instances with any `Config` that
 `Read_Config` accepts (the `prove` check), with 92 float overflow checks
-justified rather than proved. Next: the speed experiment.
+justified rather than proved. And the speed experiment: Ada's run-time
+checks cost about a third of the speed (the release build runs at 0.64
+of `run.c`'s), nearly all of it in the kernels, and with the checks of
+the proved kernels suppressed, the rest kept, `llamada` runs as fast as
+`run.c` (see "Speed"). Next: training.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -89,7 +93,7 @@ loaded in   24 ms
    - [x] The BPE encoder, and `-i` prompts at `-t 0` (both builds)
    - [x] Temperature and top-p sampling with `run.c`'s random numbers,
      seeded output byte-identical (both builds)
-5. [ ] Typed-index rewrite and SPARK-proven kernels
+5. [x] Typed-index rewrite and SPARK-proven kernels
    - [x] Kernels generic over index types; `Llamada.Shapes` with one index
      type per dimension, wrong-shaped calls rejected at compile time
      (typed instances bit-identical, both builds)
@@ -97,7 +101,8 @@ loaded in   24 ms
      `llamada` and the `forward` and `generate` dumps run on (both builds)
    - [x] SPARK proofs for the kernels: absence of run-time errors, float
      overflow justified
-   - [ ] The speed experiment
+   - [x] The speed experiment: with checks, 0.64x of `run.c`'s speed;
+     with the proved kernels' checks suppressed, the same speed as `run.c`
 6. [ ] Training, measured against stories15M's validation loss of 1.072
 
 ## How it is checked
@@ -279,8 +284,94 @@ loaded in   24 ms
 - **Speed.** GNAT is a GCC front end, and `scripts/build-ref.ps1` builds
   `run.c` with the GCC inside the same Alire toolchain. A tokens-per-second
   gap between the two comes from the code, not the compiler.
-- **The experiment** to write up at the end: C vs. Ada with checks on vs.
-  Ada with `pragma Suppress` vs. Ada with SPARK-proven kernels.
+
+## Speed
+
+`scripts/speed.ps1` times `run.c` against four builds of `llamada` from
+the same source, all with the release build's switches (`-O3 -gnatn`,
+contracts off), each from its own copy of `src/` in `out/speed/`:
+
+| Build | Checked at run time |
+| --- | --- |
+| `checks` | Ada's checks everywhere (index, range, overflow, division, ...): what `alr build --release` builds |
+| `suppressed` | Nothing (`-gnatp`), proved or not |
+| `proved` | Everything but the kernels, whose checks GNATprove proves cannot fail: `pragma Suppress (All_Checks)` added to each generic body in `Llamada.Generic_Kernels` |
+| `proved_pre` | As `proved`, plus every precondition |
+
+One session of ten rounds on 2 December 2026, stories15M, 256 tokens a
+run. In each round
+every program ran once per workload, in an order rotated from round to
+round; each Ada build's speed is its ratio to `run.c`'s in the same
+round, since this laptop's speed drifts. `checks` ran twice a round under
+two names (an A/A pair), which measures the noise.
+
+| Program | `-t 0`: tok/s | ratio to `run.c` | `-t 1 -p 0.9 -s 42`: tok/s | ratio to `run.c` |
+| --- | ---: | --- | ---: | --- |
+| `run.c` | 140.1 | | 117.6 | |
+| `checks` | 88.8 | 0.642 (0.585 - 0.705) | 81.6 | 0.688 (0.673 - 0.742) |
+| `checks` again (A/A) | 90.8 | 0.642 (0.612 - 0.742) | 80.4 | 0.683 (0.610 - 0.741) |
+| `suppressed` | 138.0 | 0.993 (0.938 - 1.155) | 117.8 | 0.992 (0.968 - 1.075) |
+| `proved` | 140.8 | 1.008 (0.942 - 1.177) | 116.6 | 0.996 (0.897 - 1.072) |
+| `proved_pre` | 139.9 | 0.991 (0.970 - 1.174) | 116.1 | 0.997 (0.958 - 1.079) |
+
+Medians, with the range of the ten ratios in brackets.
+
+- **The checks are the whole gap.** With them, `llamada` runs at 0.64 of
+  `run.c`'s speed (0.69 when sampling, where the C library's `qsort`,
+  the same in both, takes a share of the time). Without them in the
+  kernels, it runs as fast as `run.c`: the three unchecked builds' medians
+  are within 1% of `run.c`'s speed and within 2% of each other, while a
+  build's ratio moves by 10 to 20% from round to round (the A/A pair's
+  medians agree to within 0.005). Nothing here tells the three apart.
+- **The proof is what lets `proved` drop the checks.** It removes them
+  only where GNATprove shows they can't fail, and keeps the engine's,
+  loader's and tokenizer's, yet it is as fast as `suppressed`, which
+  removes every check: the checks that cost time are the kernels'. (One
+  instance it covers isn't itself analysed by GNATprove: the sampler's
+  softmax, an instance of `Vector_Ops` with the same actuals as
+  `Shapes.Vocab_Ops`, which is.)
+- **Why a third.** In `checks`, `Matmul`'s inner loop takes one element
+  per pass, with two overflow checks (on `J - W'First (2)` and
+  `X'First + ...`) and two comparisons (`X`'s index check) around one
+  `mulss` and one `addss`. In `proved`, GCC compiles the loop just as it
+  compiles `run.c`'s: four products at once (`mulps`), then added to the
+  sum one at a time, in order (four `addss`), since without fast-math it
+  keeps the float order. The checks add work and also stop that
+  vectorization.
+- **Checking preconditions costs nothing measurable.** The kernels are
+  proved for callers that meet their preconditions, and nothing proves
+  that the engine's calls do; `proved_pre` checks them at each call of a
+  kernel or one of its helpers (once per matmul row, once per RoPE pair),
+  not per multiply-add. This is the setup the SPARK User's Guide
+  recommends when unproved code calls proved code ("Safe Optimization of
+  Run-Time Checks").
+
+How the script makes sure of what it measures:
+
+- **Each build is what its name says.** It counts the calls to GNAT's
+  check-failure routines (`__gnat_rcheck_*`) per function in each
+  program's disassembly. `checks` has 301 in the port's own code (as many
+  as `alr build --release`'s `llamada.exe`): 16 in the out-of-line
+  kernels, 64 in `Forward` (where `-gnatn` inlines the others), 149 in the
+  loader and tokenizer. `suppressed` has none. `proved` has none in the
+  kernels, 30 in `Forward` (its own: the embedding, residuals, cache
+  rows), and the loader's and tokenizer's 149. A first try with the
+  pragma once in the enclosing package body changed none of the counts
+  (see "Things that bite"). Preconditions fail through another routine,
+  so for them it counts "failed precondition" messages naming
+  `llamada-generic_kernels`: 57 in `proved_pre`, none in the others.
+- **Each build still gives `run.c`'s output:** `check.ps1 -Piece text
+  -Llamada <build>` (its 48 command lines), the error paths (missing,
+  truncated and malformed checkpoints) as in `checks`, and every timed
+  run's output compared byte for byte with `run.c`'s.
+
+Limits: one laptop (an i9-14900HX, which mixes performance and
+efficiency cores; no core pinning), one model, one thread, and medians
+of ten rounds. `run.c` is built with `-O3` and without OpenMP; llama2.c's
+own fast builds use `-Ofast` and OpenMP, so its published numbers don't
+compare. Development builds' validity checks (`-gnatVa`) and contracts
+are not part of this. The release build `llamada` ships is still
+`checks`: the experiment's builds live in `out/speed/` only.
 
 ## Setup (Windows)
 
@@ -303,6 +394,7 @@ alr build                                   # Ada, -Og, contracts checked
 alr build --release                         # Ada, -O3, contracts off
 .\scripts\build-ref.ps1                     # bin\run_c.exe, run_c_utf8.exe, ref_dump.exe
 .\scripts\check.ps1                         # every piece vs. run.c
+.\scripts\speed.ps1                         # run.c vs. four Ada builds (see "Speed")
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\llamada_dump info models\stories15M.bin # checkpoint summary
@@ -345,7 +437,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
-| `scripts/` | C reference build and `check.ps1` |
+| `scripts/` | C reference build, `check.ps1`, and `speed.ps1` |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
 
@@ -567,12 +659,25 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 - **Loop invariants aren't checked at run time.** Softmax's invariant
   quantifies over the whole vector at every step, quadratic in the
   vocabulary: six sampled tokens took 76.6 s in a development build
-  instead of 0.7 s. A policy pragma in the generic body didn't reach the
-  instances made in other units (the sampler's softmax), so `llamada.adc`,
+  instead of 0.7 s. A policy pragma in `Llamada.Generic_Kernels`' package
+  body didn't reach the instances (see the next point), so `llamada.adc`,
   a configuration pragma file `llamada.gpr` compiles every unit with,
   turns their checking off. GNATprove uses them regardless. Preconditions,
   `Math`'s contracts and the ghost lemmas' preconditions stay checked in
   development builds.
+- **A pragma for the kernels has to be inside each generic body.** GNAT
+  compiles an instance from the generic's own text, with the pragmas in
+  force where the instance is made (in `Shapes`, inside `llamada`'s
+  main). `Llamada.Generic_Kernels` is an ordinary package whose body
+  holds the generic bodies, so one `pragma Suppress (All_Checks)` at the
+  top of it reached no instance: the `proved` build first came out with
+  exactly `checks`' 301 check sites. `speed.ps1` puts one first in each
+  generic body (`Vector_Ops`, `Matmul`, `Rotate`, `Rope`, `Attention`),
+  and checks the counts every time. Under `-gnatp` some calls to
+  `__gnat_rcheck_*` stay: explicit `raise` statements (`Ada.Numerics`'
+  domain errors, in its instance in `Math`) and finalization's
+  `Program_Error`. No pragma removes those, and `speed.ps1` doesn't
+  count them.
 - **`Read_Config` refuses oversized headers.** `Model.Valid` (what the
   proofs assume of a `Config`) bounds every dimension, and `n_heads *
   seq_len`, by 2^24; a header beyond it is a `Format_Error`, not an
