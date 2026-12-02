@@ -27,11 +27,19 @@ it, then stop for the user's review before starting the next.
   itself ignores in that situation (`-p`, `-s` at temperature 0, `-y`
   outside chat) may be read and ignored. Add new behavior to the `text`
   piece's command lines in `check.ps1`.
+- Arguments stay UTF-8, as GNAT's `Ada.Command_Line` gives them (the
+  user's choice). `run.c` on Windows gets the ANSI code page instead, so
+  `text` cases with non-ASCII bytes compare against `bin/run_c_utf8.exe`
+  (`run.c` linked with `tools/utf8.manifest`), the rest against
+  `bin/run_c.exe`. Build non-ASCII strings in `check.ps1` from code
+  points. Still different, and not a case: `"a""b"`, which the C runtime
+  reads as `a"b` and GNAT as `ab`.
 - Prefer calling run.c's real functions over lifted copies. `generate`
   calls the real `generate()` through a stand-in tokenizer whose pieces
   are the token ids ("9038\n"); only prompts given as ids need the lifted
   loop. Add hand-built inputs for paths real data never takes (argmax
-  ties, BOS inside a prompt).
+  ties, BOS inside a prompt, a vocabulary built with
+  `Llamada.Tokenizer.Hand_Built` and by hand in `ref_dump.c`).
   Development builds check contracts only because `alire.toml` sets
   `development.contracts = "Yes"`; release leaves them off. Leave `bin/`
   holding the development build. Before adding any `-march` flag, pin

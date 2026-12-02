@@ -19,8 +19,14 @@ with Llamada.Transformer;
 --    llamada <checkpoint> [-t temp] [-p topp] [-s seed] [-n steps]
 --            [-i prompt] [-z tokenizer] [-m mode] [-y system prompt]
 --
---  For now only greedy generation (-t 0) from an empty prompt.  Sampling,
---  prompts and chat arrive in milestone 4 and are refused until then.
+--  For now only greedy generation (-t 0).  Sampling and chat arrive later
+--  in milestone 4 and are refused until then.
+--
+--  Arguments come through Ada.Command_Line, which on Windows gives them as
+--  UTF-8, as every program gets them on Linux.  run.c on Windows gets them
+--  in the ANSI code page instead ("café" as 63 61 66 E9, characters outside
+--  it as '?'), so for non-ASCII prompts llamada matches run.c built to run
+--  with a UTF-8 code page (bin/run_c_utf8.exe), not bin/run_c.exe.
 procedure Llamada_Main is
    use Ada.Command_Line;
    use Ada.Strings.Unbounded;
@@ -64,7 +70,7 @@ procedure Llamada_Main is
       Put_Line (Standard_Error,
                 "  -y <string> (optional) system prompt in chat mode");
       Put_Line (Standard_Error,
-                "For now: only -t 0 with an empty prompt, in generate mode.");
+                "For now: only -t 0, in generate mode.");
       raise Usage_Error;
    end Usage;
 
@@ -152,10 +158,6 @@ begin
       raise Not_Yet with
         "sampling (temperature above 0) arrives in milestone 4; use -t 0";
    end if;
-   if Length (Prompt) > 0 then
-      raise Not_Yet with
-        "prompts need the BPE encoder, which arrives in milestone 4";
-   end if;
 
    declare
       CP    : Llamada.Model.Checkpoint;
@@ -192,9 +194,20 @@ begin
       end;
 
       Llamada.Transformer.Allocate (State, CP.Cfg);
-      Llamada.Generation.Generate
-        (CP, State, (1 => Llamada.Generation.BOS), Steps,
-         Print_Piece'Access, Positions);
+      declare
+         Text   : constant String := To_String (Prompt);
+         Tokens : Llamada.Token_Array (1 .. Text'Length + 3);
+         Count  : Natural;
+      begin
+         --  As run.c's generate (): BOS in front, no EOS.  (Its check for
+         --  an empty result cannot fire: BOS is always there.)
+         Llamada.Tokenizer.Encode
+           (Tok, Text, Add_BOS => True, Add_EOS => False,
+            Tokens => Tokens, Count => Count);
+         Llamada.Generation.Generate
+           (CP, State, Tokens (1 .. Count), Steps,
+            Print_Piece'Access, Positions);
+      end;
       Write ((1 => ASCII.LF));
 
       --  run.c's speed report, on stderr: steps after the first, per

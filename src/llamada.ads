@@ -21,4 +21,16 @@ package Llamada is
    type Vector_Access is access Vector;
    type Matrix_Access is access Matrix;
 
+   --  Token ids, as the tokenizer produces them and generation consumes
+   --  them.
+   type Token_Array is array (Positive range <>) of Natural;
+
+   --  Beginning of sequence.  Encoding puts it in front of every prompt,
+   --  decoding drops the leading space of the piece after it, and run.c
+   --  ends generation as soon as the model predicts it again.
+   BOS : constant := 1;
+
+   --  End of sequence.  Encoding can append it; it stops nothing.
+   EOS : constant := 2;
+
 end Llamada;

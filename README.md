@@ -15,8 +15,11 @@ the full forward pass produces the same logits as `run.c`'s `forward()`,
 bit for bit, at every position of a 256-token sequence, in development
 and release builds. Milestone 3 is done: `llamada -t 0` prints the same
 bytes as `run.c -t 0`, and exits the same way, over a set of command
-lines. Next is milestone 4: the BPE encoder (prompts) and sampling at
-temperatures above 0.
+lines. Milestone 4 is under way: the BPE encoder matches `run.c`'s
+`encode()` on every vocabulary piece and a set of hand-picked texts, and
+`llamada -t 0 -i "..."` continues a prompt exactly as `run.c` does
+(for non-ASCII prompts, `run.c` running with a UTF-8 code page; see
+"Things that bite"). Next is sampling at temperatures above 0.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -33,11 +36,14 @@ OK   kernels  23310 lines match run.c bit for bit
 OK   forward  16256 lines match run.c bit for bit
 OK   generate 319 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
-OK   text     14 command lines give run.c's bytes and exit code
+OK   encode   32094 lines match run.c bit for bit
+OK   text     27 command lines give run.c's bytes and exit code
 ```
 
-The release build runs this in under half a minute; the development
-build (`-Og`, every check on) takes several times longer. On this laptop
+The release build runs this in under a minute; the development build
+(`-Og`, every check on) takes many times longer, minutes rather than
+seconds, since `encode` and `text` run thousands of encodings and
+hundreds of positions with every check on. On this laptop
 the development build's `forward` dump has taken anywhere from about
 16 s to 60 s, from the same compiled objects; the cause isn't known, so
 single timings mean little.
@@ -65,6 +71,8 @@ loaded in   24 ms
    - [x] Decoding tokens to text, and `llamada <ckpt> -t 0` printing the
      same bytes as `run_c.exe <ckpt> -t 0` (both builds)
 4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
+   - [x] The BPE encoder, and `-i` prompts at `-t 0` (both builds)
+   - [ ] Temperature and top-p sampling with `run.c`'s random numbers
 5. [ ] Typed-index rewrite and SPARK-proven kernels
 6. [ ] Training, measured against stories15M's validation loss of 1.072
 
@@ -75,7 +83,8 @@ loaded in   24 ms
   reorders float arithmetic).
 - **Piece by piece.** `tools/ref_dump.c` runs `run.c`'s own functions and
   `bin/llamada_dump` runs the Ada port, with the same subcommand per piece
-  (`weights`, `math`, `kernels`, `forward`, `generate`, `decode`) and the
+  (`weights`, `math`, `kernels`, `forward`, `generate`, `decode`,
+  `encode`) and the
   same output: exact bit patterns. Each kernel is fed from the weights
   rather than another kernel's output, so a failure names the kernel at
   fault. `forward` runs a fixed 256-token sequence
@@ -87,15 +96,30 @@ loaded in   24 ms
   instead of text. Prompts given as ids use `generate()`'s loop lifted
   verbatim, since `encode()` would mangle the stand-in vocabulary.
   `decode` runs `run.c`'s real `decode()` on all 32,000 tokens, after BOS
-  and not, with whether `safe_printf()` would print the result.
+  and not, with whether `safe_printf()` would print the result. `encode`
+  runs `run.c`'s real `encode()` on every vocabulary piece as text; on
+  hand-picked texts (runs of one letter or of spaces, where equal scores
+  make the leftmost merge matter; tabs and newlines, which fall back to
+  byte tokens; the special tokens' text; UTF-8 of one to four bytes;
+  Latin-1; broken UTF-8), the first two with every combination of BOS and
+  EOS; on long texts (a sentence repeated, 20 consecutive pieces glued);
+  and on a 12-piece vocabulary built by hand for what `tokenizer.bin`
+  never does (BOS merging with the next token, a pair scoring exactly the
+  starting best of -1e10, a would-be merge with EOS, an outright tie).
   `scripts/check.ps1` compares them line by line.
 - **End to end.** The `text` piece runs `run_c.exe` and `llamada.exe`
-  themselves with 14 command lines (default steps, `-n 1`, `-n 40`; `-n
+  themselves with 27 command lines (default steps, `-n 1`, `-n 40`; `-n
   0`, `-n 1000` and `-n -5`, which all mean `seq_len`; `-i ""`; `-t 0.0`
   with unused `-p` and `-s`; `-t abc`, `-t -1` and `-n 12abc` as atof and
-  atoi read them; a missing value, an unknown flag and an empty one) and
+  atoi read them; a missing value, an unknown flag and an empty one;
+  prompts: plain, cut short by `-n 4`, with leading, doubled and trailing
+  spaces, with quotes and punctuation, a single letter, the special
+  tokens' text, and `café`, `naïve résumé`, `日本語` and a dog emoji) and
   compares the bytes each writes to stdout, through `cmd` redirection
   into files so PowerShell never re-encodes them, plus the exit codes.
+  The non-ASCII prompts run against `run_c_utf8.exe`, the same `run.c`
+  linked with a manifest that gives it UTF-8 as its code page, with one
+  ASCII line to show the manifest changes nothing else.
 - **Every check was made to fail on purpose** before it was trusted: a
   transposed matrix for `weights`, `sqrt` nudged by one ULP for
   `math`, and for `kernels` a regrouped multiply, a double accumulator,
@@ -112,10 +136,24 @@ loaded in   24 ms
   all: Ada's index check stopped it, release build included. C has no
   such check; `generate()` would read an unset element of its prompt
   buffer. For `decode` and `text`: no space stripped after BOS (both
-  failed), Latin-1's idea of printable instead of C's (only `decode`
-  failed, on the 96 byte tokens `<0xA0>` to `<0xFF>`; the greedy story is
-  plain ASCII), and no clamp on a negative temperature (only the `-t -1`
-  case failed).
+  failed), Latin-1's idea of printable instead of C's (at first only
+  `decode` failed, on the 96 byte tokens `<0xA0>` to `<0xFF>`, as the
+  greedy story is plain ASCII; since the UTF-8 prompts, the dog-emoji
+  case in `text` fails too, with 2 extra bytes: of its four fallback
+  bytes, `F0` and `B6` are graphic in Latin-1), and no clamp on a negative temperature (only the `-t -1`
+  case failed). For `encode`: no `" "` token in front (every line but the
+  eight empty texts failed); ties going to the rightmost pair (52 lines:
+  34 vocabulary pieces, `aaaa` and `aaaaaaa`, and 16 hand-built lines,
+  `aaa` and those where `ab`, at exactly -1e10, now merged; no run of
+  spaces failed, as they end in the same tokens either way); byte
+  fallback off by one (18 lines); and three that only the hand-built
+  vocabulary caught: the merge scan skipping BOS, EOS added before
+  merging, and a starting best of -1e11 instead of -1e10. Cutting
+  characters at three bytes instead of four failed only 3 lines, all in
+  the every-piece sweep: `😀` alone isn't a piece, so it falls back to
+  bytes either way. For the prompt cases in `text`: `llamada` encoding
+  `""` in place of its prompt failed 7 of the 8; the eighth, `Once upon a
+  time`, is what greedy writes from an empty prompt anyway.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -147,36 +185,44 @@ submodule pinned to the `run.c` that the port is checked against.
 ```powershell
 alr build                                   # Ada, -Og, contracts checked
 alr build --release                         # Ada, -O3, contracts off
-.\scripts\build-ref.ps1                     # bin\run_c.exe, bin\ref_dump.exe
+.\scripts\build-ref.ps1                     # bin\run_c.exe, run_c_utf8.exe, ref_dump.exe
 .\scripts\check.ps1                         # every piece vs. run.c
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\llamada_dump info models\stories15M.bin # checkpoint summary
 ```
 
+```powershell
+bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -n 60 -i "One day, Tom and his dog"
+```
+
 `llamada` takes `run.c`'s flags with `run.c`'s defaults, so without
-`-t 0` it means temperature 1.0 and refuses (sampling is milestone 4), as
-it does a non-empty `-i` prompt and `-m chat`. `-p`, `-s` and `-y` are
-read and ignored, as `run.c` ignores them at temperature 0 and outside
-chat. Numbers go through C's own `atof` and `atoi`, so odd inputs parse
-as in `run.c` (`-t abc` is 0, `-n 12abc` is 12; both are `text` cases).
+`-t 0` it means temperature 1.0 and refuses (sampling comes later in
+milestone 4), as it does `-m chat`. Arguments are read as UTF-8, so
+`-i "café"` means `café` (see "Things that bite" for how `run.c` on
+Windows differs). `-p`, `-s` and `-y` are read and ignored, as
+`run.c` ignores them at temperature 0 and outside chat. Numbers go
+through C's own `atof` and `atoi`, so odd inputs parse as in `run.c`
+(`-t abc` is 0, `-n 12abc` is 12; both are `text` cases).
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix` |
+| `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix`, `Token_Array`, `BOS`, `EOS` |
 | `src/llamada-model.ad[sb]` | `Config`, per-layer `Weights`, `Load` |
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
 | `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU` |
 | `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token (`Argmax` for now) |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids |
-| `src/llamada-tokenizer.ad[sb]` | `tokenizer.bin`, `Decode`, `safe_printf`'s filter |
+| `src/llamada-tokenizer.ad[sb]` | `tokenizer.bin`, `Encode` (BPE), `Decode`, `safe_printf`'s filter |
+| `src/llamada-tokenizer-hand_built.ad[sb]` | Tokenizers from a hand-written vocabulary, for checks |
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
+| `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `scripts/` | C reference build and `check.ps1` |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
@@ -263,11 +309,42 @@ as in `run.c` (`-t abc` is 0, `-n 12abc` is 12; both are `text` cases).
   Windows turns `\n` into `\r\n` the same way for both (checked: 4 `CRLF`
   in the 817-byte story, byte-identical). `Ada.Text_IO` was avoided
   because it adds its own processing, and the build's UTF-8 setting
-  (`-gnatW8`) may re-encode bytes above 127. No byte above 127 has gone
-  through `llamada`'s output yet: the greedy story is plain ASCII.
-- **Milestone 3 covers the empty prompt only.** That's the only prompt
-  `llamada` accepts until the encoder lands, so `run.c`'s real
-  `generate()` with a text prompt is still unchecked.
+  (`-gnatW8`) may re-encode bytes above 127. Bytes above 127 do go
+  through it now, byte-identical to `run.c`: the `café` and `日本語`
+  prompts are printed back.
+- **`llamada` and `run.c` don't receive the same arguments on Windows,
+  by choice.** The C runtime hands `run.c` its arguments in the ANSI code
+  page: `café` arrives as `63 61 66 E9`, and `日本` as `??`. GNAT's
+  runtime hands them to `llamada` as UTF-8 (`63 61 66 C3 A9`), which is
+  what every program gets on Linux, and `llamada` keeps it that way. So
+  for `-i café`, plain `run_c.exe` writes a different story (`caf was
+  walking down the street...`: its lone `0xE9` byte becomes a byte token
+  that `safe_printf` drops) from `llamada`'s (`café was a happy
+  place...`). The check compares non-ASCII prompts with
+  `run_c_utf8.exe`, `run.c` linked with `tools/utf8.manifest`, which
+  makes Windows run it with UTF-8 as its code page; with that, the two
+  programs got identical bytes for every non-ASCII argument probed. One
+  difference remains and is not a case: the C runtime reads `"a""b"` as
+  `a"b` and GNAT as `ab`. Both expand wildcards (`*.c`, even quoted) to
+  file names, and both read `\"` inside quotes the same.
+- **The encoder merges pieces as stored.** A byte token joins a merge
+  candidate as its text, `<0x0A>`, not as the byte, and BOS (`\n<s>\n`
+  in `tokenizer.bin`) is scanned like any token, though it never merges
+  there. Merging stops at the first round where no adjacent pair is in
+  the vocabulary, and of equal scores the leftmost pair wins. That
+  matters for spaces: the 16 pieces that are runs of 1 to 16 spaces all
+  score -1e9.
+- **Lookups are exact matches on unique pieces.** `run.c` sorts the
+  vocabulary with `qsort` and searches it with `bsearch`; `llamada` sorts
+  with `Ada.Containers.Generic_Array_Sort` and searches by hand. Both
+  order bytes as unsigned values, and since no two pieces in
+  `tokenizer.bin` are equal (checked, as C strings), any search finds the
+  same id. With duplicates, `run.c`'s answer would depend on its C
+  library's `qsort`.
+- **Two encoder paths have never run.** `Encode` raises `Format_Error`
+  for a vocabulary with no `" "` piece, where `run.c` would read outside
+  its arrays; and it cuts text at a NUL byte as C would, which no
+  command-line argument can contain.
 - **Some command-line rules need the development build to be seen.**
   The greedy story stops at position 222, so removing the clamp that
   turns `-n 1000` into `seq_len` changes no output; in release it passes

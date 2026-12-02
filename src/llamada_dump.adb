@@ -17,17 +17,22 @@ procedure Llamada_Dump is
    use type Ada.Real_Time.Time;
 
    --  One literal per piece; 'Value parses the subcommand (any case).
-   type Command is (Info, Weights, Math, Kernels, Forward, Generate, Decode);
+   type Command is
+     (Info, Weights, Math, Kernels, Forward, Generate, Decode, Encode);
 
    procedure Usage is
    begin
       Put_Line
         (Standard_Error,
          "usage: llamada_dump"
-         & " <info|weights|math|kernels|forward|generate|decode>"
+         & " <info|weights|math|kernels|forward|generate|decode|encode>"
          & " <checkpoint.bin> [tokenizer.bin]");
       Set_Exit_Status (Failure);
    end Usage;
+
+   --  run.c's default tokenizer path, unless one is given.
+   function Tokenizer_Path return String is
+     (if Argument_Count = 3 then Argument (3) else "tokenizer.bin");
 
    Which : Command;
    CP    : Llamada.Model.Checkpoint;
@@ -59,11 +64,8 @@ begin
       when Kernels  => Llamada.Diagnostics.Dump_Kernels (CP);
       when Forward  => Llamada.Diagnostics.Dump_Forward (CP);
       when Generate => Llamada.Diagnostics.Dump_Generate (CP);
-      when Decode   =>
-         --  run.c's default tokenizer path, unless one is given.
-         Llamada.Diagnostics.Dump_Decode
-           (CP,
-            (if Argument_Count = 3 then Argument (3) else "tokenizer.bin"));
+      when Decode   => Llamada.Diagnostics.Dump_Decode (CP, Tokenizer_Path);
+      when Encode   => Llamada.Diagnostics.Dump_Encode (CP, Tokenizer_Path);
    end case;
 exception
    when E : Llamada.Model.Format_Error

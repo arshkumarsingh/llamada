@@ -5,13 +5,6 @@ with Llamada.Transformer;
 --  Turning tokens into text is the caller's business, through Emit.
 package Llamada.Generation is
 
-   --  Beginning of sequence.  Every prompt starts with it, and run.c ends
-   --  generation as soon as the model predicts it again.  (The
-   --  end-of-sequence token, 2, does not stop anything.)
-   BOS : constant := 1;
-
-   type Token_Array is array (Positive range <>) of Natural;
-
    --  Run Prompt's first token at position 0, force the rest of the
    --  prompt one position at a time, then choose each next token greedily
    --  (temperature 0).  Stops after Steps positions, or as soon as the

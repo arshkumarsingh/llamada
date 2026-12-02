@@ -1,3 +1,4 @@
+with Ada.Containers.Generic_Array_Sort;
 with Ada.Streams.Stream_IO;
 with Interfaces;
 
@@ -6,7 +7,42 @@ package body Llamada.Tokenizer is
    use Ada.Streams.Stream_IO;
    use type Interfaces.Integer_32;
 
-   BOS : constant := 1;
+   --  str_lookup's answer when a string is not in the vocabulary.
+   Not_Found : constant := -1;
+
+   --  run.c's pieces are C strings, which end at the first NUL byte.  So
+   --  "<0x00>" decodes to the empty string, not to one NUL.
+   function C_String (S : String) return String is
+   begin
+      for K in S'Range loop
+         if S (K) = ASCII.NUL then
+            return S (S'First .. K - 1);
+         end if;
+      end loop;
+      return S;
+   end C_String;
+
+   procedure Index (T : in out Tokenizer) is
+      --  run.c's compare_tokens is strcmp, which orders bytes as unsigned
+      --  values; so does Ada's "<" on String, Character'Pos being 0 ..
+      --  255.  A proper prefix sorts first in both.
+      function Before (Left, Right : Natural) return Boolean is
+        (T.Pieces (Left).all < T.Pieces (Right).all);
+
+      procedure Sort is new Ada.Containers.Generic_Array_Sort
+        (Index_Type   => Natural,
+         Element_Type => Natural,
+         Array_Type   => Id_Array,
+         "<"          => Before);
+   begin
+      T.Sorted := new Id_Array (T.Pieces'Range);
+      T.Longest := 0;
+      for Id in T.Pieces'Range loop
+         T.Sorted (Id) := Id;
+         T.Longest := Natural'Max (T.Longest, T.Pieces (Id)'Length);
+      end loop;
+      Sort (T.Sorted.all);
+   end Index;
 
    procedure Load (T : out Tokenizer; Path : String; Vocab_Size : Positive)
    is
@@ -18,8 +54,9 @@ package body Llamada.Tokenizer is
       Open (F, In_File, Path);
       S := Stream (F);
 
+      --  max_token_length: run.c sizes a buffer with it; Index measures
+      --  the pieces instead.
       Interfaces.Integer_32'Read (S, Header);
-      T.Max_Token_Length := Natural (Header);
       T.Pieces := new Piece_Array (0 .. Vocab_Size - 1);
       T.Scores := new Vector (0 .. Vocab_Size - 1);
 
@@ -30,11 +67,16 @@ package body Llamada.Tokenizer is
             raise Format_Error with
               Path & ": token" & Natural'Image (I) & " has a negative length";
          end if;
-         T.Pieces (I) := new String (1 .. Natural (Length));
-         String'Read (S, T.Pieces (I).all);
+         declare
+            Bytes : String (1 .. Natural (Length));
+         begin
+            String'Read (S, Bytes);
+            T.Pieces (I) := new String'(C_String (Bytes));
+         end;
       end loop;
 
       Close (F);
+      Index (T);
    exception
       when End_Error =>
          Close (F);
@@ -49,6 +91,166 @@ package body Llamada.Tokenizer is
 
    function Vocab_Size (T : Tokenizer) return Natural is
      (if T.Pieces = null then 0 else T.Pieces'Length);
+
+   function Piece (T : Tokenizer; Token : Natural) return String is
+     (T.Pieces (Token).all);
+
+   --  run.c's str_lookup: the id whose piece is exactly S, or Not_Found.
+   --  A binary search over Sorted, as bsearch does; pieces are unique, so
+   --  any search finds the same id.
+   function Lookup (T : Tokenizer; S : String) return Integer is
+      Low  : Integer := T.Sorted'First;
+      High : Integer := T.Sorted'Last;
+   begin
+      while Low <= High loop
+         declare
+            Mid : constant Natural := Low + (High - Low) / 2;
+            Id  : constant Natural := T.Sorted (Mid);
+         begin
+            if S = T.Pieces (Id).all then
+               return Id;
+            elsif S < T.Pieces (Id).all then
+               High := Mid - 1;
+            else
+               Low := Mid + 1;
+            end if;
+         end;
+      end loop;
+      return Not_Found;
+   end Lookup;
+
+   --  A UTF-8 continuation byte, 2#10xx_xxxx#.  run.c tests
+   --  (*c & 0xC0) == 0x80 on a signed char; the low eight bits, and so
+   --  the answer, are the same.
+   function Is_Continuation (C : Character) return Boolean is
+     (Character'Pos (C) in 16#80# .. 16#BF#);
+
+   procedure Encode
+     (T       : Tokenizer;
+      Text    : String;
+      Add_BOS : Boolean;
+      Add_EOS : Boolean;
+      Tokens  : out Token_Array;
+      Count   : out Natural)
+   is
+      Source : constant String := C_String (Text);
+
+      --  run.c's tokens[] and *n_tokens, with Tokens'First as tokens[0].
+      F : constant Positive := Tokens'First;
+      N : Natural := 0;
+
+      procedure Push (Id : Natural) is
+      begin
+         Tokens (F + N) := Id;
+         N := N + 1;
+      end Push;
+
+      --  run.c's str_buffer, split in two: one UTF-8 character (at most
+      --  four bytes, run.c's str_len < 4) and one merge candidate (two
+      --  pieces).
+      Codepoint : String (1 .. 4);
+      Len       : Natural := 0;
+      Pair      : String (1 .. 2 * T.Longest);
+   begin
+      if Add_BOS then
+         Push (BOS);
+      end if;
+
+      --  sentencepiece's add_dummy_prefix: a space in front of any
+      --  non-empty text, as its own token to start with.
+      if Source'Length > 0 then
+         declare
+            Space : constant Integer := Lookup (T, " ");
+         begin
+            if Space = Not_Found then
+               raise Format_Error with "the vocabulary has no "" "" piece";
+            end if;
+            Push (Space);
+         end;
+      end if;
+
+      --  One token per UTF-8 character, or one per byte for characters
+      --  the vocabulary lacks.
+      for K in Source'Range loop
+         --  A byte that does not continue a character starts a new one.
+         if not Is_Continuation (Source (K)) then
+            Len := 0;
+         end if;
+         Len := Len + 1;
+         Codepoint (Len) := Source (K);
+
+         --  Read on while the next byte continues this character (run.c
+         --  looks at the byte after the last, its terminating NUL, which
+         --  never does), up to four bytes.
+         if not (K < Source'Last
+                 and then Is_Continuation (Source (K + 1))
+                 and then Len < 4)
+         then
+            declare
+               Id : constant Integer := Lookup (T, Codepoint (1 .. Len));
+            begin
+               if Id /= Not_Found then
+                  Push (Id);
+               else
+                  --  Byte fallback: byte B is token B + 3, after <unk>,
+                  --  <s> and </s>.
+                  for B of Codepoint (1 .. Len) loop
+                     Push (Character'Pos (B) + 3);
+                  end loop;
+               end if;
+            end;
+            --  A stray continuation byte next starts afresh.
+            Len := 0;
+         end if;
+      end loop;
+
+      --  Merge the best adjacent pair until none is in the vocabulary.
+      --  Pairs are the stored pieces side by side, BOS included (a byte
+      --  token contributes its text, "<0x0A>", not the byte).
+      loop
+         declare
+            Best_Score : Real := -1.0E10;
+            Best_Id    : Integer := Not_Found;
+            Best_Idx   : Integer := -1;
+         begin
+            for I in 0 .. N - 2 loop
+               declare
+                  A  : String renames T.Pieces (Tokens (F + I)).all;
+                  B  : String renames T.Pieces (Tokens (F + I + 1)).all;
+                  L  : constant Natural := A'Length + B'Length;
+                  Id : Integer;
+               begin
+                  Pair (1 .. A'Length) := A;
+                  Pair (A'Length + 1 .. L) := B;
+                  Id := Lookup (T, Pair (1 .. L));
+                  --  Strictly greater: of equal scores, the leftmost
+                  --  pair wins.
+                  if Id /= Not_Found and then T.Scores (Id) > Best_Score
+                  then
+                     Best_Score := T.Scores (Id);
+                     Best_Id := Id;
+                     Best_Idx := I;
+                  end if;
+               end;
+            end loop;
+
+            exit when Best_Idx = -1;
+
+            --  The pair becomes one token; the rest shift down by one.
+            Tokens (F + Best_Idx) := Best_Id;
+            for I in Best_Idx + 1 .. N - 2 loop
+               Tokens (F + I) := Tokens (F + I + 1);
+            end loop;
+            N := N - 1;
+         end;
+      end loop;
+
+      --  EOS goes on after merging, so it never merges.
+      if Add_EOS then
+         Push (EOS);
+      end if;
+      Count := N;
+   end Encode;
 
    function Is_Hex (C : Character) return Boolean is
      (C in '0' .. '9' | 'A' .. 'F' | 'a' .. 'f');
@@ -83,18 +285,6 @@ package body Llamada.Tokenizer is
       return True;
    end Byte_Value;
 
-   --  S as C sees it: run.c's pieces are C strings, which end at the first
-   --  NUL byte.  So "<0x00>" decodes to the empty string, not to one NUL.
-   function C_String (S : String) return String is
-   begin
-      for K in S'Range loop
-         if S (K) = ASCII.NUL then
-            return S (S'First .. K - 1);
-         end if;
-      end loop;
-      return S;
-   end C_String;
-
    function Decode (T : Tokenizer; Prev, Token : Natural) return String is
       Piece : String renames T.Pieces (Token).all;
       First : Positive := Piece'First;
@@ -111,7 +301,7 @@ package body Llamada.Tokenizer is
       if Byte_Value (Piece (First .. Piece'Last), Value) then
          return C_String ((1 => Character'Val (Value)));
       end if;
-      return C_String (Piece (First .. Piece'Last));
+      return Piece (First .. Piece'Last);
    end Decode;
 
    --  isprint and isspace as in the "C" locale, which run.c never leaves.

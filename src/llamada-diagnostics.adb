@@ -1,5 +1,6 @@
 with Ada.Characters.Handling;
 with Ada.Strings.Fixed;
+with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Ada.Unchecked_Conversion;
 
@@ -8,6 +9,7 @@ with Llamada.Kernels;
 with Llamada.Math;
 with Llamada.Sampling;
 with Llamada.Tokenizer;
+with Llamada.Tokenizer.Hand_Built;
 with Llamada.Transformer;
 
 package body Llamada.Diagnostics is
@@ -49,6 +51,25 @@ package body Llamada.Diagnostics is
    function Hex (U : Unsigned_64) return String is
      (Hex (Unsigned_32 (Shift_Right (U, 32)))
       & Hex (Unsigned_32 (U and 16#FFFF_FFFF#)));
+
+   --  The bytes of S as two hex digits each, "-" for none.
+   function Hex_Bytes (S : String) return String is
+      Result : String (1 .. 2 * S'Length);
+   begin
+      if S'Length = 0 then
+         return "-";
+      end if;
+      for K in S'Range loop
+         declare
+            Two : constant String :=
+              Hex (Unsigned_32 (Character'Pos (S (K))));
+            J   : constant Positive := 2 * (K - S'First) + 1;
+         begin
+            Result (J .. J + 1) := Two (7 .. 8);
+         end;
+      end loop;
+      return Result;
+   end Hex_Bytes;
 
    --  An order-sensitive hash of every element's bits (FNV-1a over 32-bit
    --  words), the same as fnv() in ref_dump.c.
@@ -701,25 +722,6 @@ package body Llamada.Diagnostics is
 
       T : Llamada.Tokenizer.Tokenizer;
 
-      --  The bytes as two hex digits each, "-" for none.
-      function Hex_Bytes (S : String) return String is
-         Result : String (1 .. 2 * S'Length);
-      begin
-         if S'Length = 0 then
-            return "-";
-         end if;
-         for K in S'Range loop
-            declare
-               Two : constant String :=
-                 Hex (Unsigned_32 (Character'Pos (S (K))));
-               J   : constant Positive := 2 * (K - S'First) + 1;
-            begin
-               Result (J .. J + 1) := Two (7 .. 8);
-            end;
-         end loop;
-         return Result;
-      end Hex_Bytes;
-
       function Field (Piece : String) return String is
         (" " & Hex_Bytes (Piece)
          & (if Printable (Piece)'Length > 0 then " 1" else " 0"));
@@ -729,8 +731,209 @@ package body Llamada.Diagnostics is
          Put_Line
            (Img (Id)
             & Field (Decode (T, 0, Id))
-            & Field (Decode (T, Llamada.Generation.BOS, Id)));
+            & Field (Decode (T, BOS, Id)));
       end loop;
    end Dump_Decode;
+
+   --  The test texts below are written with C's escapes, so that they read
+   --  the same as ref_dump.c's: \t, \n, \r and \xHH (exactly two hex
+   --  digits; the C list splits a literal where a hex digit follows).
+   function Unescape (S : String) return String is
+      function Digit (C : Character) return Natural is
+        (case C is
+            when '0' .. '9' => Character'Pos (C) - Character'Pos ('0'),
+            when 'A' .. 'F' => Character'Pos (C) - Character'Pos ('A') + 10,
+            when others     => raise Program_Error with "bad hex digit");
+
+      Result : String (1 .. S'Length);
+      N      : Natural := 0;
+      K      : Positive := S'First;
+   begin
+      while K <= S'Last loop
+         N := N + 1;
+         if S (K) = '\' then
+            case S (K + 1) is
+               when 't' => Result (N) := ASCII.HT;
+               when 'n' => Result (N) := ASCII.LF;
+               when 'r' => Result (N) := ASCII.CR;
+               when 'x' =>
+                  Result (N) := Character'Val
+                    (16 * Digit (S (K + 2)) + Digit (S (K + 3)));
+                  K := K + 2;
+               when others => raise Program_Error with "bad escape";
+            end case;
+            K := K + 2;
+         else
+            Result (N) := S (K);
+            K := K + 1;
+         end if;
+      end loop;
+      return Result (1 .. N);
+   end Unescape;
+
+   procedure Dump_Encode
+     (CP : Llamada.Model.Checkpoint; Tokenizer_Path : String)
+   is
+      use Llamada.Tokenizer;
+
+      T : Llamada.Tokenizer.Tokenizer;
+
+      Window_Starts : constant array (1 .. 6) of Natural :=
+        (250, 1000, 5000, 10000, 20000, 31980);
+
+      --  "<label> <bos><eos>: <ids>"
+      procedure Put_Encoding
+        (From     : Llamada.Tokenizer.Tokenizer;
+         Label    : String;
+         Text     : String;
+         With_BOS : Boolean;
+         With_EOS : Boolean)
+      is
+         Tokens : Token_Array (1 .. Text'Length + 3);
+         Count  : Natural;
+      begin
+         Encode (From, Text, With_BOS, With_EOS, Tokens, Count);
+         Put (Label & " " & (if With_BOS then "1" else "0")
+              & (if With_EOS then "1" else "0") & ":");
+         for Id of Tokens (1 .. Count) loop
+            Put (" " & Img (Id));
+         end loop;
+         New_Line;
+      end Put_Encoding;
+
+      --  With BOS and no EOS, as run.c's generate () encodes a prompt;
+      --  with All_Flags, then also the other three combinations.
+      procedure Put_Text (Text : String; All_Flags : Boolean := False) is
+         Label : constant String := "text " & Hex_Bytes (Text);
+      begin
+         Put_Encoding (T, Label, Text, True, False);
+         if All_Flags then
+            Put_Encoding (T, Label, Text, False, False);
+            Put_Encoding (T, Label, Text, True, True);
+            Put_Encoding (T, Label, Text, False, True);
+         end if;
+      end Put_Text;
+   begin
+      Load (T, Tokenizer_Path, CP.Cfg.Vocab_Size);
+
+      --  Hand-picked texts: runs of letters and spaces (equal scores, so
+      --  the leftmost merge must win), whitespace and punctuation (byte
+      --  fallback), the special tokens' text, valid UTF-8 of every length,
+      --  Latin-1 (what run.c receives for "café" on Windows), and broken
+      --  UTF-8: stray continuation bytes, too many of them, cut-off
+      --  characters.
+      Put_Text ("", All_Flags => True);
+      Put_Text ("Once upon a time", All_Flags => True);
+      Put_Text ("aaa");
+      Put_Text ("aaaa");
+      Put_Text ("aaaaaaa");
+      Put_Text ("  ");
+      Put_Text ("   ");
+      Put_Text ("    ");
+      Put_Text ("        ");
+      Put_Text (" a  b   c    d ");
+      Put_Text (Unescape ("a\tb"));
+      Put_Text (Unescape ("a\nb\n"));
+      Put_Text (Unescape ("\r\n"));
+      Put_Text ("hello world");
+      Put_Text ("Hello, World! 123 4567 89.0");
+      Put_Text ("The quick brown fox jumps over the lazy dog.");
+      Put_Text ("don't stop");
+      Put_Text ("1+1=2");
+      Put_Text ("<s>");
+      Put_Text ("</s>");
+      Put_Text ("<unk>");
+      Put_Text ("<0x41>");
+      Put_Text (Unescape ("\n<s>\n"));
+      Put_Text ("Lily and Ben were friends. They liked to play in the park.");
+      Put_Text (Unescape ("caf\xC3\xA9"));
+      Put_Text (Unescape ("na\xC3\xAFve"));
+      Put_Text (Unescape ("\xE2\x82\xAC100"));
+      Put_Text (Unescape ("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"));
+      Put_Text (Unescape ("\xF0\x9F\x98\x80"));
+      Put_Text (Unescape ("a\xF0\x9F\x98\x80b"));
+      Put_Text (Unescape ("\xC3\xA9\xC3\xA9"));
+      Put_Text (Unescape ("caf\xE9"));
+      Put_Text (Unescape ("\xE9t\xE9"));
+      Put_Text (Unescape ("\x80"));
+      Put_Text (Unescape ("\x80\x80\x80\x80\x80\x80"));
+      Put_Text (Unescape ("\xC3"));
+      Put_Text (Unescape ("\xC3 x"));
+      Put_Text (Unescape ("\xF8\x88\x80\x80\x80"));
+      Put_Text (Unescape ("\xFF\xFE"));
+      Put_Text (Unescape ("a\xE2\x82"));
+      Put_Text (Unescape ("\xF0\x9F\x98\x80\x80"));
+
+      --  Long texts, for many rounds of merging: one sentence repeated,
+      --  and runs of 20 consecutive vocabulary pieces glued together.
+      declare
+         Sentence : constant String := "Once upon a time, ";
+         Repeated : String (1 .. 16 * Sentence'Length);
+      begin
+         for I in 0 .. 15 loop
+            Repeated (I * Sentence'Length + 1 .. (I + 1) * Sentence'Length)
+              := Sentence;
+         end loop;
+         Put_Encoding (T, "repeat 16", Repeated, True, False);
+      end;
+      for Start of Window_Starts loop
+         if Start + 20 <= Vocab_Size (T) then
+            declare
+               Glued : Ada.Strings.Unbounded.Unbounded_String;
+            begin
+               for Id in Start .. Start + 19 loop
+                  Ada.Strings.Unbounded.Append (Glued, Piece (T, Id));
+               end loop;
+               Put_Encoding
+                 (T, "window " & Img (Start),
+                  Ada.Strings.Unbounded.To_String (Glued), True, False);
+            end;
+         end if;
+      end loop;
+
+      --  A hand-built vocabulary for what tokenizer.bin never does: BOS
+      --  merging with the next token ("<s> "), a pair scoring exactly
+      --  run.c's starting best of -1e10 ("ab", never merged), a merge
+      --  with EOS ("b</s>", never made: EOS comes after merging) and an
+      --  outright tie ("aa" twice in "aaa").
+      declare
+         use Llamada.Tokenizer.Hand_Built;
+
+         H      : Llamada.Tokenizer.Tokenizer;
+         Pieces : constant Text_Array :=
+           (new String'("<unk>"), new String'("<s>"), new String'("</s>"),
+            new String'(" "), new String'("a"), new String'("b"),
+            new String'("<s> "), new String'("aa"), new String'("ab"),
+            new String'("b</s>"), new String'(" b"), new String'("ba"));
+         Scores : constant Vector :=
+           (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 1.0, -1.0E10, 5.0, 0.5, 2.0);
+
+         procedure Put_Hand (Text : String) is
+            Label : constant String := "hand " & Hex_Bytes (Text);
+         begin
+            Put_Encoding (H, Label, Text, True, False);
+            Put_Encoding (H, Label, Text, False, False);
+            Put_Encoding (H, Label, Text, True, True);
+            Put_Encoding (H, Label, Text, False, True);
+         end Put_Hand;
+      begin
+         Build (H, Pieces, Scores);
+         Put_Hand ("");
+         Put_Hand ("a");
+         Put_Hand ("b");
+         Put_Hand ("aa");
+         Put_Hand ("aaa");
+         Put_Hand ("ab");
+         Put_Hand ("ba");
+         Put_Hand ("bab");
+         Put_Hand ("abba");
+         Put_Hand ("aaab");
+      end;
+
+      --  Every piece of the vocabulary, as text.
+      for Id in 0 .. Vocab_Size (T) - 1 loop
+         Put_Encoding (T, "piece " & Img (Id), Piece (T, Id), True, False);
+      end loop;
+   end Dump_Encode;
 
 end Llamada.Diagnostics;

@@ -653,10 +653,136 @@ static void dump_decode(Transformer *t) {
     free_tokenizer(&tok);
 }
 
+/* ----------------------------------------------------------------- encode */
+
+/* "<label> <bos><eos>: <ids>", from run.c's real encode() */
+static void put_encoding(Tokenizer *tok, const char *label, const char *text,
+                         int bos, int eos) {
+    int *tokens = malloc((strlen(text) + 3) * sizeof(int));  /* as generate() */
+    int n;
+    encode(tok, (char *)text, bos, eos, tokens, &n);
+    printf("%s %d%d:", label, bos, eos);
+    for (int i = 0; i < n; i++) printf(" %d", tokens[i]);
+    printf("\n");
+    free(tokens);
+}
+
+/* "<prefix> <the text's bytes in hex>", or "<prefix> -" for none */
+static char *hex_label(const char *prefix, const char *text) {
+    char *label = malloc(strlen(prefix) + 2 * strlen(text) + 3);
+    char *at = label + sprintf(label, "%s ", prefix);
+    if (!*text) strcpy(at, "-");
+    for (const unsigned char *c = (const unsigned char *)text; *c; c++)
+        at += sprintf(at, "%02X", *c);
+    return label;
+}
+
+/* Hand-picked texts, in llamada-diagnostics.adb's order and spelling (a
+ * literal is split where a hex digit follows a \x escape). The first two
+ * get every combination of BOS and EOS. */
+static const char *encode_texts[] = {
+    "",
+    "Once upon a time",
+    "aaa", "aaaa", "aaaaaaa",
+    "  ", "   ", "    ", "        ",
+    " a  b   c    d ",
+    "a\tb", "a\nb\n", "\r\n",
+    "hello world",
+    "Hello, World! 123 4567 89.0",
+    "The quick brown fox jumps over the lazy dog.",
+    "don't stop", "1+1=2",
+    "<s>", "</s>", "<unk>", "<0x41>", "\n<s>\n",
+    "Lily and Ben were friends. They liked to play in the park.",
+    "caf\xC3\xA9", "na\xC3\xAFve", "\xE2\x82\xAC" "100",
+    "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "\xF0\x9F\x98\x80",
+    "a\xF0\x9F\x98\x80" "b", "\xC3\xA9\xC3\xA9",
+    "caf\xE9", "\xE9t\xE9",
+    "\x80", "\x80\x80\x80\x80\x80\x80", "\xC3", "\xC3 x",
+    "\xF8\x88\x80\x80\x80", "\xFF\xFE", "a\xE2\x82", "\xF0\x9F\x98\x80\x80",
+};
+
+/* A vocabulary for what tokenizer.bin never does: BOS merging with the
+ * next token ("<s> "), a pair scoring exactly encode()'s starting best of
+ * -1e10 ("ab"), a would-be merge with EOS ("b</s>") and an outright tie
+ * ("aa" twice in "aaa"). Pieces are unique and include " ", and no text
+ * below needs byte fallback, so encode() stays inside its arrays. */
+static void build_hand_tokenizer(Tokenizer *t) {
+    static const char *pieces[] = {"<unk>", "<s>", "</s>", " ", "a", "b",
+                                   "<s> ", "aa", "ab", "b</s>", " b", "ba"};
+    static const float scores[] = {0, 0, 0, 0, 0, 0, 3, 1, -1e10f, 5, 0.5f, 2};
+    int n = sizeof scores / sizeof scores[0];
+    t->vocab_size = n;
+    t->vocab = malloc(n * sizeof(char *));
+    t->vocab_scores = malloc(n * sizeof(float));
+    t->sorted_vocab = NULL;
+    t->max_token_length = 5;   /* the longest piece; encode() sizes a buffer with it */
+    for (int i = 0; i < 256; i++) {
+        t->byte_pieces[i * 2] = (unsigned char)i;
+        t->byte_pieces[i * 2 + 1] = '\0';
+    }
+    for (int i = 0; i < n; i++) {
+        t->vocab[i] = malloc(strlen(pieces[i]) + 1);
+        strcpy(t->vocab[i], pieces[i]);
+        t->vocab_scores[i] = scores[i];
+    }
+}
+
+static void dump_encode(Transformer *t) {
+    Tokenizer tok;
+    build_tokenizer(&tok, (char *)tokenizer_path, t->config.vocab_size);
+
+    int n_texts = sizeof encode_texts / sizeof encode_texts[0];
+    for (int i = 0; i < n_texts; i++) {
+        char *label = hex_label("text", encode_texts[i]);
+        put_encoding(&tok, label, encode_texts[i], 1, 0);
+        if (i < 2) {
+            put_encoding(&tok, label, encode_texts[i], 0, 0);
+            put_encoding(&tok, label, encode_texts[i], 1, 1);
+            put_encoding(&tok, label, encode_texts[i], 0, 1);
+        }
+        free(label);
+    }
+
+    /* long texts: one sentence repeated, and 20 consecutive pieces glued */
+    char repeated[16 * 18 + 1] = "";
+    for (int i = 0; i < 16; i++) strcat(repeated, "Once upon a time, ");
+    put_encoding(&tok, "repeat 16", repeated, 1, 0);
+    int starts[] = {250, 1000, 5000, 10000, 20000, 31980};
+    for (int s = 0; s < 6; s++) {
+        if (starts[s] + 20 > tok.vocab_size) continue;
+        char glued[20 * 64 + 1] = "", label[32];
+        for (int id = starts[s]; id < starts[s] + 20; id++) strcat(glued, tok.vocab[id]);
+        sprintf(label, "window %d", starts[s]);
+        put_encoding(&tok, label, glued, 1, 0);
+    }
+
+    Tokenizer hand;
+    build_hand_tokenizer(&hand);
+    const char *hand_texts[] = {"", "a", "b", "aa", "aaa", "ab", "ba", "bab",
+                                "abba", "aaab"};
+    for (int i = 0; i < 10; i++) {
+        char *label = hex_label("hand", hand_texts[i]);
+        put_encoding(&hand, label, hand_texts[i], 1, 0);
+        put_encoding(&hand, label, hand_texts[i], 0, 0);
+        put_encoding(&hand, label, hand_texts[i], 1, 1);
+        put_encoding(&hand, label, hand_texts[i], 0, 1);
+        free(label);
+    }
+    free_tokenizer(&hand);
+
+    /* every piece of the vocabulary, as text */
+    for (int id = 0; id < tok.vocab_size; id++) {
+        char label[32];
+        sprintf(label, "piece %d", id);
+        put_encoding(&tok, label, tok.vocab[id], 1, 0);
+    }
+    free_tokenizer(&tok);
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate|decode>"
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate|decode|encode>"
                         " <checkpoint.bin> [tokenizer.bin]\n";
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "%s", usage);
@@ -669,7 +795,8 @@ int main(int argc, char *argv[]) {
         strcmp(argv[1], "kernels") == 0 ? dump_kernels :
         strcmp(argv[1], "forward") == 0 ? dump_forward :
         strcmp(argv[1], "generate") == 0 ? dump_generate :
-        strcmp(argv[1], "decode") == 0 ? dump_decode : NULL;
+        strcmp(argv[1], "decode") == 0 ? dump_decode :
+        strcmp(argv[1], "encode") == 0 ? dump_encode : NULL;
     if (!dump) {
         fprintf(stderr, "%s", usage);
         return 1;

@@ -7,7 +7,10 @@
 # The "text" piece instead runs the two programs themselves, run_c.exe and
 # llamada.exe, with the same command lines, and compares the bytes each
 # writes to stdout and its exit code. Output goes through cmd's
-# redirection into files, so PowerShell never re-encodes it.
+# redirection into files, so PowerShell never re-encodes it. Non-ASCII
+# prompts are compared with run_c_utf8.exe instead, run.c built to run
+# with a UTF-8 code page: llamada reads its arguments as UTF-8, and
+# run_c.exe would get them in the ANSI code page.
 #
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
@@ -15,7 +18,7 @@
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'forward', 'generate',
-                 'decode', 'text')]
+                 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -24,7 +27,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$all = 'weights', 'math', 'kernels', 'forward', 'generate', 'decode', 'text'
+$all = 'weights', 'math', 'kernels', 'forward', 'generate', 'decode', 'encode',
+       'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -32,7 +36,9 @@ $failed = 0
 # run.c's edge cases: default steps, 0, too many and negative steps (all
 # mean seq_len), an explicit empty prompt, -p and -s (unused at -t 0),
 # numbers as atof and atoi read them ("0.0", "abc" = 0, "12abc" = 12), a
-# negative temperature (clamped to 0), and three usage errors.
+# negative temperature (clamped to 0), three usage errors, then prompts:
+# ordinary, cut short by -n, leading, trailing and doubled spaces, quotes
+# and punctuation, the special tokens' text.
 $textCases = @(
     '-t 0',
     '-t 0 -n 1',
@@ -47,7 +53,31 @@ $textCases = @(
     '-t 0 -n 12abc',
     '-t 0 -n',
     '-t 0 -x 1',
-    '-t 0 "" x'
+    '-t 0 "" x',
+    '-t 0 -i "Once upon a time"',
+    '-t 0 -n 60 -i "One day, Tom and his dog went to the park"',
+    '-t 0 -n 4 -i "One day, Tom and his dog went to the park"',
+    '-t 0 -n 40 -i " leading,  doubled  and trailing spaces "',
+    '-t 0 -n 40 -i "Sam said \"hello!\" (twice), then left; 3 + 4 = 7."',
+    '-t 0 -n 30 -i "x"',
+    '-t 0 -n 30 -i "<s>"',
+    '-t 0 -n 30 -i "</s> <unk> <0x0A>"'
+)
+
+# Command lines for run_c_utf8.exe: one ASCII line, to show the manifest
+# changes nothing else, then prompts with 2-, 3- and 4-byte characters. The
+# characters are built from code points, so this file reads the same
+# whatever encoding PowerShell assumes for it. A character the vocabulary
+# lacks (the dog) falls back to byte tokens, which safe_printf then skips.
+$e = [char]0xE9; $i = [char]0xEF
+$dog = [char]::ConvertFromUtf32(0x1F436)
+$nihongo = -join [char[]](0x65E5, 0x672C, 0x8A9E)
+$utf8Cases = @(
+    '-t 0 -n 40',
+    "-t 0 -n 30 -i ""caf$e""",
+    "-t 0 -n 40 -i ""na${i}ve r${e}sum${e}""",
+    "-t 0 -n 30 -i ""$nihongo""",
+    "-t 0 -n 40 -i ""Lily saw a $dog and smiled"""
 )
 
 function Invoke-ToFile([string]$Exe, [string]$ArgLine, [string]$File) {
@@ -58,9 +88,12 @@ function Invoke-ToFile([string]$Exe, [string]$ArgLine, [string]$File) {
 function Test-Text {
     New-Item -ItemType Directory -Force out | Out-Null
     $bad = 0
-    foreach ($case in $textCases) {
+    $runs = @($textCases | ForEach-Object { , @('bin\run_c.exe', $_) }) +
+            @($utf8Cases | ForEach-Object { , @('bin\run_c_utf8.exe', $_) })
+    foreach ($run in $runs) {
+        $ref, $case = $run
         $argLine = "$Checkpoint -z $Tokenizer $case"
-        $cExit = Invoke-ToFile 'bin\run_c.exe' $argLine 'out\text_c.out'
+        $cExit = Invoke-ToFile $ref $argLine 'out\text_c.out'
         $aExit = Invoke-ToFile 'bin\llamada.exe' $argLine 'out\text_ada.out'
         $c = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\text_c.out'))
         $a = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\text_ada.out'))
@@ -69,12 +102,12 @@ function Test-Text {
         if (-not $same) {
             $at = 0
             while ($at -lt [Math]::Min($c.Length, $a.Length) -and $c[$at] -eq $a[$at]) { $at++ }
-            Write-Host ("  {0}: run.c exit {1}, {2} bytes; llamada exit {3}, {4} bytes; first difference at byte {5}" -f
-                        $case, $cExit, $c.Length, $aExit, $a.Length, $at)
+            Write-Host ("  {0} vs {1}: run.c exit {2}, {3} bytes; llamada exit {4}, {5} bytes; first difference at byte {6}" -f
+                        $case, $ref, $cExit, $c.Length, $aExit, $a.Length, $at)
             $bad++
         }
     }
-    return @($bad, $textCases.Count)
+    return @($bad, $runs.Count)
 }
 
 foreach ($p in $pieces) {

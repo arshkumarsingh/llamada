@@ -42,4 +42,10 @@ package Llamada.Diagnostics is
    procedure Dump_Decode
      (CP : Llamada.Model.Checkpoint; Tokenizer_Path : String);
 
+   --  Piece "encode": the token ids Encode gives for hand-picked texts
+   --  (with each combination of BOS and EOS for some), long texts, texts
+   --  through a small hand-built vocabulary, and every vocabulary piece.
+   procedure Dump_Encode
+     (CP : Llamada.Model.Checkpoint; Tokenizer_Path : String);
+
 end Llamada.Diagnostics;
