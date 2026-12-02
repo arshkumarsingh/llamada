@@ -15,11 +15,13 @@ the full forward pass produces the same logits as `run.c`'s `forward()`,
 bit for bit, at every position of a 256-token sequence, in development
 and release builds. Milestone 3 is done: `llamada -t 0` prints the same
 bytes as `run.c -t 0`, and exits the same way, over a set of command
-lines. Milestone 4 is under way: the BPE encoder matches `run.c`'s
-`encode()` on every vocabulary piece and a set of hand-picked texts, and
-`llamada -t 0 -i "..."` continues a prompt exactly as `run.c` does
+lines. Milestone 4 is done: the BPE encoder matches `run.c`'s `encode()`
+on every vocabulary piece and a set of hand-picked texts; sampling
+(`-t`, `-p`, `-s`) matches `run.c`'s random numbers, `sample_mult` and
+`sample_topp` bit for bit, ties included; and `llamada` prints the same
+bytes as `run.c` for greedy and seeded runs, with or without a prompt
 (for non-ASCII prompts, `run.c` running with a UTF-8 code page; see
-"Things that bite"). Next is sampling at temperatures above 0.
+"Things that bite"). Next is milestone 5: typed indices and SPARK.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -31,19 +33,20 @@ achieved tok/s: ...
 ```text
 > .\scripts\check.ps1
 OK   weights  29 lines match run.c bit for bit
-OK   math     2141 lines match run.c bit for bit
+OK   math     2145 lines match run.c bit for bit
 OK   kernels  23310 lines match run.c bit for bit
 OK   forward  16256 lines match run.c bit for bit
-OK   generate 319 lines match run.c bit for bit
+OK   generate 598 lines match run.c bit for bit
+OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
-OK   text     27 command lines give run.c's bytes and exit code
+OK   text     48 command lines give run.c's bytes and exit code
 ```
 
-The release build runs this in under a minute; the development build
-(`-Og`, every check on) takes many times longer, minutes rather than
-seconds, since `encode` and `text` run thousands of encodings and
-hundreds of positions with every check on. On this laptop
+The release build runs this in a minute or two; the development build
+(`-Og`, every check on) takes many times longer, a quarter of an hour or
+so, since `encode`, `generate` and `text` run thousands of encodings and
+thousands of positions with every check on. On this laptop
 the development build's `forward` dump has taken anywhere from about
 16 s to 60 s, from the same compiled objects; the cause isn't known, so
 single timings mean little.
@@ -70,9 +73,10 @@ loaded in   24 ms
    - [x] The generation loop and greedy choice, on token ids (both builds)
    - [x] Decoding tokens to text, and `llamada <ckpt> -t 0` printing the
      same bytes as `run_c.exe <ckpt> -t 0` (both builds)
-4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
+4. [x] Tokenizer and top-p sampling; seeded (`-s`) output identical
    - [x] The BPE encoder, and `-i` prompts at `-t 0` (both builds)
-   - [ ] Temperature and top-p sampling with `run.c`'s random numbers
+   - [x] Temperature and top-p sampling with `run.c`'s random numbers,
+     seeded output byte-identical (both builds)
 5. [ ] Typed-index rewrite and SPARK-proven kernels
 6. [ ] Training, measured against stories15M's validation loss of 1.072
 
@@ -83,18 +87,29 @@ loaded in   24 ms
   reorders float arithmetic).
 - **Piece by piece.** `tools/ref_dump.c` runs `run.c`'s own functions and
   `bin/llamada_dump` runs the Ada port, with the same subcommand per piece
-  (`weights`, `math`, `kernels`, `forward`, `generate`, `decode`,
-  `encode`) and the
-  same output: exact bit patterns. Each kernel is fed from the weights
+  (`weights`, `math`, `kernels`, `forward`, `generate`, `sample`,
+  `decode`, `encode`) and the same output: exact bit patterns. Each kernel is fed from the weights
   rather than another kernel's output, so a failure names the kernel at
   fault. `forward` runs a fixed 256-token sequence
   through `run.c`'s real `forward()` and prints, per position, the argmax
   and an order-sensitive hash of all 32,000 logits (every logit for
-  positions 0, 1, 2 and 255). `generate` runs greedy generation; for an
-  empty prompt the C side calls `run.c`'s real `generate()`, with a
-  stand-in tokenizer whose "pieces" are the token ids, so it prints ids
-  instead of text. Prompts given as ids use `generate()`'s loop lifted
-  verbatim, since `encode()` would mangle the stand-in vocabulary.
+  positions 0, 1, 2 and 255). `generate` runs greedy and seeded sampled
+  generation; for an empty prompt the C side calls `run.c`'s real
+  `generate()`, with a stand-in tokenizer whose "pieces" are the token
+  ids, so it prints ids instead of text. Prompts given as ids use
+  `generate()`'s loop lifted verbatim, since `encode()` would mangle the
+  stand-in vocabulary; one sampled prompt shows no coin is drawn while
+  the prompt is forced. `sample` runs `run.c`'s `random_u32` and
+  `random_f32` from five seeds; `sample_mult` and `sample_topp` on
+  softmaxed embedding columns, with 16 random coins and 5 exact ones, and
+  the hash of the `probindex` buffer each top-p leaves (its candidates in
+  sorted order); `sample()` itself for eight temperature, top-p and seed
+  settings, with the hash of the probabilities it leaves in the logits;
+  and hand-built distributions: ties of 4 to 50 equal probabilities, and
+  boundaries made exact with powers of two (a probability equal to the
+  cutoff, a running sum equal to top-p, coins equal to running sums,
+  sums short of 1); and `sample()` at temperature 2^-127, where the
+  negative logits divided by it overflow and the largest does not.
   `decode` runs `run.c`'s real `decode()` on all 32,000 tokens, after BOS
   and not, with whether `safe_printf()` would print the result. `encode`
   runs `run.c`'s real `encode()` on every vocabulary piece as text; on
@@ -108,14 +123,19 @@ loaded in   24 ms
   starting best of -1e10, a would-be merge with EOS, an outright tie).
   `scripts/check.ps1` compares them line by line.
 - **End to end.** The `text` piece runs `run_c.exe` and `llamada.exe`
-  themselves with 27 command lines (default steps, `-n 1`, `-n 40`; `-n
+  themselves with 48 command lines (default steps, `-n 1`, `-n 40`; `-n
   0`, `-n 1000` and `-n -5`, which all mean `seq_len`; `-i ""`; `-t 0.0`
   with unused `-p` and `-s`; `-t abc`, `-t -1` and `-n 12abc` as atof and
   atoi read them; a missing value, an unknown flag and an empty one;
   prompts: plain, cut short by `-n 4`, with leading, doubled and trailing
   spaces, with quotes and punctuation, a single letter, the special
-  tokens' text, and `café`, `naïve résumé`, `日本語` and a dog emoji) and
-  compares the bytes each writes to stdout, through `cmd` redirection
+  tokens' text, and `café`, `naïve résumé`, `日本語` and a dog emoji;
+  seeded sampling: top-p by default and at `-p 2`, `-p -1` (all three
+  0.9), `-p 1` and `-p 0` (`sample_mult`), with a prompt, temperatures
+  from 0.01 to 2, and `1e30`, where every probability is equal; seeds as
+  `atoi` reads them; `-t` and `-p` too big for a float or a double; and
+  `-t 8e-38`, where softmax's `x - max` overflows to minus infinity)
+  and compares the bytes each writes to stdout, through `cmd` redirection
   into files so PowerShell never re-encodes them, plus the exit codes.
   The non-ASCII prompts run against `run_c_utf8.exe`, the same `run.c`
   linked with a manifest that gives it UTF-8 as its code page, with one
@@ -140,8 +160,8 @@ loaded in   24 ms
   `decode` failed, on the 96 byte tokens `<0xA0>` to `<0xFF>`, as the
   greedy story is plain ASCII; since the UTF-8 prompts, the dog-emoji
   case in `text` fails too, with 2 extra bytes: of its four fallback
-  bytes, `F0` and `B6` are graphic in Latin-1), and no clamp on a negative temperature (only the `-t -1`
-  case failed). For `encode`: no `" "` token in front (every line but the
+  bytes, `F0` and `B6` are graphic in Latin-1), and no clamp on a
+  negative temperature (only the `-t -1` case failed). For `encode`: no `" "` token in front (every line but the
   eight empty texts failed); ties going to the rightmost pair (52 lines:
   34 vocabulary pieces, `aaaa` and `aaaaaaa`, and 16 hand-built lines,
   `aaa` and those where `ab`, at exactly -1e10, now merged; no run of
@@ -153,7 +173,28 @@ loaded in   24 ms
   the every-piece sweep: `😀` alone isn't a piece, so it falls back to
   bytes either way. For the prompt cases in `text`: `llamada` encoding
   `""` in place of its prompt failed 7 of the 8; the eighth, `Once upon a
-  time`, is what greedy writes from an empty prompt anyway.
+  time`, is what greedy writes from an empty prompt anyway. For sampling:
+  the generator's third shift 26 instead of 27 (73 of 76 `sample` lines,
+  most of `generate`, 18 `text` cases); `random_f32` built from all 32
+  bits (only the 5 generator lines failed: coins moved in their last bits
+  but never across a running sum, so no chosen token changed); `x *
+  (1/T)` in place of `x / T` (only the 2 lines at temperature 0.01, by
+  their probability hashes: 1, 0.5 and 2 have exact reciprocals, and at
+  1e30 every probability is equal either way); Ada's own sort in place of
+  C's `qsort` (41 lines); a top-p running sum compared with `>=` (6
+  lines, all exact ties); the cutoff compared with `>` (2 lines, only by
+  the `probindex` hash: no chosen token changed); `sample_mult`'s coin
+  compared with `<=` (9 lines); a coin drawn while the prompt is forced
+  (the sampled-prompt case in `generate`, and the 2 sampled prompts in
+  `text`); the seed through `abs` instead of modulo 2^64 (only `-s -5`);
+  and no clamp on top-p (the 4 out-of-range `-p` cases). For overflow:
+  `Quotient_Is_Finite` without `abs` (the `math` line with `-FLT_MAX /
+  0.5`), and a negative logit's overflow refused instead of stored (the
+  `sample` dump stopped on the temperature-2^-127 case). Two passed in
+  release, as expected: `To_Real` without saturation, and softmax's
+  `exp (x - max)` back inside the kernel, since in release an infinity
+  behaves as in C. Only the development build's validity checks catch
+  those (both did, before the code moved).
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -194,16 +235,17 @@ bin\llamada_dump info models\stories15M.bin # checkpoint summary
 
 ```powershell
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -n 60 -i "One day, Tom and his dog"
+bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0.8 -p 0.9 -s 42
 ```
 
-`llamada` takes `run.c`'s flags with `run.c`'s defaults, so without
-`-t 0` it means temperature 1.0 and refuses (sampling comes later in
-milestone 4), as it does `-m chat`. Arguments are read as UTF-8, so
+`llamada` takes `run.c`'s flags with `run.c`'s defaults: temperature
+1.0, top-p 0.9, and a seed from the clock (`-s 0` too), so give `-s` to
+repeat a run. It refuses `-m chat`, and reads and ignores `-y` (the
+system prompt, only used in chat). Arguments are read as UTF-8, so
 `-i "café"` means `café` (see "Things that bite" for how `run.c` on
-Windows differs). `-p`, `-s` and `-y` are read and ignored, as
-`run.c` ignores them at temperature 0 and outside chat. Numbers go
-through C's own `atof` and `atoi`, so odd inputs parse as in `run.c`
-(`-t abc` is 0, `-n 12abc` is 12; both are `text` cases).
+Windows differs). Numbers go through C's own `atof` and `atoi`, so odd
+inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
+2^64 - 5; all are `text` cases).
 
 ## Layout
 
@@ -214,7 +256,7 @@ through C's own `atof` and `atoi`, so odd inputs parse as in `run.c`
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
 | `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU` |
 | `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
-| `src/llamada-sampling.ad[sb]` | Choosing the next token (`Argmax` for now) |
+| `src/llamada-sampling.ad[sb]` | Choosing the next token: `Argmax`, `run.c`'s random numbers (a `mod 2**64` type), `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids |
 | `src/llamada-tokenizer.ad[sb]` | `tokenizer.bin`, `Encode` (BPE), `Decode`, `safe_printf`'s filter |
 | `src/llamada-tokenizer-hand_built.ad[sb]` | Tokenizers from a hand-written vocabulary, for checks |
@@ -271,18 +313,22 @@ through C's own `atof` and `atoi`, so odd inputs parse as in `run.c`
   ×256-scaled test row overflowed, and the development build's validity
   checks (`-gnatVa`) stopped with `Constraint_Error … invalid data`
   instead of carrying an infinity forward.
-- **Infinity is legal inside SwiGLU, nowhere else.** `run.c` computes
-  `val * (1 / (1 + expf(-val)))`; for `val` below about -88.72, `expf`
-  returns +infinity and the result is a clean -0.0. Release builds match
-  that. Development builds' validity checks (`-gnatVa`) treat any
-  infinity crossing a function boundary as invalid data, so
-  `Llamada.Math` turns them off and owns the whole sigmoid,
-  `1 / (1 + exp (-x))`, so only a finite value comes out. Kernels keep the
+- **Infinity is legal only inside a few sub-expressions.** `run.c`
+  computes SwiGLU's `val * (1 / (1 + expf(-val)))`; for `val` below about
+  -88.72, `expf` returns +infinity and the result is a clean -0.0.
+  Release builds match that. Development builds' validity checks
+  (`-gnatVa`) treat any infinity crossing a function boundary as invalid
+  data, so `Llamada.Math` turns them off and owns every sub-expression
+  that passes through one, so only a finite value comes out: the sigmoid,
+  softmax's `exp (x - max)` (minus infinity when sampling at a tiny
+  temperature such as `-t 8e-38`, giving 0), whether a logit divided by
+  the temperature is finite, and `-t`/`-p` from `atof`. Kernels keep the
   checks: an infinite `exp` result stored in an activation raised in both
   cases tried (SwiGLU before the sigmoid moved, softmax without the max
-  subtraction). An infinity from a kernel's own arithmetic hasn't been
-  tried. The dump harness turns the checks off too, since it has to be
-  able to print any bit pattern.
+  subtraction), and so did softmax's subtraction at `-t 8e-38` before it
+  moved. The dump harness turns the checks off too, since it has to be
+  able to print any bit pattern. Those moves are guarded only by
+  development builds: in release, the infinities behave as in C anyway.
 - **Grouped-query attention is only tested synthetically.** stories15M
   has as many key/value heads as query heads, so sharing a key/value head
   between query heads (RoPE's shorter K, attention's head mapping) is
@@ -353,6 +399,38 @@ through C's own `atof` and `atoi`, so odd inputs parse as in `run.c`
 - **Scripts return their last program's exit code** unless they `exit`
   explicitly. `check.ps1` once reported failure after all its checks
   passed, because its last program was a deliberate usage error.
+
+- **Equal probabilities are ordered by the C library's `qsort`.**
+  `sample_topp` sorts its candidates with `qsort`, which isn't stable, so
+  among equal probabilities the order (and so the token a coin lands on)
+  is whatever the library's algorithm leaves. `llamada` calls the same
+  `qsort`, with an Ada comparator given C convention. The `sample` piece
+  shows the order isn't index order: with seven equal probabilities and
+  top-p 0.5, the nucleus in index order would be tokens 0 to 3, yet the
+  first coin picks token 4. `-t 1e30` makes all 32,000 equal.
+- **Temperatures can be too big or too small for a float.** `-t` and `-p`
+  beyond float's range are infinities in `run.c`; `llamada` makes them
+  the largest float instead (development builds reject infinities), with
+  the same output: a top-p of either size is out of [0, 1] and becomes
+  0.9, a temperature of either size below 0 becomes 0, and logits divided
+  by infinity (0) or by `FLT_MAX` (about 1e-37) both give exactly equal
+  probabilities. This C library's `atof` doesn't read `inf` or `nan` (they
+  are 0). At the other end, stepping down from `-t 1e-37`: at `8e-38`
+  softmax's `x - max` overflows to minus infinity and becomes 0, and both
+  programs still print the same story (a `text` case). Where a negative
+  logit divided by the temperature overflows, that is minus infinity in
+  `run.c` and the largest negative float in `llamada`; softmax makes both
+  exactly 0 (a hand-built `sample` case, temperature 2^-127). From about
+  `7e-38` down, the largest logit overflows at some step: softmax computes
+  infinity minus infinity, every probability is NaN, and `run.c` crashes
+  reading before its `probindex` buffer. `llamada` prints the same bytes
+  up to that step and then stops with a message. The one divergence is
+  `-p 1` (or 0): there `run.c` doesn't crash but prints its last token,
+  `给`, every step, and `llamada` stops all the same.
+- **An unseeded run can't be checked.** Without `-s`, or with `-s 0`,
+  the seed is the clock (`time(NULL)`, cut to 32 bits), so every sampling
+  case in `text` gives a seed. `-s` goes through `atoi` into an unsigned
+  64-bit state: `-s -5` is 2^64 - 5, in both.
 
 ## Credits
 

@@ -5,12 +5,16 @@ with Ada.Long_Float_Text_IO;
 with Ada.Real_Time;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
+with Interfaces;
 with Interfaces.C;
 with Interfaces.C_Streams;
+with System;
 
 with Llamada;
 with Llamada.Generation;
+with Llamada.Math;
 with Llamada.Model;
+with Llamada.Sampling;
 with Llamada.Tokenizer;
 with Llamada.Transformer;
 
@@ -19,8 +23,7 @@ with Llamada.Transformer;
 --    llamada <checkpoint> [-t temp] [-p topp] [-s seed] [-n steps]
 --            [-i prompt] [-z tokenizer] [-m mode] [-y system prompt]
 --
---  For now only greedy generation (-t 0).  Sampling and chat arrive later
---  in milestone 4 and are refused until then.
+--  Chat mode is not ported yet and is refused.
 --
 --  Arguments come through Ada.Command_Line, which on Windows gives them as
 --  UTF-8, as every program gets them on Linux.  run.c on Windows gets them
@@ -33,16 +36,21 @@ procedure Llamada_Main is
    use Ada.Text_IO;
    use type Ada.Real_Time.Time;
    use type Llamada.Real;
+   use type Llamada.Sampling.Random_State;
 
    package C renames Interfaces.C;
    subtype Real is Llamada.Real;
 
    --  run.c reads numbers with atof and atoi; calling the same functions
    --  keeps every odd input ("-t .5", "-n 12abc", "-t x" = 0) identical.
-   function Atof (S : C.char_array) return C.double
-     with Import, Convention => C, External_Name => "atof";
+   --  (atof is called through Llamada.Math.Atof, for -t and -p.)
    function Atoi (S : C.char_array) return C.int
      with Import, Convention => C, External_Name => "atoi";
+
+   --  run.c's time (NULL), for its default seed.  (time is _time64 in this
+   --  C library; only the low 32 bits are used.)
+   function Time (Timer : System.Address) return Interfaces.Integer_64
+     with Import, Convention => C, External_Name => "_time64";
 
    Usage_Error : exception;
    Not_Yet     : exception;
@@ -70,7 +78,7 @@ procedure Llamada_Main is
       Put_Line (Standard_Error,
                 "  -y <string> (optional) system prompt in chat mode");
       Put_Line (Standard_Error,
-                "For now: only -t 0, in generate mode.");
+                "For now: generate mode only.");
       raise Usage_Error;
    end Usage;
 
@@ -97,6 +105,8 @@ procedure Llamada_Main is
    Checkpoint_Path : Unbounded_String;
    Tokenizer_Path  : Unbounded_String := To_Unbounded_String ("tokenizer.bin");
    Temperature     : Real := 1.0;
+   Top_P           : Real := 0.9;
+   Seed            : Llamada.Sampling.Random_State := 0;
    Steps           : Integer := 256;
    Prompt          : Unbounded_String;
    Mode            : Unbounded_String := To_Unbounded_String ("generate");
@@ -123,14 +133,29 @@ begin
                Usage;
             end if;
             case Flag (Flag'First + 1) is
-               when 't' => Temperature := Real (Atof (C.To_C (Value)));
+               --  -t and -p go to float as in C, except that a value too
+               --  big for a float becomes the largest float rather than
+               --  an infinity, which development builds' validity checks
+               --  reject.  run.c ends up doing the same: a top-p of
+               --  either size is above 1 (so 0.9) or below 0 (so 0.9),
+               --  a temperature of either size below 0 is 0, and logits
+               --  divided by +infinity (0) or by FLT_MAX (about 1e-37)
+               --  both make every exp (x - max) exactly 1.0: equal
+               --  probabilities, bit for bit.
+               when 't' =>
+                  Temperature := Llamada.Math.Atof (C.To_C (Value));
                when 'n' => Steps := Integer (Atoi (C.To_C (Value)));
                when 'i' => Prompt := To_Unbounded_String (Value);
                when 'z' => Tokenizer_Path := To_Unbounded_String (Value);
                when 'm' => Mode := To_Unbounded_String (Value);
-               --  Top-p and the seed only matter when sampling, and the
-               --  system prompt only in chat mode: read, then unused.
-               when 'p' | 's' | 'y' => null;
+               when 'p' =>
+                  Top_P := Llamada.Math.Atof (C.To_C (Value));
+               --  An int into an unsigned long long: -5 is 2 ** 64 - 5.
+               when 's' =>
+                  Seed := Llamada.Sampling.Random_State'Mod
+                            (Atoi (C.To_C (Value)));
+               --  The system prompt only matters in chat mode.
+               when 'y' => null;
                when others => Usage;
             end case;
          end;
@@ -139,8 +164,15 @@ begin
    end;
 
    --  run.c's validation.
+   if Seed = 0 then
+      Seed := Llamada.Sampling.Random_State
+                (Interfaces.Unsigned_32'Mod (Time (System.Null_Address)));
+   end if;
    if Temperature < 0.0 then
       Temperature := 0.0;
+   end if;
+   if Top_P < 0.0 or else 1.0 < Top_P then
+      Top_P := 0.9;
    end if;
    if Steps < 0 then
       Steps := 0;
@@ -154,15 +186,12 @@ begin
       Put_Line (Standard_Error, "unknown mode: " & To_String (Mode));
       Usage;
    end if;
-   if Temperature /= 0.0 then
-      raise Not_Yet with
-        "sampling (temperature above 0) arrives in milestone 4; use -t 0";
-   end if;
 
    declare
-      CP    : Llamada.Model.Checkpoint;
-      Tok   : Llamada.Tokenizer.Tokenizer;
-      State : Llamada.Transformer.Run_State;
+      CP      : Llamada.Model.Checkpoint;
+      Tok     : Llamada.Tokenizer.Tokenizer;
+      Sampler : Llamada.Sampling.Sampler;
+      State   : Llamada.Transformer.Run_State;
 
       Started   : Boolean := False;
       Start     : Ada.Real_Time.Time;
@@ -193,6 +222,8 @@ begin
               "couldn't load " & To_String (Tokenizer_Path);
       end;
 
+      Llamada.Sampling.Build
+        (Sampler, CP.Cfg.Vocab_Size, Temperature, Top_P, Seed);
       Llamada.Transformer.Allocate (State, CP.Cfg);
       declare
          Text   : constant String := To_String (Prompt);
@@ -205,7 +236,7 @@ begin
            (Tok, Text, Add_BOS => True, Add_EOS => False,
             Tokens => Tokens, Count => Count);
          Llamada.Generation.Generate
-           (CP, State, Tokens (1 .. Count), Steps,
+           (CP, State, Sampler, Tokens (1 .. Count), Steps,
             Print_Piece'Access, Positions);
       end;
       Write ((1 => ASCII.LF));
@@ -232,6 +263,13 @@ begin
    end;
 exception
    when Usage_Error =>
+      Set_Exit_Status (Failure);
+   when Llamada.Sampling.Overflow_Error =>
+      --  run.c's undefined behaviour here (see Llamada.Sampling).
+      Put_Line
+        (Standard_Error,
+         "llamada: temperature too small: the largest logit divided by it"
+         & " overflows a float");
       Set_Exit_Status (Failure);
    when E : Not_Yet
           | Llamada.Model.Format_Error

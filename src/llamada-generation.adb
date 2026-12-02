@@ -1,10 +1,9 @@
-with Llamada.Sampling;
-
 package body Llamada.Generation is
 
    procedure Generate
      (CP        : Llamada.Model.Checkpoint;
       S         : in out Llamada.Transformer.Run_State;
+      Sampler   : in out Llamada.Sampling.Sampler;
       Prompt    : Token_Array;
       Steps     : Positive;
       Emit      : not null access procedure (Prev, Next : Natural);
@@ -21,7 +20,7 @@ package body Llamada.Generation is
             --  Still inside the prompt: force its next token.
             Next := Prompt (Prompt'First + Pos + 1);
          else
-            Next := Llamada.Sampling.Argmax (S.Logits.all);
+            Next := Llamada.Sampling.Sample (Sampler, S.Logits.all);
          end if;
          Pos := Pos + 1;
 

@@ -35,4 +35,29 @@ package body Llamada.Math is
 
    function Sigmoid (X : Real) return Real is (1.0 / (1.0 + Exp (-X)));
 
+   function Exp_Of_Difference (X, Y : Real) return Real is (Exp (X - Y));
+
+   use type Interfaces.C.double;
+
+   --  FLT_MAX is (2 - 2 ** (-23)) * 2 ** 127; half an ulp above it, a
+   --  double rounds to infinity as a float (and anything below rounds to
+   --  FLT_MAX or less).
+   Float_Overflow : constant Interfaces.C.double := 2.0 ** 128 - 2.0 ** 103;
+
+   function To_Real (X : Interfaces.C.double) return Real is
+     (if X >= Float_Overflow then Real'Last
+      elsif X <= -Float_Overflow then -Real'Last
+      else Real (X));
+
+   function C_Atof (S : Interfaces.C.char_array) return Interfaces.C.double
+     with Import, Convention => C, External_Name => "atof";
+
+   function Atof (S : Interfaces.C.char_array) return Real is
+     (To_Real (C_Atof (S)));
+
+   --  The division may give an infinity (or a NaN) here, where validity
+   --  checks are off; only the answer leaves.
+   function Quotient_Is_Finite (X, Y : Real) return Boolean is
+     (abs (X / Y) <= Real'Last);
+
 end Llamada.Math;

@@ -3,6 +3,7 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Ada.Unchecked_Conversion;
+with Interfaces.C;
 
 with Llamada.Generation;
 with Llamada.Kernels;
@@ -26,6 +27,7 @@ package body Llamada.Diagnostics is
    use Llamada.Model;
 
    function Bits is new Ada.Unchecked_Conversion (Real, Unsigned_32);
+   function From_Bits is new Ada.Unchecked_Conversion (Unsigned_32, Real);
 
    function Trim (S : String) return String is
      (Ada.Strings.Fixed.Trim (S, Ada.Strings.Left));
@@ -333,6 +335,48 @@ package body Llamada.Diagnostics is
             R (K) := Llamada.Math.Sin (A (K));
          end loop;
          Put_Vector ("sin", R.all);
+      end;
+
+      --  To_Real against C's (float) conversion of a double, on doubles
+      --  it can represent: ties to even, FLT_MAX, the largest double that
+      --  still rounds to FLT_MAX, subnormals, underflow.  Beyond that C
+      --  gives infinity and To_Real FLT_MAX, by design.
+      declare
+         use type Interfaces.C.double;
+         Dbl : constant array (0 .. 13) of Interfaces.C.double :=
+           (1.0, 1.0 + 2.0 ** (-24), 1.0 + 3.0 * 2.0 ** (-24), 0.1, 0.9,
+            1.0 / 3.0, (2.0 - 2.0 ** (-23)) * 2.0 ** 127,
+            2.0 ** 128 - 2.0 ** 103 - 2.0 ** 102,
+            2.0 ** (-149), 2.0 ** (-150), 1.5 * 2.0 ** (-150), 1.0E-46, -0.9,
+            -(2.0 - 2.0 ** (-23)) * 2.0 ** 127);
+         R   : Vector (0 .. 13);
+      begin
+         for K in Dbl'Range loop
+            R (K) := Llamada.Math.To_Real (Dbl (K));
+         end loop;
+         Put_Vector ("to_real", R);
+      end;
+
+      --  Quotient_Is_Finite around the overflow point, from bit patterns:
+      --  1.0 for finite.
+      declare
+         QX : constant array (0 .. 8) of Unsigned_32 :=
+           (16#7F7F_FFFF#, 16#7F7F_FFFF#, 16#7F7F_FFFF#, 16#3F80_0000#,
+            16#3F80_0000#, 16#FF7F_FFFF#, 16#0000_0000#, 16#41A0_0000#,
+            16#C040_0000#);
+         QY : constant array (0 .. 8) of Unsigned_32 :=
+           (16#3F80_0000#, 16#3F7F_FFFF#, 16#3F00_0000#, 16#0040_0000#,
+            16#0020_0000#, 16#3F00_0000#, 16#0000_0001#, 16#0001_16C2#,
+            16#006C_E3EE#);
+         R  : Vector (0 .. 8);
+      begin
+         for K in QX'Range loop
+            R (K) :=
+              (if Llamada.Math.Quotient_Is_Finite
+                    (From_Bits (QX (K)), From_Bits (QY (K)))
+               then 1.0 else 0.0);
+         end loop;
+         Put_Vector ("quotient_finite", R);
       end;
    end Dump_Math;
 
@@ -674,36 +718,62 @@ package body Llamada.Diagnostics is
          else Img (Prompt (Prompt'First)) & ","
               & Image (Prompt (Prompt'First + 1 .. Prompt'Last)));
 
+      --  Temperature 0: sample () is sample_argmax; top-p and seed unused.
+      Greedy  : Sampler;
+      Sampled : Sampler;
+
       --  Prompts given as ids, against the loop lifted from generate ().
-      procedure Run (Name : String; Prompt : Token_Array; Steps : Positive)
+      procedure Run
+        (Name   : String;
+         Prompt : Token_Array;
+         Steps  : Positive;
+         With_S : in out Sampler)
       is
       begin
          Put_Line
            ("case " & Name & " steps " & Img (Steps)
             & " prompt " & Image (Prompt));
-         Generate (CP, S, Prompt, Steps, Put_Pair'Access, Positions);
+         Generate (CP, S, With_S, Prompt, Steps, Put_Pair'Access, Positions);
          Put_Line ("end pos " & Img (Positions));
       end Run;
 
       Once_Upon_A_Time : constant Token_Array := (BOS, 9038, 2501, 263, 931);
    begin
       Llamada.Transformer.Allocate (S, CP.Cfg);
+      Build (Greedy, CP.Cfg.Vocab_Size, 0.0, 0.9, 1);
 
       --  An empty prompt (just BOS), against run.c's own generate (),
       --  which ends with a newline.
       for Steps of Natural_List'(CP.Cfg.Seq_Len, 1) loop
          Put_Line ("case bos steps " & Img (Steps));
-         Generate (CP, S, (1 => BOS), Steps, Put_Next'Access, Positions);
+         Generate
+           (CP, S, Greedy, (1 => BOS), Steps, Put_Next'Access, Positions);
          New_Line;
       end loop;
 
-      Run ("once_upon_a_time", Once_Upon_A_Time, 64);
+      Run ("once_upon_a_time", Once_Upon_A_Time, 64, Greedy);
       --  Greedy from BOS writes " Once upon a time" by itself, so the case
       --  above cannot tell forcing from sampling.  Reversed, the prompt is
       --  nothing the model would choose.
-      Run ("reversed_prompt", (BOS, 931, 263, 2501, 9038), 16);
-      Run ("prompt_longer_than_steps", Once_Upon_A_Time, 3);
-      Run ("bos_inside_prompt", (BOS, 9038, BOS, 2501), 10);
+      Run ("reversed_prompt", (BOS, 931, 263, 2501, 9038), 16, Greedy);
+      Run ("prompt_longer_than_steps", Once_Upon_A_Time, 3, Greedy);
+      Run ("bos_inside_prompt", (BOS, 9038, BOS, 2501), 10, Greedy);
+
+      --  Sampled: from an empty prompt with top-p, and (top-p 1) with
+      --  sample_mult, against run.c's own generate (); then a prompt,
+      --  where no coin may be drawn while the prompt is forced.
+      Build (Sampled, CP.Cfg.Vocab_Size, 1.0, 0.9, 42);
+      Put_Line ("case bos_sampled temperature 1 topp 0.9 seed 42 steps "
+                & Img (CP.Cfg.Seq_Len));
+      Generate (CP, S, Sampled, (1 => BOS), CP.Cfg.Seq_Len, Put_Next'Access,
+                Positions);
+      New_Line;
+      Build (Sampled, CP.Cfg.Vocab_Size, 1.0, 1.0, 7);
+      Put_Line ("case bos_sampled temperature 1 topp 1 seed 7 steps 64");
+      Generate (CP, S, Sampled, (1 => BOS), 64, Put_Next'Access, Positions);
+      New_Line;
+      Build (Sampled, CP.Cfg.Vocab_Size, 1.0, 0.9, 42);
+      Run ("once_upon_a_time_sampled", Once_Upon_A_Time, 40, Sampled);
 
       --  Ties, which real logits almost never produce: the first of
       --  equal maxima must win.
@@ -714,6 +784,192 @@ package body Llamada.Diagnostics is
          & Img (Argmax (Vector'(-1.0, -2.0, -1.0))) & " "
          & Img (Argmax (Vector'(1 => 5.0))));
    end Dump_Generate;
+
+   procedure Dump_Sample (CP : Llamada.Model.Checkpoint) is
+      use Llamada.Sampling;
+
+      N      : constant Positive := CP.Cfg.Vocab_Size;
+      Logits : constant Vector_Access := new Vector (0 .. N - 1);
+
+      --  The coins every distribution is sampled with: 16 from the
+      --  generator seeded 2024, then exact edges (0, quarters, the float
+      --  just below 1), where a coin can equal a running sum.
+      Coins : Vector (0 .. 20);
+
+      --  FNV-1a over a probindex buffer's 32-bit words, prob then index.
+      function Fnv_Buffer (B : Prob_Index_Array) return Unsigned_64 is
+         H : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
+      begin
+         for E of B loop
+            H := (H xor Unsigned_64 (Bits (E.Prob)))
+                 * 16#0000_0100_0000_01B3#;
+            H := (H xor Unsigned_64 (Unsigned_32'Mod (E.Index)))
+                 * 16#0000_0100_0000_01B3#;
+         end loop;
+         return H;
+      end Fnv_Buffer;
+
+      --  Sample_Mult with every coin, then for each top-p: Sample_Top_P
+      --  with every coin on a zero-filled buffer, with the buffer's hash
+      --  after the first call (candidates and their sorted order, ties
+      --  included).
+      procedure Put_Draws (Label : String; Probs : Vector; Topps : Vector)
+      is
+         Buffer : constant Prob_Index_Access :=
+           new Prob_Index_Array (0 .. Probs'Length - 1);
+      begin
+         Put (Label & " fnv " & Hex (Fnv (Probs)) & " mult:");
+         for Coin of Coins loop
+            Put (" " & Img (Sample_Mult (Probs, Coin)));
+         end loop;
+         New_Line;
+         for P of Topps loop
+            for E of Buffer.all loop
+               E := (Prob => 0.0, Index => 0);
+            end loop;
+            Put (Label & " topp " & Hex (Bits (P)) & ":");
+            for K in Coins'Range loop
+               Put (" " & Img (Sample_Top_P (Probs, P, Buffer.all,
+                                             Coins (K))));
+               if K = Coins'First then
+                  Put (" [" & Hex (Fnv_Buffer (Buffer.all)) & "]");
+               end if;
+            end loop;
+            New_Line;
+         end loop;
+      end Put_Draws;
+
+      --  Column K of the token embedding table, times Scale: a
+      --  vocabulary-sized vector straight from the weights.
+      procedure Column (K : Natural; Scale : Real) is
+      begin
+         for I in 0 .. N - 1 loop
+            Logits (I) := CP.W.Token_Embedding (I, K) * Scale;
+         end loop;
+      end Column;
+
+      Seeds  : constant array (1 .. 5) of Random_State :=
+        (1, 42, 16#FFFF_FFFF_FFFF_FFFB#,  --  -s -5
+         16#FFFF_FFFF_FFFF_FFFF#, 16#1234_5678_9ABC_DEF0#);
+      Cols   : constant array (1 .. 3) of Natural := (0, 5, 100);
+      Scales : constant array (1 .. 3) of Natural := (1, 30, 200);
+
+      type Setting is record
+         Temperature : Real;
+         Top_P       : Real;
+         Seed        : Random_State;
+      end record;
+      Settings : constant array (1 .. 8) of Setting :=
+        ((0.0, 0.9, 1), (1.0, 0.9, 42), (1.0, 1.0, 42), (1.0, 0.0, 42),
+         (0.5, 0.5, 7), (2.0, 0.95, 16#FFFF_FFFF_FFFF_FFFB#),
+         (0.01, 0.9, 3), (1.0E30, 0.9, 11));
+   begin
+      declare
+         State : Random_State := 2024;
+      begin
+         for I in 0 .. 15 loop
+            Coins (I) := Random_F32 (State);
+         end loop;
+      end;
+      Coins (16 .. 20) := (0.0, 0.25, 0.5, 0.75, Real'Pred (1.0));
+
+      --  The generator: 8 Random_U32, then 8 Random_F32 (as bits).
+      for Seed of Seeds loop
+         declare
+            State : Random_State := Seed;
+         begin
+            Put ("rng " & Hex (Unsigned_64 (Seed)) & " u32:");
+            for I in 1 .. 8 loop
+               Put (" " & Hex (Random_U32 (State)));
+            end loop;
+            Put (" f32:");
+            for I in 1 .. 8 loop
+               Put (" " & Hex (Bits (Random_F32 (State))));
+            end loop;
+            New_Line;
+         end;
+      end loop;
+
+      --  Distributions from the weights: a scaled embedding column through
+      --  Softmax, then every coin through Sample_Mult and Sample_Top_P.
+      for C in Cols'Range loop
+         Column (Cols (C), Real (Scales (C)));
+         Llamada.Kernels.Softmax (Logits.all);
+         Put_Draws ("dist " & Img (Cols (C)) & " " & Img (Scales (C)),
+                    Logits.all, (0.1, 0.5, 0.9, 0.99));
+      end loop;
+
+      --  Sample itself, 6 calls per sampler, each on fresh logits, with
+      --  the hash of what Sample leaves in them.  Temperature 1e30
+      --  flattens the distribution to equal probabilities, so the top-p
+      --  choice rests on qsort's order of ties alone.
+      for G of Settings loop
+         for C in 1 .. 2 loop
+            declare
+               Smp : Sampler;
+            begin
+               Build (Smp, N, G.Temperature, G.Top_P, G.Seed);
+               Put ("sample t " & Hex (Bits (G.Temperature))
+                    & " p " & Hex (Bits (G.Top_P))
+                    & " seed " & Hex (Unsigned_64 (G.Seed))
+                    & " col " & Img (Cols (C)) & ":");
+               for Call in 1 .. 6 loop
+                  Column (Cols (C), Real (Scales (C)));
+                  declare
+                     Next : constant Natural := Sample (Smp, Logits.all);
+                  begin
+                     Put (" " & Img (Next) & "/" & Hex (Fnv (Logits.all)));
+                  end;
+               end loop;
+               New_Line;
+            end;
+         end loop;
+      end loop;
+
+      --  Hand-built: ties of every size from a few to a few dozen (in case
+      --  the C library sorts short runs differently), and exact
+      --  boundaries in powers of two: a probability equal to the cutoff,
+      --  a running sum equal to top-p, coins equal to running sums, sums
+      --  short of 1.
+      for M of Natural_List'(4, 7, 12, 30, 50) loop
+         declare
+            Hand : Vector (0 .. M - 1) := (others => 1.0 / Real (M));
+            X    : constant Real := 1.0 / Real (M + (M + 2) / 3);
+         begin
+            Put_Draws ("ties " & Img (M) & " equal", Hand, (0.5, 0.9));
+            for I in Hand'Range loop
+               Hand (I) := (if I mod 3 = 0 then 2.0 * X else X);
+            end loop;
+            Put_Draws ("ties " & Img (M) & " mixed", Hand, (0.5, 0.9));
+         end;
+      end loop;
+      Put_Draws ("cutoff_equal", (0.125, 0.5, 0.25, 0.0625, 0.0625),
+                 (0 => 0.5));
+      Put_Draws ("sum_equal_topp", (0.5, 0.25, 0.125, 0.125), (0 => 0.75));
+      Put_Draws ("coin_equal_cdf", (0.25, 0.25, 0.5), (0 => 0.9));
+      Put_Draws ("coin_equal_cdf_topp", (0.5, 0.25, 0.25), (0 => 0.9));
+      Put_Draws ("sum_short_of_1", (0.3, 0.3, 0.3), (0 => 0.95));
+
+      --  Sample at temperature 2 ** (-127), where the negative logits
+      --  divided by it overflow to -infinity in C but the largest
+      --  (2 ** 127) does not: softmax turns those into exactly 0.
+      declare
+         Tiny : Sampler;
+         L    : Vector (0 .. 3);
+      begin
+         Build (Tiny, 4, From_Bits (16#0040_0000#), 0.9, 5);
+         Put ("sample_negative_overflow:");
+         for Call in 1 .. 3 loop
+            L := (1.0, -3.0, 0.5, -2.0);
+            declare
+               Next : constant Natural := Sample (Tiny, L);
+            begin
+               Put (" " & Img (Next) & "/" & Hex (Fnv (L)));
+            end;
+         end loop;
+         New_Line;
+      end;
+   end Dump_Sample;
 
    procedure Dump_Decode
      (CP : Llamada.Model.Checkpoint; Tokenizer_Path : String)

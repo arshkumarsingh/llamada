@@ -18,7 +18,7 @@
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'forward', 'generate',
-                 'decode', 'encode', 'text')]
+                 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -27,8 +27,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$all = 'weights', 'math', 'kernels', 'forward', 'generate', 'decode', 'encode',
-       'text'
+$all = 'weights', 'math', 'kernels', 'forward', 'generate', 'sample', 'decode',
+       'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -38,7 +38,15 @@ $failed = 0
 # numbers as atof and atoi read them ("0.0", "abc" = 0, "12abc" = 12), a
 # negative temperature (clamped to 0), three usage errors, then prompts:
 # ordinary, cut short by -n, leading, trailing and doubled spaces, quotes
-# and punctuation, the special tokens' text.
+# and punctuation, the special tokens' text. Then sampling, always with a
+# seed (no -s, or -s 0, means time(NULL)): top-p by default and with -p 2
+# (both 0.9, so the two must print the same), with a prompt, sample_mult
+# (-p 1, -p 0), -p -1 (0.9 again), temperatures from 0.01 to 2, 1e30
+# (every probability equal: the choice rests on qsort's order of ties),
+# and seeds as atoi reads them (-5 is 2^64 - 5; 12abc; an int overflow).
+# Last, -t and -p too big for a float (1e40) or a double (1e999): C has
+# infinities where llamada has the largest float, with the same output;
+# and -t 8e-38, where softmax's x - max overflows to -infinity (exp 0).
 $textCases = @(
     '-t 0',
     '-t 0 -n 1',
@@ -61,7 +69,27 @@ $textCases = @(
     '-t 0 -n 40 -i "Sam said \"hello!\" (twice), then left; 3 + 4 = 7."',
     '-t 0 -n 30 -i "x"',
     '-t 0 -n 30 -i "<s>"',
-    '-t 0 -n 30 -i "</s> <unk> <0x0A>"'
+    '-t 0 -n 30 -i "</s> <unk> <0x0A>"',
+    '-t 1 -s 42',
+    '-t 1 -p 2 -s 42',
+    '-t 1 -s 42 -n 60 -i "Once upon a time"',
+    '-t 0.8 -p 0.9 -s 7 -n 100',
+    '-t 1 -p 1 -s 7 -n 60',
+    '-t 1 -p 0 -s 7 -n 60',
+    '-t 1 -p -1 -s 7 -n 60',
+    '-t 1.5 -p 0.5 -s 123 -n 60',
+    '-t 0.01 -s 5 -n 60',
+    '-t 2 -s 1 -n 60',
+    '-t 1e30 -s 11 -n 30',
+    '-t 1 -s -5 -n 40',
+    '-t 1 -s 12abc -n 40',
+    '-t 1 -s 99999999999 -n 40',
+    '-t 1e40 -s 11 -n 30',
+    '-t 1e999 -s 11 -n 30',
+    '-t -1e999 -n 20',
+    '-t 1 -p 1e999 -s 7 -n 30',
+    '-t 1 -p -1e40 -s 7 -n 30',
+    '-t 8e-38 -s 1 -n 30'
 )
 
 # Command lines for run_c_utf8.exe: one ASCII line, to show the manifest
@@ -77,7 +105,8 @@ $utf8Cases = @(
     "-t 0 -n 30 -i ""caf$e""",
     "-t 0 -n 40 -i ""na${i}ve r${e}sum${e}""",
     "-t 0 -n 30 -i ""$nihongo""",
-    "-t 0 -n 40 -i ""Lily saw a $dog and smiled"""
+    "-t 0 -n 40 -i ""Lily saw a $dog and smiled""",
+    "-t 1 -p 0.95 -s 3 -n 60 -i ""caf$e"""
 )
 
 function Invoke-ToFile([string]$Exe, [string]$ArgLine, [string]$File) {

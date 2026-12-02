@@ -33,9 +33,17 @@ package Llamada.Diagnostics is
    --  positions 0, 1, 2 and the last.
    procedure Dump_Forward (CP : Llamada.Model.Checkpoint);
 
-   --  Piece "generate": greedy generation at the level of token ids, from
-   --  an empty prompt and from prompts given as ids, plus argmax ties.
+   --  Piece "generate": greedy and seeded sampled generation at the level
+   --  of token ids, from an empty prompt and from prompts given as ids,
+   --  plus argmax ties.
    procedure Dump_Generate (CP : Llamada.Model.Checkpoint);
+
+   --  Piece "sample": the random number generator; Sample_Mult and
+   --  Sample_Top_P on distributions from the weights and on hand-built
+   --  ones (ties, exact boundaries); and Sample itself across
+   --  temperatures, top-p values and seeds, with the bits it leaves in the
+   --  logits.
+   procedure Dump_Sample (CP : Llamada.Model.Checkpoint);
 
    --  Piece "decode": for every token id, the bytes Decode gives after a
    --  non-BOS token and after BOS, each with whether Printable keeps it.

@@ -149,6 +149,31 @@ static void dump_math(Transformer *t) {
     for (int k = 0; k < 5120; k++) r[k] = sinf(a[k]);
     vec("sin", r, 5120);
 
+    /* C's (float) conversion of a double, for -t and -p (llamada's
+     * To_Real), on doubles it can represent: ties to even, FLT_MAX, the
+     * largest double that still rounds to FLT_MAX, subnormals, underflow.
+     * Beyond that C gives infinity and To_Real FLT_MAX, by design. */
+    double dbl[14] = {1.0, 1.0 + 0x1p-24, 1.0 + 3 * 0x1p-24, 0.1, 0.9,
+                      1.0 / 3.0, 0x1.fffffep127, 0x1p128 - 0x1p103 - 0x1p102,
+                      0x1p-149, 0x1p-150, 0x1.8p-150, 1e-46, -0.9,
+                      -0x1.fffffep127};
+    for (int k = 0; k < 14; k++) r[k] = (float)dbl[k];
+    vec("to_real", r, 14);
+
+    /* whether x / y is finite in float (llamada's Quotient_Is_Finite),
+     * around the overflow point, as bit patterns: 1.0 for finite */
+    uint32_t qx[9] = {0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x3F800000, 0x3F800000,
+                      0xFF7FFFFF, 0x00000000, 0x41A00000, 0xC0400000};
+    uint32_t qy[9] = {0x3F800000, 0x3F7FFFFF, 0x3F000000, 0x00400000, 0x00200000,
+                      0x3F000000, 0x00000001, 0x000116C2, 0x006CE3EE};
+    for (int k = 0; k < 9; k++) {
+        float x, y;
+        memcpy(&x, &qx[k], 4);
+        memcpy(&y, &qy[k], 4);
+        r[k] = isfinite(x / y) ? 1.0f : 0.0f;
+    }
+    vec("quotient_finite", r, 9);
+
     free(in);
     free(out);
     free(r);
@@ -599,6 +624,26 @@ static void dump_generate(Transformer *t) {
     run_ids(t, &sampler, "prompt_longer_than_steps", once_upon_a_time, 5, 3);
     run_ids(t, &sampler, "bos_inside_prompt", bos_inside, 4, 10);
 
+    /* sampled: run.c's real generate() from an empty prompt, with top-p
+     * and (topp 1) with sample_mult; then a prompt through the lifted loop,
+     * where no coin may be drawn while the prompt is forced */
+    Sampler sampled;
+    build_sampler(&sampled, p->vocab_size, 1.0f, 0.9f, 42);
+    printf("case bos_sampled temperature 1 topp 0.9 seed 42 steps %d\n", p->seq_len);
+    fflush(stdout);
+    generate(t, &tokenizer, &sampled, NULL, p->seq_len);
+    fflush(stdout);
+    free_sampler(&sampled);
+    build_sampler(&sampled, p->vocab_size, 1.0f, 1.0f, 7);
+    printf("case bos_sampled temperature 1 topp 1 seed 7 steps 64\n");
+    fflush(stdout);
+    generate(t, &tokenizer, &sampled, NULL, 64);
+    fflush(stdout);
+    free_sampler(&sampled);
+    build_sampler(&sampled, p->vocab_size, 1.0f, 0.9f, 42);
+    run_ids(t, &sampled, "once_upon_a_time_sampled", once_upon_a_time, 5, 40);
+    free_sampler(&sampled);
+
     /* ties, which real logits almost never produce: the first of equal
      * maxima must win */
     float t1[6] = {0, 3, 1, 3, 2, 3}, t2[3] = {2, 2, 2}, t3[3] = {-1, -2, -1},
@@ -651,6 +696,163 @@ static void dump_decode(Transformer *t) {
         printf("\n");
     }
     free_tokenizer(&tok);
+}
+
+/* ----------------------------------------------------------------- sample */
+
+/* FNV-1a over a probindex buffer's 32-bit words, prob then index */
+static uint64_t fnv_probindex(const ProbIndex *b, int n) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (int i = 0; i < n; i++) {
+        h ^= bits(b[i].prob);
+        h *= 0x00000100000001B3ULL;
+        h ^= (uint32_t)b[i].index;
+        h *= 0x00000100000001B3ULL;
+    }
+    return h;
+}
+
+/* The coins every distribution below is sampled with: 16 from the
+ * generator seeded 2024, then exact edges (0, quarters, the float just
+ * below 1), where a coin can equal a running sum. */
+#define N_COINS 21
+static float coins[N_COINS];
+static void make_coins(void) {
+    unsigned long long state = 2024;
+    for (int i = 0; i < 16; i++) coins[i] = random_f32(&state);
+    float edges[5] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f - 0x1p-24f};
+    for (int i = 0; i < 5; i++) coins[16 + i] = edges[i];
+}
+
+/* sample_mult with every coin, then for each top-p: sample_topp with
+ * every coin on a zero-filled buffer, with the buffer's hash after the
+ * first call (candidates and their sorted order, ties included) */
+static void put_draws(const char *label, float *probs, int n,
+                      const float *topps, int n_topps) {
+    printf("%s fnv %016" PRIX64 " mult:", label, fnv(probs, n));
+    for (int c = 0; c < N_COINS; c++) printf(" %d", sample_mult(probs, n, coins[c]));
+    printf("\n");
+    ProbIndex *buffer = malloc(n * sizeof(ProbIndex));
+    for (int k = 0; k < n_topps; k++) {
+        memset(buffer, 0, n * sizeof(ProbIndex));
+        printf("%s topp %08" PRIX32 ":", label, bits(topps[k]));
+        for (int c = 0; c < N_COINS; c++) {
+            printf(" %d", sample_topp(probs, n, topps[k], buffer, coins[c]));
+            if (c == 0) printf(" [%016" PRIX64 "]", fnv_probindex(buffer, n));
+        }
+        printf("\n");
+    }
+    free(buffer);
+}
+
+/* column k of the token embedding table, times scale: a vocab-sized
+ * vector straight from the weights */
+static void column(Transformer *t, int k, float scale, float *out) {
+    Config *p = &t->config;
+    for (int i = 0; i < p->vocab_size; i++)
+        out[i] = t->weights.token_embedding_table[(size_t)i * p->dim + k] * scale;
+}
+
+static void dump_sample(Transformer *t) {
+    Config *p = &t->config;
+    int n = p->vocab_size;
+    float *logits = malloc(n * sizeof(float));
+    make_coins();
+
+    /* the generator: 8 random_u32, then 8 random_f32 (as bits) */
+    unsigned long long seeds[5] = {1, 42, 0xFFFFFFFFFFFFFFFBULL /* -s -5 */,
+                                   0xFFFFFFFFFFFFFFFFULL, 0x123456789ABCDEF0ULL};
+    for (int s = 0; s < 5; s++) {
+        unsigned long long state = seeds[s];
+        printf("rng %016llX u32:", seeds[s]);
+        for (int i = 0; i < 8; i++) printf(" %08" PRIX32, (uint32_t)random_u32(&state));
+        printf(" f32:");
+        for (int i = 0; i < 8; i++) printf(" %08" PRIX32, bits(random_f32(&state)));
+        printf("\n");
+    }
+
+    /* distributions from the weights: a scaled embedding column through
+     * run.c's softmax, then every coin through sample_mult and sample_topp */
+    int cols[3] = {0, 5, 100};
+    float scales[3] = {1.0f, 30.0f, 200.0f};
+    float topps[4] = {0.1f, 0.5f, 0.9f, 0.99f};
+    for (int c = 0; c < 3; c++) {
+        char label[64];
+        column(t, cols[c], scales[c], logits);
+        softmax(logits, n);
+        snprintf(label, sizeof label, "dist %d %g", cols[c], scales[c]);
+        put_draws(label, logits, n, topps, 4);
+    }
+
+    /* run.c's sample() itself: temperature, softmax, one coin, then
+     * sample_mult or sample_topp; 6 calls per sampler, each on fresh
+     * logits, with the hash of what sample() leaves in them. Temperature
+     * 1e30 flattens the distribution to 32000 equal probabilities, so the
+     * top-p choice rests on qsort's order of ties alone. */
+    struct { float temperature, topp; unsigned long long seed; } cfgs[8] = {
+        {0.0f, 0.9f, 1}, {1.0f, 0.9f, 42}, {1.0f, 1.0f, 42}, {1.0f, 0.0f, 42},
+        {0.5f, 0.5f, 7}, {2.0f, 0.95f, 0xFFFFFFFFFFFFFFFBULL},
+        {0.01f, 0.9f, 3}, {1e30f, 0.9f, 11}};
+    for (int g = 0; g < 8; g++) {
+        for (int c = 0; c < 2; c++) {
+            Sampler sampler;
+            build_sampler(&sampler, n, cfgs[g].temperature, cfgs[g].topp, cfgs[g].seed);
+            printf("sample t %08" PRIX32 " p %08" PRIX32 " seed %016llX col %d:",
+                   bits(cfgs[g].temperature), bits(cfgs[g].topp), cfgs[g].seed, cols[c]);
+            for (int call = 0; call < 6; call++) {
+                column(t, cols[c], scales[c], logits);
+                int next = sample(&sampler, logits);
+                printf(" %d/%016" PRIX64, next, fnv(logits, n));
+            }
+            printf("\n");
+            free_sampler(&sampler);
+        }
+    }
+
+    /* hand-built: ties of every size from a few to a few dozen (in case
+     * the C library sorts short runs differently), and exact boundaries
+     * in powers of two: a probability equal to the cutoff, a running sum
+     * equal to top-p, coins equal to running sums, sums short of 1 */
+    int sizes[5] = {4, 7, 12, 30, 50};
+    float hand[64], tie_topp[2] = {0.5f, 0.9f};
+    for (int s = 0; s < 5; s++) {
+        int m = sizes[s];
+        char label[64];
+        for (int i = 0; i < m; i++) hand[i] = 1.0f / (float)m;
+        snprintf(label, sizeof label, "ties %d equal", m);
+        put_draws(label, hand, m, tie_topp, 2);
+        float x = 1.0f / (float)(m + (m + 2) / 3);
+        for (int i = 0; i < m; i++) hand[i] = (i % 3 == 0) ? 2.0f * x : x;
+        snprintf(label, sizeof label, "ties %d mixed", m);
+        put_draws(label, hand, m, tie_topp, 2);
+    }
+    float at_cutoff[5] = {0.125f, 0.5f, 0.25f, 0.0625f, 0.0625f}, p_half = 0.5f;
+    put_draws("cutoff_equal", at_cutoff, 5, &p_half, 1);
+    float sum_equal[4] = {0.5f, 0.25f, 0.125f, 0.125f}, p_3q = 0.75f;
+    put_draws("sum_equal_topp", sum_equal, 4, &p_3q, 1);
+    float coin_equal[3] = {0.25f, 0.25f, 0.5f}, coin_equal2[3] = {0.5f, 0.25f, 0.25f}, p_9 = 0.9f;
+    put_draws("coin_equal_cdf", coin_equal, 3, &p_9, 1);
+    put_draws("coin_equal_cdf_topp", coin_equal2, 3, &p_9, 1);
+    float short_sum[3] = {0.3f, 0.3f, 0.3f}, p_95 = 0.95f;
+    put_draws("sum_short_of_1", short_sum, 3, &p_95, 1);
+
+    /* sample() at temperature 2^-127, where the negative logits divided
+     * by it overflow to -infinity but the largest (2^127) does not:
+     * softmax turns those into exactly 0 */
+    float over[4] = {1.0f, -3.0f, 0.5f, -2.0f};
+    Sampler tiny;
+    build_sampler(&tiny, 4, 0x1p-127f, 0.9f, 5);
+    printf("sample_negative_overflow:");
+    for (int call = 0; call < 3; call++) {
+        float l[4];
+        memcpy(l, over, sizeof l);
+        int next = sample(&tiny, l);
+        printf(" %d/%016" PRIX64, next, fnv(l, 4));
+    }
+    printf("\n");
+    free_sampler(&tiny);
+
+    free(logits);
 }
 
 /* ----------------------------------------------------------------- encode */
@@ -782,7 +984,7 @@ static void dump_encode(Transformer *t) {
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate|decode|encode>"
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate|sample|decode|encode>"
                         " <checkpoint.bin> [tokenizer.bin]\n";
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "%s", usage);
@@ -795,6 +997,7 @@ int main(int argc, char *argv[]) {
         strcmp(argv[1], "kernels") == 0 ? dump_kernels :
         strcmp(argv[1], "forward") == 0 ? dump_forward :
         strcmp(argv[1], "generate") == 0 ? dump_generate :
+        strcmp(argv[1], "sample") == 0 ? dump_sample :
         strcmp(argv[1], "decode") == 0 ? dump_decode :
         strcmp(argv[1], "encode") == 0 ? dump_encode : NULL;
     if (!dump) {

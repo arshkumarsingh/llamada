@@ -63,8 +63,10 @@ package body Llamada.Kernels is
          end if;
       end loop;
 
+      --  V - Max_Val can overflow to -infinity (sampling at a tiny
+      --  temperature); Math keeps that infinity to itself.
       for V of X loop
-         V := Math.Exp (V - Max_Val);
+         V := Math.Exp_Of_Difference (V, Max_Val);
          Sum := Sum + V;
       end loop;
 
