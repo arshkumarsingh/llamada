@@ -1,80 +1,134 @@
 with Llamada.Math;
 
-package body Llamada.Generic_Kernels is
+package body Llamada.Generic_Kernels
+  with SPARK_Mode
+is
+
+   --  Loop invariants are for the prover; llamada.adc turns their run-time
+   --  checking off (softmax's is quadratic in the vocabulary).
 
    Epsilon : constant Real := 1.0E-5;  --  1e-5f in run.c
+
+   --  The float overflow checks justified below are all the same case: a
+   --  sum or product of activations or weights that nothing bounds.  run.c
+   --  computes the same IEEE operations and carries an infinity on;
+   --  development builds' validity checks raise on one instead.  The
+   --  prove check of scripts/check.ps1 counts them, so a new one has to be
+   --  added there on purpose.
 
    package body Vector_Ops is
 
       --  1 / sqrt (mean (X ** 2) + Epsilon), step for step as run.c
       --  computes its ss: a float running sum, divide, add, then
       --  1.0f / sqrtf.
-      function Inverse_RMS (X : Vector_Type) return Real is
+      function Inverse_RMS (X : Vector_Type) return Real
+        with Pre => X'Length in 1 .. Max_Length
+      is
          SS : Real := 0.0;
       begin
-         for V of X loop
-            SS := SS + V * V;
+         for I in X'Range loop
+            SS := SS + X (I) * X (I);
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "sum of squares of activations: unbounded, as in run.c");
+            pragma Loop_Invariant (SS >= 0.0);
          end loop;
          SS := SS / Real (X'Length);
          SS := SS + Epsilon;
-         return 1.0 / Math.Sqrt (SS);
+         declare
+            Result : constant Real := 1.0 / Math.Sqrt (SS);
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "1 / sqrt (ss), ss at least 1e-5: at most about 316");
+         begin
+            return Result;
+         end;
       end Inverse_RMS;
 
       procedure RMS_Norm (O : out Vector_Type; X, Weight : Vector_Type) is
          Scale : constant Real := Inverse_RMS (X);
       begin
-         for K in 0 .. X'Length - 1 loop
+         for J in O'Range loop
             --  weight[j] * (ss * x[j]): same grouping, same rounding.
-            O (O'First + Index'Base (K)) :=
-              Weight (Weight'First + Index'Base (K))
-              * (Scale * X (X'First + Index'Base (K)));
+            O (J) :=
+              Weight (Weight'First + (J - O'First))
+              * (Scale * X (X'First + (J - O'First)));
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "weight times scaled activation: unbounded, as in run.c");
          end loop;
       end RMS_Norm;
 
       procedure RMS_Norm (X : in out Vector_Type; Weight : Vector_Type) is
          Scale : constant Real := Inverse_RMS (X);
       begin
-         for K in 0 .. X'Length - 1 loop
-            X (X'First + Index'Base (K)) :=
-              Weight (Weight'First + Index'Base (K))
-              * (Scale * X (X'First + Index'Base (K)));
+         for J in X'Range loop
+            X (J) := Weight (Weight'First + (J - X'First)) * (Scale * X (J));
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "weight times scaled activation: unbounded, as in run.c");
          end loop;
       end RMS_Norm;
 
       procedure Softmax (X : in out Vector_Type) is
          Max_Val : Real := X (X'First);
          Sum     : Real := 0.0;
+         --  Where the maximum is: exp (max - max) = 1 there, so the sum
+         --  of the exponentials is at least 1 (proof only).
+         Max_At  : Index'Base := X'First with Ghost;
       begin
-         for I in X'First + 1 .. X'Last loop
+         --  From X'First rather than X'First + 1: comparing X (X'First)
+         --  with itself changes nothing, as > is strict.
+         for I in X'Range loop
             if X (I) > Max_Val then
                Max_Val := X (I);
+               Max_At := I;
             end if;
+            pragma Loop_Invariant (Max_At in X'First .. I);
+            pragma Loop_Invariant (X (Max_At) = Max_Val);
+            pragma Loop_Invariant
+              (for all J in X'First .. I => X (J) <= Max_Val);
          end loop;
 
-         --  V - Max_Val can overflow to -infinity (sampling at a tiny
+         --  X (I) - Max_Val can overflow to -infinity (sampling at a tiny
          --  temperature); Math keeps that infinity to itself.
-         for V of X loop
-            V := Math.Exp_Of_Difference (V, Max_Val);
-            Sum := Sum + V;
+         for I in X'Range loop
+            X (I) := Math.Exp_Of_Difference (X (I), Max_Val);
+            Sum := Sum + X (I);
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "a sum of at most Max_Length values in 0 .. 1: finite, but"
+               & " the provers do not bound float rounding over the loop");
+            pragma Loop_Invariant
+              (for all J in X'Range =>
+                 (if J <= I then X (J) in 0.0 .. 1.0
+                  else X (J) = X'Loop_Entry (J) and then X (J) <= Max_Val));
+            pragma Loop_Invariant (Sum >= 0.0);
+            pragma Loop_Invariant (if I >= Max_At then Sum >= 1.0);
          end loop;
 
-         for V of X loop
-            V := V / Sum;
+         for I in X'Range loop
+            X (I) := X (I) / Sum;
+            pragma Loop_Invariant
+              (for all J in X'Range => (if J > I then X (J) in 0.0 .. 1.0));
          end loop;
       end Softmax;
 
       procedure SwiGLU (Hb : in out Vector_Type; Hb2 : Vector_Type) is
       begin
-         for K in 0 .. Hb'Length - 1 loop
+         for J in Hb'Range loop
             declare
-               Val : Real := Hb (Hb'First + Index'Base (K));
+               Val : Real := Hb (J);
             begin
                --  val *= (1.0f / (1.0f + expf(-val))): the parenthesised
                --  sigmoid first, then the multiply, so the rounding
                --  matches.
                Val := Val * Math.Sigmoid (Val);
-               Val := Val * Hb2 (Hb2'First + Index'Base (K));
-               Hb (Hb'First + Index'Base (K)) := Val;
+               Val := Val * Hb2 (Hb2'First + (J - Hb'First));
+               pragma Annotate
+                 (GNATprove, Intentional, "float overflow check might fail",
+                  "gate times up projection: unbounded, as in run.c");
+               Hb (J) := Val;
             end;
          end loop;
       end SwiGLU;
@@ -82,19 +136,27 @@ package body Llamada.Generic_Kernels is
    end Vector_Ops;
 
    procedure Matmul (Xout : out Out_Vector; X : In_Vector; W : Weights) is
-      --  Map W's row index to Xout's and W's column index to X's.
-      Out_Shift : constant Out_Index'Base := Xout'First - W'First (1);
-      In_Shift  : constant In_Index'Base := X'First - W'First (2);
+
+      --  Row I of W times X, accumulated in run.c's order.
+      --  (A nested function does not see Matmul's precondition, so it
+      --  restates the part it needs.)
+      function Dot (I : Out_Index) return Real
+        with Pre => I in W'Range (1) and then X'Length = W'Length (2)
+      is
+         Val : Real := 0.0;
+      begin
+         for J in W'Range (2) loop
+            Val := Val + W (I, J) * X (X'First + (J - W'First (2)));
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "dot product of weights and activations: unbounded");
+         end loop;
+         return Val;
+      end Dot;
+
    begin
-      for I in W'Range (1) loop
-         declare
-            Val : Real := 0.0;
-         begin
-            for J in W'Range (2) loop
-               Val := Val + W (I, J) * X (J + In_Shift);
-            end loop;
-            Xout (I + Out_Shift) := Val;
-         end;
+      for I in Xout'Range loop
+         Xout (I) := Dot (W'First (1) + (I - Xout'First));
       end loop;
    end Matmul;
 
@@ -107,7 +169,8 @@ package body Llamada.Generic_Kernels is
    procedure Rotate
      (V        : in out Vector_Type;
       I        : Index'Base;
-      Fcr, Fci : Real);
+      Fcr, Fci : Real)
+     with Pre => I >= V'First and then I < V'Last;
 
    procedure Rotate
      (V        : in out Vector_Type;
@@ -118,7 +181,13 @@ package body Llamada.Generic_Kernels is
       V1 : constant Real := V (I + 1);
    begin
       V (I)     := V0 * Fcr - V1 * Fci;
+      pragma Annotate
+        (GNATprove, Intentional, "float overflow check might fail",
+         "rotation of a pair of activations: unbounded, as in run.c");
       V (I + 1) := V0 * Fci + V1 * Fcr;
+      pragma Annotate
+        (GNATprove, Intentional, "float overflow check might fail",
+         "rotation of a pair of activations: unbounded, as in run.c");
    end Rotate;
 
    procedure Rope
@@ -134,11 +203,10 @@ package body Llamada.Generic_Kernels is
          declare
             I        : constant Natural := 2 * Pair;
             Head_Dim : constant Natural := I mod Head_Size;
-            --  Same expressions as run.c: int-to-float conversions, then
-            --  1.0f / powf (10000.0f, head_dim / (float) head_size).
-            Freq     : constant Real :=
-              1.0 / Math.Pow (10_000.0, Real (Head_Dim) / Real (Head_Size));
-            Val      : constant Real := Real (Pos) * Freq;
+            --  pos * (1.0f / powf (10000.0f, head_dim / (float) head_size)),
+            --  run.c's expressions, computed whole in Math.
+            Val      : constant Real :=
+              Math.Rope_Angle (Pos, Head_Dim, Head_Size);
             Fcr      : constant Real := Math.Cos (Val);
             Fci      : constant Real := Math.Sin (Val);
          begin
@@ -149,6 +217,44 @@ package body Llamada.Generic_Kernels is
          end;
       end loop;
    end Rope;
+
+   --  Lemmas for Attention's index arithmetic.  The facts are nonlinear,
+   --  which the solvers prove alone but not inside Attention's body; each
+   --  is stated here in mathematical integers (Long_Long_Integer, where
+   --  products of lengths up to Max_Length cannot overflow) and proved on
+   --  its own.  Calling one puts its postcondition into Attention's proof.
+
+   subtype Long is Long_Long_Integer;
+
+   --  A multiple of B divided by B, times B, is itself.
+   procedure Lemma_Exact_Division (A, B : Long)
+     with Ghost,
+          Pre  => A in 0 .. Max_Length and then B in 1 .. Max_Length
+                  and then A mod B = 0,
+          Post => (A / B) * B = A;
+
+   procedure Lemma_Exact_Division (A, B : Long) is null;
+
+   --  Span H of N spans of length S, which together are L long, ends
+   --  within L.
+   procedure Lemma_Span (H, N, S, L : Long)
+     with Ghost,
+          Pre  => H in 0 .. N - 1 and then N in 1 .. Max_Length
+                  and then S in 1 .. Max_Length and then L <= Max_Length
+                  and then N * S = L,
+          Post => H * S + S <= L;
+
+   procedure Lemma_Span (H, N, S, L : Long) is null;
+
+   --  Query head H of K * M (K key/value heads, each shared by M query
+   --  heads) reads key/value head H / M, one of the K.
+   procedure Lemma_Group (H, K, M : Long)
+     with Ghost,
+          Pre  => K in 1 .. Max_Length and then M in 1 .. Max_Length
+                  and then H in 0 .. K * M - 1,
+          Post => H / M in 0 .. K - 1;
+
+   procedure Lemma_Group (H, K, M : Long) is null;
 
    procedure Attention
      (Xb          : out Q_Vector;
@@ -172,7 +278,31 @@ package body Llamada.Generic_Kernels is
       V_Row    : constant Position'Base := Value_Cache'First (1);
       V_Col    : constant KV_Index'Base := Value_Cache'First (2);
    begin
+      --  The shapes, multiplied out (the precondition states them with
+      --  mod and /), for the prover.
+      Lemma_Exact_Division (Long (Q'Length), Long (Head_Size));
+      Lemma_Exact_Division (Long (Key_Cache'Length (2)), Long (Head_Size));
+      Lemma_Exact_Division (Long (N_Heads), Long (KV_Heads));
+      Lemma_Exact_Division (Long (Att'Length), Long (Seq_Len));
+
+      --  Every head below zeroes its own span first, as run.c does; zero
+      --  the whole of Xb as well, so the prover sees it initialized.
+      Xb := (others => 0.0);
+
+      --  Rows 0 .. Pos of both caches exist.
+      pragma Assert (K_Row + Position'Base (Pos) <= Key_Cache'Last (1));
+      pragma Assert (V_Row + Position'Base (Pos) <= Value_Cache'Last (1));
+
       for H in 0 .. N_Heads - 1 loop
+         --  Each head's spans lie inside Q, Xb, the caches and Att.
+         Lemma_Span
+           (Long (H), Long (N_Heads), Long (Head_Size), Long (Q'Length));
+         Lemma_Group (Long (H), Long (KV_Heads), Long (KV_Mul));
+         Lemma_Span
+           (Long (H / KV_Mul), Long (KV_Heads), Long (Head_Size),
+            Long (Key_Cache'Length (2)));
+         Lemma_Span
+           (Long (H), Long (N_Heads), Long (Seq_Len), Long (Att'Length));
          declare
             Q_Base  : constant Q_Index'Base :=
               Q'First + Q_Index'Base (H * Head_Size);
@@ -185,6 +315,7 @@ package body Llamada.Generic_Kernels is
               V_Col + KV_Index'Base ((H / KV_Mul) * Head_Size);
             S_First : constant Att_Index'Base :=
               Att'First + Att_Index'Base (H * Seq_Len);
+            pragma Assert (S_First + Att_Index'Base (Pos) <= Att'Last);
             Scores  : Att_Vector renames
               Att (S_First .. S_First + Att_Index'Base (Pos));
          begin
@@ -197,6 +328,10 @@ package body Llamada.Generic_Kernels is
                        + Q (Q_Base + Q_Index'Base (I))
                          * Key_Cache (K_Row + Position'Base (T),
                                       K_Base + KV_Index'Base (I));
+                     pragma Annotate
+                       (GNATprove, Intentional,
+                        "float overflow check might fail",
+                        "dot product of a query and a key: unbounded");
                   end loop;
                   Scores (Scores'First + Att_Index'Base (T)) := Score / Root;
                end;
@@ -217,6 +352,10 @@ package body Llamada.Generic_Kernels is
                        Xb (X_Base + Q_Index'Base (I))
                        + A * Value_Cache (V_Row + Position'Base (T),
                                           V_Base + KV_Index'Base (I));
+                     pragma Annotate
+                       (GNATprove, Intentional,
+                        "float overflow check might fail",
+                        "weighted sum of values: unbounded");
                   end loop;
                end;
             end loop;

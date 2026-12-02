@@ -1,0 +1,9 @@
+--  Configuration pragmas for every unit of the project, instances
+--  included (llamada.gpr, Local_Configuration_Pragmas).
+--
+--  Loop invariants are for the prover.  Checked at run time they would
+--  cost development builds dearly: softmax's is quadratic in the length
+--  of the vector, about 15 s per sampled token over a 32,000-token
+--  vocabulary.  GNATprove uses them whatever the policy; preconditions,
+--  Math's contracts and the ghost lemmas stay checked.
+pragma Assertion_Policy (Loop_Invariant => Ignore);

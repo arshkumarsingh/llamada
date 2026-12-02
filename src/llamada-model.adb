@@ -97,6 +97,10 @@ package body Llamada.Model is
             raise Format_Error with "n_heads is not a multiple of n_kv_heads";
          elsif Head_Size (C) mod 2 /= 0 then
             raise Format_Error with "RoPE needs an even head size";
+         elsif not Valid (C) then
+            raise Format_Error with
+              "a dimension (or n_heads * seq_len) is longer than"
+              & Integer'Image (Max_Length);
          end if;
       end return;
    end Decode;

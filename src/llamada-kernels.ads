@@ -4,7 +4,9 @@ with Llamada.Generic_Kernels;
 --  untyped Vector and Matrix: for code without typed shapes, such as the
 --  dumps' hand-built cases with arbitrary bounds.  Nothing here stops a
 --  matmul from taking the wrong weights; Llamada.Shapes does.
-package Llamada.Kernels is
+package Llamada.Kernels
+  with SPARK_Mode
+is
 
    package Natural_Ops is new Generic_Kernels.Vector_Ops (Natural, Vector);
 

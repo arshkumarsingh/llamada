@@ -23,8 +23,24 @@ package Llamada.Model is
 
    function Head_Size (C : Config) return Positive is (C.Dim / C.N_Heads);
 
+   --  run.c's kv_dim, (dim * n_kv_heads) / n_heads; computed as below, the
+   --  same value whenever n_heads divides dim (as Decode checks), it
+   --  cannot overflow.
    function KV_Dim (C : Config) return Positive is
-     (C.Dim * C.N_KV_Heads / C.N_Heads);
+     (Head_Size (C) * C.N_KV_Heads);
+
+   --  The headers Read_Config accepts: Decode's checks (head counts that
+   --  divide, an even head size), and every length the engine builds from
+   --  a header within Max_Length (a dimension, n_heads * seq_len).  The
+   --  proofs of the typed kernels (Llamada.Kernel_Proofs) assume it.
+   function Valid (C : Config) return Boolean is
+     (C.Dim mod C.N_Heads = 0
+      and then C.N_Heads mod C.N_KV_Heads = 0
+      and then Head_Size (C) mod 2 = 0
+      and then C.Dim <= Max_Length
+      and then C.Hidden_Dim <= Max_Length
+      and then C.Vocab_Size <= Max_Length
+      and then C.Seq_Len <= Max_Length / C.N_Heads);
 
    --  Trainable float32 values, excluding the unused RoPE tables that
    --  legacy checkpoints still carry.
@@ -110,7 +126,8 @@ package Llamada.Model is
    --  The header alone, checked as Load checks it (fields, divisibility,
    --  the file's size against what the header implies), for instantiating
    --  Llamada.Shapes before any tensor is read.
-   function Read_Config (Path : String) return Config;
+   function Read_Config (Path : String) return Config
+     with Post => Valid (Read_Config'Result);
 
    --  Reading tensors into storage of the caller's choosing.  Open checks
    --  the header and size; Read_Tensors goes through the file in run.c's

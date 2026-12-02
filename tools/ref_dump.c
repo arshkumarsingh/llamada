@@ -190,6 +190,21 @@ static void dump_math(Transformer *t) {
     }
     vec("quotient_finite", r, 9);
 
+    /* RoPE's angle as forward() computes it, pos * (1 / powf (10000,
+     * head_dim / head_size)) (llamada's Math.Rope_Angle), for the head
+     * sizes above and positions 1, 7, 255 and 4095 */
+    {
+        int poss[4] = {1, 7, 255, 4095};
+        n = 0;
+        for (int s = 0; s < 4; s++)
+            for (int hd = 0; hd < sizes[s]; hd += 2)
+                for (int q = 0; q < 4; q++) {
+                    float freq = 1.0f / powf(10000.0f, hd / (float)sizes[s]);
+                    r[n++] = poss[q] * freq;
+                }
+        vec("rope_angle", r, n);
+    }
+
     free(in);
     free(out);
     free(r);

@@ -14,7 +14,9 @@ with Llamada.Model;
 --  Wo, W1 from W3, X from Xb.
 generic
    Cfg : Llamada.Model.Config;
-package Llamada.Shapes is
+package Llamada.Shapes
+  with SPARK_Mode
+is
 
    type Dim_Index is new Natural range 0 .. Cfg.Dim - 1;
    type Hidden_Index is new Natural range 0 .. Cfg.Hidden_Dim - 1;

@@ -15,7 +15,18 @@
 --  'Base.  The preconditions are the shape rules C leaves to the caller;
 --  with typed indices they still guard lengths, as slices of one type
 --  can differ in length.
-package Llamada.Generic_Kernels is
+--
+--  In SPARK: GNATprove proves every index, range, overflow, division and
+--  initialization check in these bodies, for the instances in
+--  Llamada.Kernels and, through Llamada.Kernel_Proofs, for the typed ones
+--  of Llamada.Shapes with any valid Config.  The float overflow checks it
+--  cannot prove (sums and products of unbounded activations) are
+--  justified one by one in the body: run.c computes the same IEEE
+--  arithmetic, and development builds' validity checks raise on an
+--  infinity.
+package Llamada.Generic_Kernels
+  with SPARK_Mode
+is
 
    --  Kernels on one vector shape.
    generic
@@ -26,25 +37,28 @@ package Llamada.Generic_Kernels is
       --  run.c's rmsnorm:
       --    O := Weight * (X / sqrt (mean (X ** 2) + 1.0E-5))
       procedure RMS_Norm (O : out Vector_Type; X, Weight : Vector_Type)
-        with Pre => O'Length = X'Length and then Weight'Length = X'Length;
+        with Pre => X'Length in 1 .. Max_Length
+                    and then O'Length = X'Length
+                    and then Weight'Length = X'Length;
 
       --  The same, in place, for run.c's final rmsnorm (x, x, ...).  A
       --  separate procedure, because passing one array as both O and X
       --  would rely on how the compiler chooses to pass parameters.
       procedure RMS_Norm (X : in out Vector_Type; Weight : Vector_Type)
-        with Pre => Weight'Length = X'Length;
+        with Pre => X'Length in 1 .. Max_Length
+                    and then Weight'Length = X'Length;
 
       --  run.c's softmax, in place: X := exp (X - max X) / sum.
       --  Subtracting the maximum first keeps every exponent <= 0, so
       --  nothing overflows.
       procedure Softmax (X : in out Vector_Type)
-        with Pre => X'Length > 0;
+        with Pre => X'Length in 1 .. Max_Length;
 
       --  The FFN's SwiGLU, as forward () in run.c does it inline, in place:
       --    Hb := silu (Hb) * Hb2,  silu (x) = x * (1 / (1 + exp (-x)))
       --  Hb is the gate projection (W1 x) and Hb2 the up projection (W3 x).
       procedure SwiGLU (Hb : in out Vector_Type; Hb2 : Vector_Type)
-        with Pre => Hb'Length = Hb2'Length;
+        with Pre => Hb'Length <= Max_Length and then Hb2'Length = Hb'Length;
 
    end Vector_Ops;
 
@@ -58,7 +72,10 @@ package Llamada.Generic_Kernels is
       type In_Vector is array (In_Index range <>) of Real;
       type Weights is array (Out_Index range <>, In_Index range <>) of Real;
    procedure Matmul (Xout : out Out_Vector; X : In_Vector; W : Weights)
-     with Pre => W'Length (1) = Xout'Length and then W'Length (2) = X'Length;
+     with Pre => Xout'Length <= Max_Length
+                 and then X'Length <= Max_Length
+                 and then W'Length (1) = Xout'Length
+                 and then W'Length (2) = X'Length;
 
    --  Rotary position embedding, as forward () in run.c does it inline:
    --  each pair (I, I + 1) of Q and K turns by the angle
@@ -77,9 +94,14 @@ package Llamada.Generic_Kernels is
       Pos       : Natural;
       Head_Size : Positive)
      with Pre => Head_Size mod 2 = 0
+                 and then Head_Size <= Max_Length
+                 and then Pos <= Max_Length
+                 and then Q'First >= 0
+                 and then K'First >= 0
+                 and then Q'Length <= Max_Length
+                 and then K'Length <= Q'Length
                  and then Q'Length mod Head_Size = 0
-                 and then K'Length mod Head_Size = 0
-                 and then K'Length <= Q'Length;
+                 and then K'Length mod Head_Size = 0;
 
    --  One layer's multi-head attention at position Pos, as forward () in
    --  run.c does it inline.  For each query head: score its span of Q
@@ -109,14 +131,27 @@ package Llamada.Generic_Kernels is
       Pos         : Natural;
       Head_Size   : Positive)
      with Pre =>
-       Xb'Length = Q'Length
+       --  Every index type here counts from 0 (they derive from
+       --  Natural), which lets the prover turn offsets into indices.
+       Xb'First >= 0 and then Q'First >= 0 and then Att'First >= 0
+       and then Key_Cache'First (1) >= 0 and then Key_Cache'First (2) >= 0
+       and then Value_Cache'First (1) >= 0
+       and then Value_Cache'First (2) >= 0
+       and then Xb'Length = Q'Length
+       and then Q'Length in Head_Size .. Max_Length
        and then Q'Length mod Head_Size = 0
+       and then Key_Cache'Length (2) in Head_Size .. Max_Length
        and then Key_Cache'Length (2) mod Head_Size = 0
        and then (Q'Length / Head_Size)
                   mod (Key_Cache'Length (2) / Head_Size) = 0
+       and then Key_Cache'Length (1) <= Max_Length
        and then Value_Cache'Length (1) = Key_Cache'Length (1)
        and then Value_Cache'Length (2) = Key_Cache'Length (2)
        and then Pos < Key_Cache'Length (1)
-       and then Att'Length = (Q'Length / Head_Size) * Key_Cache'Length (1);
+       --  Att'Length = (Q'Length / Head_Size) * Key_Cache'Length (1),
+       --  stated without a product that could overflow.
+       and then Att'Length <= Max_Length
+       and then Att'Length mod Key_Cache'Length (1) = 0
+       and then Att'Length / Key_Cache'Length (1) = Q'Length / Head_Size;
 
 end Llamada.Generic_Kernels;

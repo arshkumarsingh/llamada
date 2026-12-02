@@ -14,6 +14,7 @@ project Llamada is
 
    package Compiler is
       for Default_Switches ("Ada") use Llamada_Config.Ada_Compiler_Switches;
+      for Local_Configuration_Pragmas use "llamada.adc";
    end Compiler;
 
    package Binder is

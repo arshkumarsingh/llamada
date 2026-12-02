@@ -19,13 +19,20 @@
 # which must fail with a type error on that line and nowhere else. Needs
 # alr on the PATH.
 #
+# The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
+# (the typed instances, for any Config that Read_Config accepts) and
+# Llamada.Kernels (the Natural instances). Every check must be proved,
+# except float overflow checks justified in the source, whose number is
+# pinned below. A step limit, not a time limit, so the result does not
+# depend on the machine's speed. Needs alr; takes a few minutes.
+#
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
 #
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
-    [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'forward',
-                 'generate', 'sample', 'decode', 'encode', 'text')]
+    [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
+                 'forward', 'generate', 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -34,8 +41,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$all = 'weights', 'math', 'kernels', 'shapes', 'forward', 'generate',
-       'sample', 'decode', 'encode', 'text'
+$all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
+       'generate', 'sample', 'decode', 'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -232,7 +239,63 @@ function Test-Shapes {
     return @($controlBad, $bad, $shapeCases.Count)
 }
 
+# Float overflow checks justified in src/llamada-generic_kernels.adb, over
+# all the instances GNATprove analyses. A new justification changes it, so
+# it has to be made here on purpose.
+$proveJustified = 92
+
+function Test-Prove {
+    if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
+        Write-Host '  alr is not on the PATH'
+        return @($true, @(0, 0, 0, 0, 0))
+    }
+    New-Item -ItemType Directory -Force out | Out-Null
+    # GNATprove does not find GNAT's run-time library by itself; ask GNAT.
+    cmd /c "alr exec -- gcc -print-file-name=adainclude > out\prove_rts.txt 2>nul"
+    $rts = Split-Path ((Get-Content out\prove_rts.txt | Select-Object -Last 1).Trim())
+    $profile = [regex]::Match((Get-Content config/llamada_config.gpr -Raw),
+                              'Build_Profile_Kind := "(\w+)"').Groups[1].Value
+    $dir = "obj\$profile\gnatprove"
+    # Stale result files (of units since renamed) count in the summary.
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    $command = "alr gnatprove -f -u llamada-kernel_proofs.adb -u llamada-kernels.ads" +
+               " ""--RTS=$rts"" --mode=silver -j0 --prover=all --steps=100000" +
+               " --timeout=0 --checks-as-errors=on --report=fail --output=brief"
+    cmd /c "$command > out\prove.log 2>&1"
+    $code = $LASTEXITCODE
+    $total = (Get-Content "$dir\gnatprove.out" -ErrorAction SilentlyContinue |
+              Select-String -Pattern '^Total\s' | Select-Object -First 1).Line
+    if (-not $total) {
+        Write-Host "  gnatprove exit $code, no summary"
+        Get-Content out\prove.log | Select-Object -Last $Show | ForEach-Object { Write-Host "    $_" }
+        return @($true, @(0, 0, 0, 0, 0))
+    }
+    # Total, flow, provers, justified, unproved ("." for none).
+    $counts = @(($total -replace '\(\d+%\)', '') -split '\s+' | Select-Object -Skip 1 |
+                Where-Object { $_ } | ForEach-Object { if ($_ -eq '.') { 0 } else { [int]$_ } })
+    $bad = ($code -ne 0) -or ($counts[4] -ne 0) -or ($counts[3] -ne $proveJustified)
+    if ($bad) {
+        Write-Host ("  gnatprove exit {0}; {1} unproved; {2} justified, expected {3}" -f
+                    $code, $counts[4], $counts[3], $proveJustified)
+        Get-Content out\prove.log | Where-Object { $_ -match ': (medium|high|low|error)' } |
+            Select-Object -First $Show | ForEach-Object { Write-Host "    $_" }
+    }
+    return @($bad, $counts)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'prove') {
+        $bad, $counts = Test-Prove
+        if ($bad) {
+            Write-Host ("FAIL {0,-8} the kernels are not proved as pinned" -f $p)
+            $failed++
+        } else {
+            $proved = $counts[1] + $counts[2]
+            Write-Host ("OK   {0,-8} {1} checks: {2} proved, {3} float overflow checks justified" -f
+                        $p, $counts[0], $proved, $counts[3])
+        }
+        continue
+    }
     if ($p -eq 'shapes') {
         $controlBad, $bad, $n = Test-Shapes
         if ($controlBad -or $bad) {

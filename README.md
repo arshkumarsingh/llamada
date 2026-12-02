@@ -27,7 +27,11 @@ model its own index type, so a kernel call with the wrong shapes is a
 compile error. `llamada` now runs on those types: it reads the header,
 instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
 `Forward`), and a wrong-shaped statement in `Forward` doesn't compile (the
-`shapes` check tries 13). Next: SPARK proofs for the kernels.
+`shapes` check tries 13). The kernels are proved in SPARK: GNATprove
+proves every index, range, overflow, division and initialization check
+in them, for the engine's typed instances with any `Config` that
+`Read_Config` accepts (the `prove` check), with 92 float overflow checks
+justified rather than proved. Next: the speed experiment.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -39,9 +43,10 @@ achieved tok/s: ...
 ```text
 > .\scripts\check.ps1
 OK   weights  42 lines match run.c bit for bit
-OK   math     2145 lines match run.c bit for bit
+OK   math     2213 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
 OK   shapes   the engine compiles; all 13 wrong statements are type errors on their own line
+OK   prove    726 checks: 634 proved, 92 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
@@ -50,10 +55,10 @@ OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
 ```
 
-The release build runs this in a minute or two; the development build
-(`-Og`, every check on) takes many times longer, a quarter of an hour or
-so, since `encode`, `generate` and `text` run thousands of encodings and
-thousands of positions with every check on. On this laptop
+The release build runs this in about eight minutes, six and a half of
+them `prove`; the development build (`-Og`, every check on) takes over
+twenty, since `encode`, `generate` and `text` run thousands of encodings
+and thousands of positions with every check on. On this laptop
 the development build's `forward` dump has taken anywhere from about
 16 s to 60 s, from the same compiled objects; the cause isn't known, so
 single timings mean little.
@@ -90,7 +95,8 @@ loaded in   24 ms
      (typed instances bit-identical, both builds)
    - [x] The model and `Forward` on typed shapes: `Llamada.Engine`, which
      `llamada` and the `forward` and `generate` dumps run on (both builds)
-   - [ ] SPARK proofs for the kernels
+   - [x] SPARK proofs for the kernels: absence of run-time errors, float
+     overflow justified
    - [ ] The speed experiment
 6. [ ] Training, measured against stories15M's validation loss of 1.072
 
@@ -152,6 +158,23 @@ loaded in   24 ms
   a type error on its own line and nowhere else. These are generic
   bodies, compiled with no dimension known, so only the types can reject
   them.
+- **By proof.** The `prove` piece runs GNATprove (all three provers, a
+  step limit rather than a time limit, so the result doesn't depend on
+  the machine's speed) on `Llamada.Kernel_Proofs`, which instantiates
+  `Shapes`, and so every typed kernel, for any `Config` that `Model.Valid`
+  accepts, and on `Llamada.Kernels`, the `Natural` instances. Every
+  index, range, overflow, division-by-zero and initialization check must
+  be proved. The float overflow checks of sums and products of
+  activations and weights, which nothing bounds, are justified in the
+  source instead, and their number (92) is pinned, so a new one has to be
+  added on purpose. The proofs rest on the contracts of `Llamada.Math`,
+  which GNATprove trusts: `Sqrt` is non-negative, positive for a
+  positive input and at least 1 for an input of at least 1; `Pow`, on
+  RoPE's domain, is in [1, X]; `Cos` and `Sin` are in [-1, 1]; `Sigmoid`
+  is in [0, 1]; `Exp_Of_Difference (X, Y)` is in [0, 1] for X <= Y and
+  exactly 1 for X = Y; `Rope_Angle` is in [0, Pos]. They hold for C's
+  libm on finite inputs, development builds check every one of them on
+  every call, and `math` compares each function with C's bit for bit.
 - **Through the typed engine.** `forward` and `generate` run
   `Llamada.Engine`, loaded by its own typed loader from the file, as
   `llamada` runs. `weights` adds the typed loader's fingerprint for every
@@ -236,9 +259,15 @@ loaded in   24 ms
   `Keys (Pos, J) := Q (J)`, which mixes element indices, compiled). The
   typed loader with `Wk` and `Wv` swapped compiled, and failed the two
   `typed_wk`/`typed_wv` lines of `weights` and every line of `forward`.
-  For the
-  generic kernels: `x * (1/sum)` in softmax failed 16,236 `kernels`
-  lines, 4,053 of them typed ones.
+  For the generic kernels: `x * (1/sum)` in softmax failed 16,236
+  `kernels` lines, 4,053 of them typed ones. For `prove`: an off-by-one
+  index in `RMS_Norm` (9 unproved checks), `RMS_Norm` without its
+  weight-length precondition (12), `Sqrt` without "positive in, positive
+  out" (6 divisions by zero, in the typed and the `Natural` instances
+  alike), and SwiGLU's justification removed (6 unproved, and 86
+  justified against the pinned 92). `Rope_Angle` as `pos / pow (...)`
+  instead of `pos * (1 / pow (...))` failed 48 of the 68 `rope_angle`
+  lines of `math`, each by an ulp or so.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -299,10 +328,11 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | --- | --- |
 | `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix`, `Token_Array`, `BOS`, `EOS` |
 | `src/llamada-model.ad[sb]` | `Config`, `Read_Config`, the tensor sequence (`Read_Tensors`) both loaders share, the untyped `Load` |
-| `src/llamada-math.ad[sb]` | The one place math functions come from |
+| `src/llamada-math.ad[sb]` | The one place math functions come from; their contracts are what the kernel proofs trust |
 | `src/llamada-generic_kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU`, generic over index types |
 | `src/llamada-kernels.ads` | The kernels over `Natural` (untyped `Vector`, `Matrix`) |
 | `src/llamada-shapes.ads` | One index type per dimension of a model, typed arrays, typed kernels |
+| `src/llamada-kernel_proofs.ad[sb]` | Never called: instantiates `Shapes` for any valid `Config`, so GNATprove proves the typed kernels |
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights` and their loader, `Run_State`, `Forward` |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
@@ -314,6 +344,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
+| `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
 | `scripts/` | C reference build and `check.ps1` |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
@@ -499,6 +530,56 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   the seed is the clock (`time(NULL)`, cut to 32 bits), so every sampling
   case in `text` gives a seed. `-s` goes through `atoi` into an unsigned
   64-bit state: `-s -5` is 2^64 - 5, in both.
+
+- **The proof covers absence of run-time errors, nothing more.** It
+  shows the kernels never index out of bounds, overflow an integer,
+  divide by zero or read uninitialized data, for every valid shape. It
+  says nothing about whether they compute the right numbers; that is
+  what the dumps' bit-for-bit comparisons with `run.c` are for. And it
+  leaves out the 92 justified float overflow checks, the bodies of
+  `Llamada.Math` (trusted through their contracts), and everything
+  outside the kernels: the engine, sampling, the tokenizer and the
+  command line are not SPARK.
+- **GNATprove 16.2 doesn't find GNAT 16.1's run-time library by
+  itself** ("cannot locate file system.ads"). The `prove` piece asks GNAT
+  where it is (`gcc -print-file-name=adainclude`) and passes `--RTS`.
+- **Stale result files count in GNATprove's summary.** A unit removed
+  from the project keeps its results in `obj/<profile>/gnatprove`, and
+  `gnatprove.out` adds them in: a deleted probe once turned 0 unproved
+  checks into 15. The `prove` piece clears the directory first.
+- **Step limits, not time limits.** With time limits, which checks get
+  proved depends on how fast the machine is that minute, and this
+  laptop's speed varies about 4x. The `prove` piece allows 100,000 steps,
+  about 4 times what the hardest proved check needs (26,906). Two runs
+  from a clean directory gave identical results, in about 6.5 minutes
+  each.
+- **Nonlinear arithmetic needs lemmas.** That a query head's span ends
+  inside Q (`H * Head_Size + Head_Size <= Q'Length`, given `H < N_Heads`
+  and `N_Heads * Head_Size = Q'Length`) is easy for a solver alone and
+  hard inside `Attention`'s body. Stated as small ghost lemmas (in
+  `Long_Long_Integer`, so the products cannot overflow) and proved on
+  their own, they are easy again. Inline assertions instead made the
+  goals so large that other checks flipped between proved and unproved
+  from one edit to the next.
+- **A nested subprogram doesn't see its parent's precondition.**
+  `Matmul`'s inner `Dot` restates the part it needs (`X'Length =
+  W'Length (2)`).
+- **Loop invariants aren't checked at run time.** Softmax's invariant
+  quantifies over the whole vector at every step, quadratic in the
+  vocabulary: six sampled tokens took 76.6 s in a development build
+  instead of 0.7 s. A policy pragma in the generic body didn't reach the
+  instances made in other units (the sampler's softmax), so `llamada.adc`,
+  a configuration pragma file `llamada.gpr` compiles every unit with,
+  turns their checking off. GNATprove uses them regardless. Preconditions,
+  `Math`'s contracts and the ghost lemmas' preconditions stay checked in
+  development builds.
+- **`Read_Config` refuses oversized headers.** `Model.Valid` (what the
+  proofs assume of a `Config`) bounds every dimension, and `n_heads *
+  seq_len`, by 2^24; a header beyond it is a `Format_Error`, not an
+  overflow when `llamada` instantiates `Shapes`. `KV_Dim` is now computed
+  as `head_size * n_kv_heads`, equal to `run.c`'s `dim * n_kv_heads /
+  n_heads` whenever `n_heads` divides `dim` (which `Decode` requires), and
+  unable to overflow.
 
 ## Credits
 

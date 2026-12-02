@@ -484,6 +484,23 @@ package body Llamada.Diagnostics is
          end loop;
          Put_Vector ("quotient_finite", R);
       end;
+
+      --  Math.Rope_Angle for head sizes 32, 48, 64 and 128 and positions
+      --  1, 7, 255 and 4095, against run.c's own expressions.
+      declare
+         R : Vector (0 .. 543);
+         N : Natural := 0;
+      begin
+         for Size of Natural_List'(32, 48, 64, 128) loop
+            for HD in 0 .. Size / 2 - 1 loop
+               for P of Natural_List'(1, 7, 255, 4095) loop
+                  R (N) := Llamada.Math.Rope_Angle (P, 2 * HD, Size);
+                  N := N + 1;
+               end loop;
+            end loop;
+         end loop;
+         Put_Vector ("rope_angle", R (0 .. N - 1));
+      end;
    end Dump_Math;
 
    --  The kernels through Llamada.Shapes' typed instances for Cfg, at the

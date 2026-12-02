@@ -1,6 +1,8 @@
 with Ada.Numerics.Generic_Elementary_Functions;
 
-package body Llamada.Math is
+package body Llamada.Math
+  with SPARK_Mode => Off
+is
 
    --  These wrap libm, and IEEE special values are legitimate results:
    --  exp (88.75) is +infinity in C, and Sigmoid relies on it.  Development
@@ -30,6 +32,10 @@ package body Llamada.Math is
      with Import, Convention => C, External_Name => "cosf";
 
    function Cos (X : Real) return Real is (C_Cos (X));
+
+   function Rope_Angle (Pos, Head_Dim, Head_Size : Natural) return Real is
+     (Real (Pos)
+      * (1.0 / Pow (10_000.0, Real (Head_Dim) / Real (Head_Size))));
 
    function Sin (X : Real) return Real is (Elementary.Sin (X));
 

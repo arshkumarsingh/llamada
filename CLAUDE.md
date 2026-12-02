@@ -44,6 +44,22 @@ it, then stop for the user's review before starting the next.
   `development.contracts = "Yes"`; release leaves them off. Leave `bin/`
   holding the development build. Before adding any `-march` flag, pin
   `-ffp-contract=off` on both sides: FMA contraction changes bits.
+- `Llamada.Generic_Kernels` is SPARK, and `check.ps1 -Piece prove` must
+  stay at zero unproved checks. It proves `Llamada.Kernel_Proofs` (the
+  typed instances, for any `Config` that `Model.Valid` accepts) and
+  `Llamada.Kernels`. Only float overflow of unbounded sums and products
+  may be justified (`pragma Annotate (GNATprove, Intentional, ...)`,
+  right after the statement); a new one changes `$proveJustified`, on
+  purpose. What the kernels assume of `Llamada.Math` goes in its
+  contracts, which must hold for libm on finite inputs (development
+  builds check them on every call). For nonlinear index facts, write a
+  small ghost lemma in `Long_Long_Integer`, not inline assertions. Pass
+  `--RTS` (from `gcc -print-file-name=adainclude`), prove with `--steps`
+  and all provers, never a time limit, and clear
+  `obj/<profile>/gnatprove` after renaming a unit. Run-time assertion
+  policy goes in `llamada.adc` (a pragma inside a generic body does not
+  reach instances made in other units); time one sampled development run
+  after touching a loop invariant.
 - Tensors stay on the heap: `new Matrix (bounds)`, no aggregate
   initializers, never return a tensor from a function.
 - Kernels index relative to `'First`; callers will pass slices.

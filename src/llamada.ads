@@ -33,4 +33,10 @@ package Llamada is
    --  End of sequence.  Encoding can append it; it stops nothing.
    EOS : constant := 2;
 
+   --  No dimension of a model comes near this.  Read_Config refuses a
+   --  header with a longer one, and the kernels' preconditions bound every
+   --  length by it: that is what lets the prover show that no index
+   --  arithmetic overflows.
+   Max_Length : constant := 2 ** 24;
+
 end Llamada;
