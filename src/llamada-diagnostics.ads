@@ -43,6 +43,16 @@ package Llamada.Diagnostics is
    --  for the logits.  Loaded from Path, whose header is C.
    procedure Dump_Sequence (Path : String; C : Llamada.Model.Config);
 
+   --  Piece "loss", checked against model.py (tools/torch_ref.py) within
+   --  bounds rather than bit for bit.  First Cross_Entropy itself, on rows
+   --  taken from the weights and hand-built ones; then, for each sequence
+   --  in the file Sequences, Training's forward pass and loss: the logits
+   --  at the first and last position, every position's loss, and the
+   --  mean.  Values in decimal, 9 significant digits.  Loaded from Path,
+   --  whose header is C.
+   procedure Dump_Loss
+     (Path : String; C : Llamada.Model.Config; Sequences : String);
+
    --  Piece "generate": greedy and seeded sampled generation at the level
    --  of token ids, from an empty prompt and from prompts given as ids,
    --  plus argmax ties.  Through the typed engine, loaded from Path, whose

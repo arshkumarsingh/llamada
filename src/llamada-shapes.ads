@@ -71,6 +71,9 @@ is
      renames Hidden_Ops.SwiGLU;
    procedure Softmax (X : in out Vocab_Array)  --  the sampler's
      renames Vocab_Ops.Softmax;
+   function Cross_Entropy                      --  training's loss
+     (Logits : Vocab_Array; Target : Vocab_Index) return Real
+     renames Vocab_Ops.Cross_Entropy;
 
    procedure Matmul is new Generic_Kernels.Matmul          --  Wq, Wo
      (Dim_Index, Dim_Index, Dim_Array, Dim_Array, Dim_Dim_Matrix);

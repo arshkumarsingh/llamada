@@ -1,7 +1,8 @@
 with Llamada.Engine;
 
 --  Training on one model's typed engine.  So far, the forward pass over a
---  whole sequence that keeps every activation the backward pass will need.
+--  whole sequence that keeps every activation the backward pass will need,
+--  and the loss.
 --
 --  Forward computes, for each position, what Engine.Forward (run.c's
 --  forward ()) computes for that position's token, with the same
@@ -79,5 +80,25 @@ package Llamada.Training is
                  and then Tokens'First = Position'First
                  and then W.Layers /= null
                  and then A.Layers /= null;
+
+   type Position_Values is array (Position range <>) of Real;
+
+   --  The loss of Forward's last run against Targets, Targets (T) being
+   --  the token that should follow position T (train.py's y = chunk[1:]
+   --  for x = chunk[:-1]): model.py's F.cross_entropy at each position
+   --  (Losses), and their mean (Mean, summed in Long_Float).  Not
+   --  implemented: model.py's ignore_index (-1), which train.py's windows
+   --  never produce.  scripts/check.ps1, piece "loss", checks it against
+   --  model.py.
+   procedure Loss
+     (A       : Activations;
+      Targets : Token_Sequence;
+      Losses  : out Position_Values;
+      Mean    : out Real)
+     with Pre => Targets'Length > 0
+                 and then Targets'First = Position'First
+                 and then Losses'First = Targets'First
+                 and then Losses'Last = Targets'Last
+                 and then A.Logits /= null;
 
 end Llamada.Training;

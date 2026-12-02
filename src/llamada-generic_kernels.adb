@@ -133,6 +133,54 @@ is
          end loop;
       end SwiGLU;
 
+      function Cross_Entropy
+        (Logits : Vector_Type; Target : Index) return Real
+      is
+         Max_Val : Real := Logits (Logits'First);
+         Sum     : Long_Float := 0.0;
+         --  As in Softmax: exp (max - max) = 1 at Max_At, so the sum is at
+         --  least 1, and its log is defined (proof only).
+         Max_At  : Index'Base := Logits'First with Ghost;
+      begin
+         for I in Logits'Range loop
+            if Logits (I) > Max_Val then
+               Max_Val := Logits (I);
+               Max_At := I;
+            end if;
+            pragma Loop_Invariant (Max_At in Logits'First .. I);
+            pragma Loop_Invariant (Logits (Max_At) = Max_Val);
+            pragma Loop_Invariant
+              (for all J in Logits'First .. I => Logits (J) <= Max_Val);
+         end loop;
+
+         --  Adding a value in 0 .. 1 to a finite float cannot overflow (at
+         --  worst it rounds back to the largest float), which the provers
+         --  show without a bound on Sum.
+         for I in Logits'Range loop
+            Sum :=
+              Sum + Long_Float (Math.Exp_Of_Difference (Logits (I), Max_Val));
+            pragma Loop_Invariant (Sum >= 0.0);
+            pragma Loop_Invariant (if I >= Max_At then Sum >= 1.0);
+         end loop;
+
+         declare
+            Shifted : constant Real := Logits (Target) - Max_Val;
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "a logit minus the largest: unbounded logits");
+            --  Sum is at most Logits'Length, so the minimum never binds;
+            --  it only lets the conversion to a float be proved in range.
+            Log_Sum : constant Real :=
+              Math.Log (Real (Long_Float'Min (Sum, Long_Float (Real'Last))));
+            Result  : constant Real := -(Shifted - Log_Sum);
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "an unbounded difference minus a log");
+         begin
+            return Result;
+         end;
+      end Cross_Entropy;
+
    end Vector_Ops;
 
    procedure Matmul (Xout : out Out_Vector; X : In_Vector; W : Weights) is

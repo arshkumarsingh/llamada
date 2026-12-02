@@ -18,6 +18,8 @@ is
      renames Natural_Ops.Softmax;
    procedure SwiGLU (Hb : in out Vector; Hb2 : Vector)
      renames Natural_Ops.SwiGLU;
+   function Cross_Entropy (Logits : Vector; Target : Natural) return Real
+     renames Natural_Ops.Cross_Entropy;
 
    procedure Matmul is new Generic_Kernels.Matmul
      (Natural, Natural, Vector, Vector, Matrix);

@@ -159,4 +159,19 @@ package body Llamada.Training is
       end loop;
    end Forward;
 
+   procedure Loss
+     (A       : Activations;
+      Targets : Token_Sequence;
+      Losses  : out Position_Values;
+      Mean    : out Real)
+   is
+      Sum : Long_Float := 0.0;
+   begin
+      for T in Targets'Range loop
+         Losses (T) := Cross_Entropy (A.Logits (T), Targets (T));
+         Sum := Sum + Long_Float (Losses (T));
+      end loop;
+      Mean := Real (Sum / Long_Float (Targets'Length));
+   end Loss;
+
 end Llamada.Training;

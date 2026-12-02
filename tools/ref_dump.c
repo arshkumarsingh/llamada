@@ -205,6 +205,25 @@ static void dump_math(Transformer *t) {
         vec("rope_angle", r, n);
     }
 
+    /* logf (llamada's Math.Log, for the loss), on float bit patterns:
+     * [1, 32768) in steps of 30720 patterns, the 256 floats from 1.0 up and
+     * the 256 below it, and (0, 1) from the smallest normal float in steps
+     * of 0x3F0000 */
+    {
+        uint32_t u[4864];
+        n = 0;
+        for (int k = 0; k < 4096; k++) u[n++] = 0x3F800000u + (uint32_t)k * 30720u;
+        for (int k = 0; k < 256; k++) u[n++] = 0x3F800000u + (uint32_t)k;
+        for (int k = 0; k < 256; k++) u[n++] = 0x3F7FFFFFu - (uint32_t)k;
+        for (int k = 0; k < 256; k++) u[n++] = 0x00800000u + (uint32_t)k * 0x3F0000u;
+        for (int k = 0; k < n; k++) {
+            float x;
+            memcpy(&x, &u[k], 4);
+            r[k] = logf(x);
+        }
+        vec("log", r, n);
+    }
+
     free(in);
     free(out);
     free(r);

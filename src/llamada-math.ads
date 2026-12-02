@@ -59,6 +59,15 @@ is
           Post => (if X <= Y then Exp_Of_Difference'Result in 0.0 .. 1.0)
                   and then (if X = Y then Exp_Of_Difference'Result = 1.0);
 
+   --  The natural logarithm, logf: the loss's log of a sum of
+   --  exponentials, which is at least 1.
+   function Log (X : Real) return Real
+     with Inline,
+          Pre  => X > 0.0,
+          Post => (if X >= 1.0 then Log'Result >= 0.0)
+                  and then (if X <= 1.0 then Log'Result <= 0.0)
+                  and then Log'Result < X;
+
    --  C's conversion of a double to float, (float) X, except that where C
    --  gives an infinity (X at or beyond FLT_MAX plus half an ulp) this
    --  gives the largest float of the same sign.  For -t and -p, read with

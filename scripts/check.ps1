@@ -19,6 +19,11 @@
 # for a wrong one, each of which must fail with a type error on that line
 # and nowhere else. Needs alr on the PATH.
 #
+# The "loss" piece checks what run.c doesn't compute against llama2.c's own
+# PyTorch model (tools/torch_ref.py runs ref/llama2.c/model.py), within
+# bounds fixed here rather than bit for bit. Needs python with torch and
+# numpy (README: Setup).
+#
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
 # Llamada.Kernels (the Natural instances). Every check must be proved,
@@ -34,8 +39,8 @@
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
-                 'forward', 'sequence', 'generate', 'sample', 'decode',
-                 'encode', 'text')]
+                 'forward', 'sequence', 'loss', 'generate', 'sample',
+                 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -46,7 +51,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
-       'sequence', 'generate', 'sample', 'decode', 'encode', 'text'
+       'sequence', 'loss', 'generate', 'sample', 'decode', 'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -252,7 +257,7 @@ function Test-Shapes {
 # Float overflow checks justified in src/llamada-generic_kernels.adb, over
 # all the instances GNATprove analyses. A new justification changes it, so
 # it has to be made here on purpose.
-$proveJustified = 92
+$proveJustified = 104
 
 function Test-Prove {
     if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
@@ -293,7 +298,112 @@ function Test-Prove {
     return @($bad, $counts)
 }
 
+# The "loss" piece's bounds, fixed before the first comparison:
+# - Cross_Entropy against the exact value (float64, from the same float32
+#   inputs): |ours - exact| <= 2^-24 (4 + 3 ln n + 3 |exact|). To first
+#   order: expf and logf within an ulp, the float32 subtraction from the
+#   maximum (whose effect on the sum is a softmax-weighted mean of
+#   max - x_i, at most ln n), the Long_Float sum exact to 2^-24, and the
+#   rounding of the result. About 4e-6 for n = 32,000 and a loss of 10:
+#   leaving one of 32,000 near-equal terms out of the sum moves it 3e-5.
+# - model.py's logits against ours: 1e-3, and its losses (each position's
+#   and their mean): 2e-4. The two compute the same functions with sums in
+#   another order, float32 noise of order 1e-5; the smallest plausible
+#   bug, the mean divided by 257 instead of 256, moves a loss of 1.5 by
+#   6e-3.
+$lossLogitsBound = 1e-3
+$lossBound = 2e-4
+
+function Test-Loss {
+    $none = @(1, 0, 0.0, 0.0, 0.0)   # one failure, no lines compared
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    New-Item -ItemType Directory -Force out | Out-Null
+    $sequences = 'tests\loss\sequences.txt'
+    cmd /c "bin\llamada_dump.exe loss $Checkpoint $sequences > out\loss_ada.txt 2> out\loss_ada.err"
+    if ($LASTEXITCODE) { Get-Content out\loss_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py loss $Checkpoint $sequences > out\loss_py.txt 2> out\loss_py.err"
+    if ($LASTEXITCODE) { Get-Content out\loss_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    $ada = @(Get-Content out\loss_ada.txt)
+    $py = @(Get-Content out\loss_py.txt)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ulp = [Math]::Pow(2, -24)
+    $bad = 0; $xentWorst = 0.0; $logitsMax = 0.0; $lossMax = 0.0
+    function Read-Number([string]$s) {
+        $v = 0.0
+        if (-not [double]::TryParse($s, [Globalization.NumberStyles]::Float, $inv, [ref]$v) -or
+            [double]::IsNaN($v) -or [double]::IsInfinity($v)) { return $null }
+        return $v
+    }
+    $n = [Math]::Max($ada.Count, $py.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $a = if ($i -lt $ada.Count) { $ada[$i] } else { '' }
+        $p = if ($i -lt $py.Count) { $py[$i] } else { '' }
+        $wa = @($a -split ' '); $wp = @($p -split ' ')
+        $why = $null
+        if ($wa[0] -eq 'seq' -or $wp[0] -eq 'seq') {
+            if ($a -cne $p) { $why = 'different sequence' }
+        } elseif ($wa[0] -eq 'xent') {
+            if ($wa.Count -ne 5 -or $wp.Count -ne 5 -or $wa[1] -cne $wp[1] -or $wa[3] -ne $wp[3]) {
+                $why = 'different case'
+            } else {
+                $ours = Read-Number $wa[4]; $exact = Read-Number $wp[4]
+                if ($null -eq $ours -or $null -eq $exact) { $why = 'not a finite number' } else {
+                    $limit = $ulp * (4 + 3 * [Math]::Log([int]$wa[3]) + 3 * [Math]::Abs($exact))
+                    $ratio = [Math]::Abs($ours - $exact) / $limit
+                    $xentWorst = [Math]::Max($xentWorst, $ratio)
+                    if ($ratio -gt 1) { $why = ('{0:0.0} times the bound' -f $ratio) }
+                }
+            }
+        } else {
+            # "logits.p<t>[<i>] v ...", "loss.p<t> v" or "loss mean v"
+            $skip = if ($wa[0] -eq 'loss') { 2 } else { 1 }
+            $isLogits = $wa[0] -like 'logits.*'
+            if ($wa.Count -ne $wp.Count -or $wa.Count -le $skip -or
+                ($wa[0..($skip - 1)] -join ' ') -cne ($wp[0..($skip - 1)] -join ' ')) {
+                $why = 'different label or count'
+            } else {
+                $limit = if ($isLogits) { $lossLogitsBound } else { $lossBound }
+                for ($k = $skip; $k -lt $wa.Count; $k++) {
+                    $x = Read-Number $wa[$k]; $y = Read-Number $wp[$k]
+                    if ($null -eq $x -or $null -eq $y) { $why = 'not a finite number'; break }
+                    $d = [Math]::Abs($x - $y)
+                    if ($isLogits) { $logitsMax = [Math]::Max($logitsMax, $d) } else { $lossMax = [Math]::Max($lossMax, $d) }
+                    if ($d -gt $limit) { $why = ('differs by {0:0.0e+0}' -f $d) }
+                }
+            }
+        }
+        if ($why) {
+            if ($bad -lt $Show) {
+                Write-Host "  line $($i + 1): $why"
+                Write-Host "    model.py : $p"
+                Write-Host "    llamada  : $a"
+            }
+            $bad++
+        }
+    }
+    return @($bad, $n, $xentWorst, $logitsMax, $lossMax)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'loss') {
+        $bad, $n, $xentWorst, $logitsMax, $lossMax = Test-Loss
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} of {2} lines outside their bounds" -f $p, $bad, $n)
+            $failed++
+        } else {
+            $message = "OK   {0,-8} {1} lines within bounds of model.py: cross-entropy at {2:0.00}" +
+                       " of its bound, logits within {3:0.0e+0}, losses within {4:0.0e+0}"
+            Write-Host ($message -f $p, $n, $xentWorst, $logitsMax, $lossMax)
+        }
+        continue
+    }
     if ($p -eq 'prove') {
         $bad, $counts = Test-Prove
         if ($bad) {

@@ -60,6 +60,18 @@ is
       procedure SwiGLU (Hb : in out Vector_Type; Hb2 : Vector_Type)
         with Pre => Hb'Length <= Max_Length and then Hb2'Length = Hb'Length;
 
+      --  The cross-entropy of Logits against Target, -log (softmax
+      --  (Logits) (Target)): model.py's F.cross_entropy at one position.
+      --  Computed as log-softmax is, (Logits (Target) - max) - log (sum
+      --  of exp (Logits (I) - max)), then negated.  Not in run.c; the
+      --  sum is accumulated in Long_Float, so the result is good to a few
+      --  ulps however long the vector ("loss" in scripts/check.ps1 holds
+      --  it to that, against the exact value).
+      function Cross_Entropy
+        (Logits : Vector_Type; Target : Index) return Real
+        with Pre => Logits'Length in 1 .. Max_Length
+                    and then Target in Logits'Range;
+
    end Vector_Ops;
 
    --  run.c's matmul: Xout := W * X, where W (D, N) maps N inputs to D

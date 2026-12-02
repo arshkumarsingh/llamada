@@ -43,6 +43,8 @@ is
 
    function Exp_Of_Difference (X, Y : Real) return Real is (Exp (X - Y));
 
+   function Log (X : Real) return Real is (Elementary.Log (X));
+
    use type Interfaces.C.double;
 
    --  FLT_MAX is (2 - 2 ** (-23)) * 2 ** 127; half an ulp above it, a

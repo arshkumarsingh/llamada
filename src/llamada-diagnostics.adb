@@ -94,6 +94,17 @@ package body Llamada.Diagnostics is
 
    function Fnv is new Fnv_Of (Natural, Vector);
 
+   --  A float in decimal, as Python's "%.8E" prints it ("1.23456789E+01"):
+   --  9 significant digits, enough to give back every float's bits.
+   package Real_IO is new Ada.Text_IO.Float_IO (Real);
+
+   function Dec (V : Real) return String is
+      Buffer : String (1 .. 24);
+   begin
+      Real_IO.Put (Buffer, V, Aft => 8, Exp => 3);
+      return Trim (Buffer);
+   end Dec;
+
    --  The same hash, continued over several arrays in turn.
    Fnv_Basis : constant Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
 
@@ -516,6 +527,35 @@ package body Llamada.Diagnostics is
             end loop;
          end loop;
          Put_Vector ("rope_angle", R (0 .. N - 1));
+      end;
+
+      --  Math.Log, the loss's logf, on float bit patterns: [1, 32768) in
+      --  steps of 30720 patterns, the 256 floats from 1.0 up and the 256
+      --  below it, and (0, 1) from the smallest normal float in steps of
+      --  16#3F0000#.
+      declare
+         R : constant Vector_Access := new Vector (0 .. 4863);
+         N : Natural := 0;
+
+         procedure Add (U : Unsigned_32) is
+         begin
+            R (N) := Llamada.Math.Log (From_Bits (U));
+            N := N + 1;
+         end Add;
+      begin
+         for K in 0 .. 4095 loop
+            Add (16#3F80_0000# + Unsigned_32 (K) * 30720);
+         end loop;
+         for K in 0 .. 255 loop
+            Add (16#3F80_0000# + Unsigned_32 (K));
+         end loop;
+         for K in 0 .. 255 loop
+            Add (16#3F7F_FFFF# - Unsigned_32 (K));
+         end loop;
+         for K in 0 .. 255 loop
+            Add (16#0080_0000# + Unsigned_32 (K) * 16#3F_0000#);
+         end loop;
+         Put_Vector ("log", R.all);
       end;
    end Dump_Math;
 
@@ -1140,6 +1180,213 @@ package body Llamada.Diagnostics is
       Run (1, C.Seq_Len, 7919);
       Run (2, Integer'Min (37, C.Seq_Len), 104_729);
    end Dump_Sequence;
+
+   procedure Dump_Loss
+     (Path : String; C : Config; Sequences : String)
+   is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      package Train is new Llamada.Training (Engine);
+      use Shape;
+
+      type Id_Array is array (Positive range <>) of Natural;
+
+      V   : constant Positive := C.Vocab_Size;
+      W   : Engine.Weights;
+      A   : Train.Activations;
+      Row : constant Engine.Vocab_Ref := new Vocab_Vector;
+
+      procedure Put_Case (Name : String; Target : Natural) is
+      begin
+         Put_Line
+           ("xent " & Name & " n " & Img (V) & " "
+            & Dec (Cross_Entropy (Row.all, Vocab_Index (Target))));
+      end Put_Case;
+
+      procedure Put_Row (Name : String; R : Vocab_Array) is
+         use Ada.Strings.Unbounded;
+         Line : Unbounded_String;
+      begin
+         for J in R'Range loop
+            if Natural (J - R'First) mod 8 = 0 then
+               Line := To_Unbounded_String
+                 (Name & "[" & Img (Natural (J - R'First)) & "]");
+            end if;
+            Append (Line, " " & Dec (R (J)));
+            if Natural (J - R'First) mod 8 = 7 or else J = R'Last then
+               Put_Line (To_String (Line));
+            end if;
+         end loop;
+      end Put_Row;
+
+      --  Sequence Seq: inputs Ids (1 .. N), targets Ids (2 .. N + 1).
+      procedure Run (Seq : Positive; Ids : Id_Array) is
+         N       : constant Positive := Ids'Length - 1;
+         Last    : constant Position := Position (N - 1);
+         Inputs  : Train.Token_Sequence (Position'First .. Last);
+         Targets : Train.Token_Sequence (Position'First .. Last);
+         Losses  : Train.Position_Values (Position'First .. Last);
+         Mean    : Real;
+      begin
+         for T in Inputs'Range loop
+            Inputs (T) := Vocab_Index (Ids (Ids'First + Natural (T)));
+            Targets (T) := Vocab_Index (Ids (Ids'First + Natural (T) + 1));
+         end loop;
+         Train.Forward (W, A, Inputs);
+         Train.Loss (A, Targets, Losses, Mean);
+
+         Put_Line ("seq " & Img (Seq) & " length " & Img (N));
+         Put_Row ("logits.p0", A.Logits (Position'First));
+         Put_Row ("logits.p" & Img (N - 1), A.Logits (Last));
+         for T in Losses'Range loop
+            Put_Line ("loss.p" & Img (Natural (T)) & " " & Dec (Losses (T)));
+         end loop;
+         Put_Line ("loss mean " & Dec (Mean));
+      end Run;
+
+      --  The file: "seq <n>" and its ids, over as many lines as it takes;
+      --  lines starting with # are comments.
+      procedure Read_Sequences is
+         File  : File_Type;
+         Ids   : Id_Array (1 .. C.Seq_Len + 1);
+         Count : Natural := 0;
+         Seq   : Natural := 0;
+         After_Seq : Boolean := False;
+
+         procedure Flush is
+         begin
+            if Seq > 0 then
+               if Count < 2 then
+                  raise Format_Error with
+                    Sequences & ": sequence" & Img (Seq) & " is too short";
+               end if;
+               Run (Seq, Ids (1 .. Count));
+            end if;
+         end Flush;
+
+         procedure Word (S : String) is
+         begin
+            if S = "seq" then
+               Flush;
+               After_Seq := True;
+            elsif After_Seq then
+               Seq := Positive'Value (S);
+               Count := 0;
+               After_Seq := False;
+            elsif Seq = 0 or else Count = Ids'Last
+              or else Natural'Value (S) >= V
+            then
+               raise Format_Error with
+                 Sequences & ": bad token or sequence at """ & S & """";
+            else
+               Count := Count + 1;
+               Ids (Count) := Natural'Value (S);
+            end if;
+         end Word;
+      begin
+         Open (File, In_File, Sequences);
+         while not End_Of_File (File) loop
+            declare
+               Line  : constant String := Get_Line (File);
+               First : Natural := 0;
+            begin
+               if Line'Length = 0 or else Line (Line'First) /= '#' then
+                  for K in Line'Range loop
+                     if Line (K) /= ' ' and then First = 0 then
+                        First := K;
+                     end if;
+                     if First /= 0
+                       and then (K = Line'Last or else Line (K + 1) = ' ')
+                     then
+                        Word (Line (First .. K));
+                        First := 0;
+                     end if;
+                  end loop;
+               end if;
+            end;
+         end loop;
+         Close (File);
+         Flush;
+      end Read_Sequences;
+   begin
+      Engine.Load (Path, W);
+      Train.Allocate (A);
+
+      --  Rows of the token embedding read as one flat array, V floats from
+      --  element K * V on, scaled by 1, 2 ** 8 and 2 ** 12 (exact), so the
+      --  softmax goes from nearly flat to peaked; against the first, last
+      --  and middle index and those of the smallest and largest value.
+      for K in 0 .. 1 loop
+         for S of Natural_List'(0, 8, 12) loop
+            declare
+               Scale  : constant Real := 2.0 ** S;
+               Prefix : constant String :=
+                 "slice" & Img (K) & ".x" & Img (Natural'(2 ** S));
+               Low    : Vocab_Index := Vocab_Index'First;
+               High   : Vocab_Index := Vocab_Index'First;
+            begin
+               for J in Vocab_Index loop
+                  declare
+                     E : constant Natural := K * V + Natural (J);
+                  begin
+                     Row (J) := W.Token_Embedding
+                       (Vocab_Index (E / C.Dim), Dim_Index (E mod C.Dim))
+                       * Scale;
+                  end;
+                  if Row (J) < Row (Low) then
+                     Low := J;
+                  end if;
+                  if Row (J) > Row (High) then
+                     High := J;
+                  end if;
+               end loop;
+               Put_Case (Prefix & ".first", 0);
+               Put_Case (Prefix & ".last", V - 1);
+               Put_Case (Prefix & ".middle", V / 2);
+               Put_Case (Prefix & ".argmin", Natural (Low));
+               Put_Case (Prefix & ".argmax", Natural (High));
+            end;
+         end loop;
+      end loop;
+
+      --  Hand-built rows: all equal (log V), one value far above the rest
+      --  (a loss of about 0, or about 100), and a tie for the largest.
+      for J in Vocab_Index loop
+         Row (J) := 0.0;
+      end loop;
+      Put_Case ("equal.first", 0);
+      Put_Case ("equal.last", V - 1);
+      Row (7) := 100.0;
+      Put_Case ("dominant.hit", 7);
+      Put_Case ("dominant.miss", 8);
+      Row (7) := 0.0;
+      Row (3) := 50.0;
+      Row (9) := 50.0;
+      Put_Case ("tie.first", 3);
+      Put_Case ("tie.second", 9);
+      Put_Case ("tie.other", 0);
+
+      --  Through the Natural instance, with arrays away from index 0: one
+      --  element (a loss of exactly 0), and layer 0's first W1 row times
+      --  2 ** 8 against its fourth element.
+      declare
+         One : constant Vector_Access := new Vector (4 .. 4);
+         Big : constant Vector_Access := new Vector (5 .. 4 + C.Dim);
+      begin
+         One (4) := 3.5;
+         Put_Line
+           ("xent natural.single n 1 " & Dec (Cross_Entropy (One.all, 4)));
+         for J in Dim_Index loop
+            Big (5 + Natural (J)) := 256.0
+              * W.Layers (Layer_Index'First).W1 (Hidden_Index'First, J);
+         end loop;
+         Put_Line
+           ("xent natural.w1row n " & Img (C.Dim) & " "
+            & Dec (Cross_Entropy (Big.all, 5 + 3)));
+      end;
+
+      Read_Sequences;
+   end Dump_Loss;
 
    procedure Dump_Generate (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);

@@ -30,7 +30,7 @@ instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
 `shapes` check tries 13). The kernels are proved in SPARK: GNATprove
 proves every index, range, overflow, division and initialization check
 in them, for the engine's typed instances with any `Config` that
-`Read_Config` accepts (the `prove` check), with 92 float overflow checks
+`Read_Config` accepts (the `prove` check), with 104 float overflow checks
 justified rather than proved. And the speed experiment: Ada's run-time
 checks cost about a third of the speed (the release build runs at 0.64
 of `run.c`'s), nearly all of it in the kernels, and with the checks of
@@ -41,7 +41,9 @@ Milestone 6, training, has started, from the released stories15M rather
 than from scratch (see "Milestones" for why): `Llamada.Training` runs a
 whole sequence through the model layer by layer, keeping every activation
 the backward pass will need, and gives `run.c`'s logits bit for bit (the
-`sequence` check). Next: the loss.
+`sequence` check). Its loss is `model.py`'s cross-entropy, checked against
+llama2.c's own PyTorch model run on the same weights and tokens (the
+`loss` check). Next: the backward pass.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -53,12 +55,13 @@ achieved tok/s: ...
 ```text
 > .\scripts\check.ps1
 OK   weights  42 lines match run.c bit for bit
-OK   math     2213 lines match run.c bit for bit
+OK   math     2821 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
 OK   shapes   the engine compiles; all 17 wrong statements are type errors on their own line
-OK   prove    726 checks: 634 proved, 92 float overflow checks justified
+OK   prove    858 checks: 754 proved, 104 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
+OK   loss     24594 lines within bounds of model.py: cross-entropy at 0.38 of its bound, logits within 2.9e-5, losses within 4.9e-5
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -121,7 +124,9 @@ loaded in   24 ms
    the long runs, checked against the CPU path.
    - [x] Forward over a whole sequence, keeping every activation
      (bit-identical to `run.c`, both builds)
-   - [ ] The loss, the backward pass, AdamW; then the GPU
+   - [x] The loss: `model.py`'s cross-entropy, within bounds of `model.py`
+     and of its exact value (both builds)
+   - [ ] The backward pass, AdamW; then the GPU
 
 ## How it is checked
 
@@ -177,6 +182,27 @@ loaded in   24 ms
   never does (BOS merging with the next token, a pair scoring exactly the
   starting best of -1e10, a would-be merge with EOS, an outright tie).
   `scripts/check.ps1` compares them line by line.
+- **Against `model.py`.** What `run.c` doesn't compute, from the loss on,
+  is checked against llama2.c's own PyTorch model, within bounds fixed in
+  `check.ps1` before the first comparison, with the reasoning beside them.
+  `tools/torch_ref.py` loads the checkpoint into `ref/llama2.c/model.py`
+  (every float of the file used, every tensor's shape checked, one thread,
+  float32), and `bin/llamada_dump` prints the same lines. The `loss`
+  piece has two parts. First the cross-entropy function itself, on rows
+  of the token embedding at three scales (nearly flat to sharply peaked)
+  and hand-built rows (all equal, one value 100 above the rest, a tie for
+  the largest), against the first, last and middle index and those of the
+  smallest and largest value: each must be within 2^-24 (4 + 3 ln n + 3
+  |loss|) of the exact value, computed in float64 from the same inputs,
+  about 4e-6 for a loss of 10 over 32,000 values. Then whole sequences
+  from `tests/loss/sequences.txt`, one file of token ids both sides read:
+  `forward`'s 257 tokens, an original short story as `run.c`'s `encode()`
+  gives it (made once by a program not kept in the repository; the file
+  carries the text), and the story's first 38 tokens, a window shorter
+  than the context. `model.py`'s logits at the first and last
+  position must be within 1e-3 of ours (which are `run.c`'s), so its
+  loader is checked before its losses count; then its loss at every
+  position, and their mean, within 2e-4. The story's mean loss is 1.4956.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -201,13 +227,14 @@ loaded in   24 ms
   index, range, overflow, division-by-zero and initialization check must
   be proved. The float overflow checks of sums and products of
   activations and weights, which nothing bounds, are justified in the
-  source instead, and their number (92) is pinned, so a new one has to be
-  added on purpose. The proofs rest on the contracts of `Llamada.Math`,
+  source instead, and their number (104) is pinned, so a new one has to
+  be added on purpose. The proofs rest on the contracts of `Llamada.Math`,
   which GNATprove trusts: `Sqrt` is non-negative, positive for a
   positive input and at least 1 for an input of at least 1; `Pow`, on
   RoPE's domain, is in [1, X]; `Cos` and `Sin` are in [-1, 1]; `Sigmoid`
   is in [0, 1]; `Exp_Of_Difference (X, Y)` is in [0, 1] for X <= Y and
-  exactly 1 for X = Y; `Rope_Angle` is in [0, Pos]. They hold for C's
+  exactly 1 for X = Y; `Rope_Angle` is in [0, Pos]; `Log` is at least 0
+  from 1 up, at most 0 up to 1, and below its argument. They hold for C's
   libm on finite inputs, development builds check every one of them on
   every call, and `math` compares each function with C's bit for bit.
 - **Through the typed engine.** `forward` and `generate` run
@@ -308,7 +335,16 @@ loaded in   24 ms
   hashes can see; RoPE one position off failed from the first `q` line;
   the final norm read from the last layer's mid stream failed from
   `x_norm` on, with every layer's lines intact; and the lifted C copy with
-  the wrong norm weights stopped `ref_dump` at position 0.
+  the wrong norm weights stopped `ref_dump` at position 0. For `loss`: the
+  mean divided by one position more failed just the two mean lines (by
+  4.8e-2 and 5.8e-3); targets one position late failed 468 lines; the
+  last term left out of the exponentials' sum failed 12 cross-entropy
+  lines, the near-flat ones, at about 7.5 times their bound (one term in
+  32,000); and `model.py`'s loader with `Wq` and `Wo` swapped failed from
+  the first logits line, before any loss was compared; the mean taken
+  over the whole context failed the short window's mean line; and `log`
+  one ulp toward zero failed all 608 `log` lines of `math`. Without
+  Python on the PATH the piece fails, saying why.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -416,12 +452,16 @@ winget install --id AdaLang.Alire.Portable -e
 alr toolchain --select gnat_native gprbuild
 git submodule update --init
 curl.exe -L --create-dirs -o models/stories15M.bin https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
+python -m pip install --user torch==2.15.0 numpy==2.5.5
 ```
 
 Developed with GNAT 16.1.0 and gprbuild 26.0.1. `alire.toml` depends on
 GNATprove 16.2.0 (with Alt-Ergo, cvc5 and Z3) for the SPARK proofs; Alire
 fetches it on the first build, a 533 MB download. `ref/llama2.c` is a
-submodule pinned to the `run.c` that the port is checked against.
+submodule pinned to the `run.c` that the port is checked against. The
+`loss` check runs llama2.c's `model.py`, so it needs Python with torch
+and numpy (developed with Python 3.14.10, torch 2.15.0 for the CPU, numpy
+2.5.5); without them it fails, it doesn't skip.
 
 ## Build and run
 
@@ -472,6 +512,8 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines |
+| `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
 | `scripts/` | C reference build, `check.ps1`, and `speed.ps1` |
@@ -665,7 +707,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   divide by zero or read uninitialized data, for every valid shape. It
   says nothing about whether they compute the right numbers; that is
   what the dumps' bit-for-bit comparisons with `run.c` are for. And it
-  leaves out the 92 justified float overflow checks, the bodies of
+  leaves out the 104 justified float overflow checks, the bodies of
   `Llamada.Math` (trusted through their contracts), and everything
   outside the kernels: the engine, sampling, the tokenizer and the
   command line are not SPARK.
@@ -696,6 +738,20 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   <>) of Dim_Vector`), so a kernel takes `LA.Q (T)` directly, by
   reference. Types don't tell its six `Dim_Vector` rows apart, or its
   three `Hidden_Vector` rows; the `sequence` hashes do.
+- **A float sum that can't overflow, and a conversion that can't be
+  proved.** In `Cross_Entropy`, GNATprove proves `Sum + E`, with E in [0,
+  1], never overflows: at worst it rounds back to the largest float. But
+  converting that `Long_Float` sum to `Real` is a range check, which no
+  invariant it can prove bounds (the sum is at most the vector's length),
+  and only float overflow may be justified. So the kernel converts
+  `Long_Float'Min (Sum, Long_Float (Real'Last))`, a minimum that never
+  binds.
+- **Logits too far apart to subtract.** With a logit at the largest
+  float and the target at the most negative, `Cross_Entropy`'s logit minus
+  the largest overflows: a release build returns an infinite loss, and a
+  development build raises on invalid data (a target of 0.0 against the
+  largest float gives 3.4e38 in both). The training loop is where a
+  non-finite loss should stop training cleanly.
 - **A nested subprogram doesn't see its parent's precondition.**
   `Matmul`'s inner `Dot` restates the part it needs (`X'Length =
   W'Length (2)`).

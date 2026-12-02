@@ -74,7 +74,9 @@ it, then stop for the user's review before starting the next.
   their `Natural` instances; `Llamada.Shapes` (one distinct index type per
   dimension, instantiated from a `Config`) holds the typed ones. A new
   kernel gets typed runs in the `kernels` dump that reach the last
-  position and head in a development build. `Llamada.Engine` (generic
+  position and head in a development build (one with no `run.c`
+  counterpart, like `Cross_Entropy`, gets them in its own piece, `loss`).
+  `Llamada.Engine` (generic
   over a `Shapes` instance) is the typed model, run state and `Forward`
   that `llamada` and the `forward`, `generate` and `weights` dumps use,
   loaded through its own typed loader from the file; both loaders share
@@ -87,7 +89,9 @@ it, then stop for the user's review before starting the next.
   `forward()` lifted with recording calls, which must give the real
   logits), and what it doesn't (loss, gradients, the optimizer) is
   checked against llama2.c's `model.py` within a stated tolerance and
-  against float64 finite differences, also the user's choice. Ask before
+  against float64 finite differences, also the user's choice. Those
+  pieces' bounds are fixed in `check.ps1`, with their reasoning, before
+  the first comparison; the OK line prints how close it came. Ask before
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against the CPU path within a tolerance, never
   instead of it.
@@ -100,7 +104,9 @@ it, then stop for the user's review before starting the next.
   it with libm bit for bit, with inputs fine enough to hit edge regions.
   If `Ada.Numerics` differs, import the C function there. So far `Cos` is
   imported (GNAT returns 1.0 below |x| ~3.45e-4); `Sqrt`, `Exp` (tested on
-  [-32, 32) and [80, 128)), `**` and `Sin` match through `Ada.Numerics`.
+  [-32, 32) and [80, 128)), `**`, `Sin` and `Log` (tested on [1, 32768),
+  the 256 floats either side of 1, and (0, 1)) match through
+  `Ada.Numerics`.
   `Atof`/`To_Real` (C's double-to-float, but the largest float where C
   gives infinity) and `Quotient_Is_Finite` are there too, so infinities
   stay where validity checks are off.
