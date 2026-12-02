@@ -9,6 +9,7 @@ with Llamada.Generation;
 with Llamada.Kernels;
 with Llamada.Math;
 with Llamada.Sampling;
+with Llamada.Shapes;
 with Llamada.Tokenizer;
 with Llamada.Tokenizer.Hand_Built;
 with Llamada.Transformer;
@@ -132,19 +133,27 @@ package body Llamada.Diagnostics is
    type Natural_List is array (Positive range <>) of Natural;
 
    --  Every element's bits, eight per line, indexed from 0 whatever
-   --  V'First is.  Same format as vec() in ref_dump.c.
-   procedure Put_Vector (Label : String; V : Vector) is
+   --  V'First is.  Same format as vec() in ref_dump.c.  Generic, for the
+   --  typed arrays of Llamada.Shapes too.
+   generic
+      type Index is range <>;
+      type Array_Type is array (Index range <>) of Real;
+   procedure Put_Array (Label : String; V : Array_Type);
+
+   procedure Put_Array (Label : String; V : Array_Type) is
       Start : Natural := 0;
    begin
       while Start < V'Length loop
          Put (Label & "[" & Img (Start) & "]");
          for K in Start .. Natural'Min (Start + 8, V'Length) - 1 loop
-            Put (" " & Hex (Bits (V (V'First + K))));
+            Put (" " & Hex (Bits (V (V'First + Index'Base (K)))));
          end loop;
          New_Line;
          Start := Start + 8;
       end loop;
-   end Put_Vector;
+   end Put_Array;
+
+   procedure Put_Vector is new Put_Array (Natural, Vector);
 
    procedure Probe (Label : String; M : Matrix; Layer, Row, Col : Natural) is
    begin
@@ -379,6 +388,160 @@ package body Llamada.Diagnostics is
          Put_Vector ("quotient_finite", R);
       end;
    end Dump_Math;
+
+   --  The kernels through Llamada.Shapes' typed instances for Cfg, at the
+   --  last position and through the last head: with Full (Cfg is the
+   --  checkpoint's own), every kernel; otherwise (another key/value width)
+   --  RoPE and attention.  Inputs as in Dump_Kernels: Row is the last
+   --  token's embedding row, the caches' first KV_Dim (Cfg) columns are
+   --  used, and weights come from layer 1.  Typed arrays are filled
+   --  element by element, on the heap.
+   procedure Typed_Kernels
+     (CP     : Llamada.Model.Checkpoint;
+      Cfg    : Config;
+      Prefix : String;
+      Row    : Vector;
+      Keys   : Matrix;
+      Values : Matrix;
+      Full   : Boolean)
+   is
+      package S is new Llamada.Shapes (Cfg);
+      use S;
+
+      procedure Put_Dim is new Put_Array (Dim_Index, Dim_Array);
+      procedure Put_KV is new Put_Array (KV_Index, KV_Array);
+      procedure Put_Hidden is new Put_Array (Hidden_Index, Hidden_Array);
+      procedure Put_Vocab is new Put_Array (Vocab_Index, Vocab_Array);
+      procedure Put_Att is new Put_Array (Att_Index, Att_Array);
+
+      type Dim_Ref is access Dim_Vector;
+      type KV_Ref is access KV_Vector;
+      type Hidden_Ref is access Hidden_Vector;
+      type Vocab_Ref is access Vocab_Vector;
+      type Att_Ref is access Att_Vector;
+      type Cache_Ref is access Cache_Matrix;
+
+      LW   : Layer_Weights renames
+        CP.W.Layers (if CP.Cfg.N_Layers > 1 then 1 else 0);
+      HS   : constant Positive := Head_Size (Cfg);
+      Last : constant Natural := Cfg.Seq_Len - 1;
+
+      X  : constant Dim_Ref := new Dim_Vector;
+      Xb : constant Dim_Ref := new Dim_Vector;
+      Q  : constant Dim_Ref := new Dim_Vector;
+      K  : constant KV_Ref := new KV_Vector;
+      A  : constant Att_Ref := new Att_Vector;
+      KC : constant Cache_Ref := new Cache_Matrix (Position, KV_Index);
+      VC : constant Cache_Ref := new Cache_Matrix (Position, KV_Index);
+
+      Last_Head : constant Att_Index'Base :=
+        Att_Index'Base ((Cfg.N_Heads - 1) * Cfg.Seq_Len);
+   begin
+      for I in Dim_Index loop
+         X (I) := Row (Row'First + Natural (I));
+      end loop;
+      for P in Position loop
+         for J in KV_Index loop
+            KC (P, J) := Keys (Natural (P), Natural (J));
+            VC (P, J) := Values (Natural (P), Natural (J));
+         end loop;
+      end loop;
+
+      if Full then
+         declare
+            type DD_Ref is access Dim_Dim_Matrix;
+            type KD_Ref is access KV_Dim_Matrix;
+            type HD_Ref is access Hidden_Dim_Matrix;
+            type DH_Ref is access Dim_Hidden_Matrix;
+            type VD_Ref is access Vocab_Dim_Matrix;
+
+            Y      : constant Dim_Ref := new Dim_Vector;
+            Att_W  : constant Dim_Ref := new Dim_Vector;
+            Fin_W  : constant Dim_Ref := new Dim_Vector;
+            Hb     : constant Hidden_Ref := new Hidden_Vector;
+            Hb2    : constant Hidden_Ref := new Hidden_Vector;
+            Logits : constant Vocab_Ref := new Vocab_Vector;
+            Wq     : constant DD_Ref :=
+              new Dim_Dim_Matrix (Dim_Index, Dim_Index);
+            Wk     : constant KD_Ref :=
+              new KV_Dim_Matrix (KV_Index, Dim_Index);
+            W1     : constant HD_Ref :=
+              new Hidden_Dim_Matrix (Hidden_Index, Dim_Index);
+            W3     : constant HD_Ref :=
+              new Hidden_Dim_Matrix (Hidden_Index, Dim_Index);
+            W2     : constant DH_Ref :=
+              new Dim_Hidden_Matrix (Dim_Index, Hidden_Index);
+            Cls    : constant VD_Ref :=
+              new Vocab_Dim_Matrix (Vocab_Index, Dim_Index);
+         begin
+            for I in Dim_Index loop
+               Att_W (I) := LW.RMS_Att (Natural (I));
+               Fin_W (I) := CP.W.RMS_Final (Natural (I));
+               for J in Dim_Index loop
+                  Wq (I, J) := LW.Wq (Natural (I), Natural (J));
+               end loop;
+               for J in Hidden_Index loop
+                  W2 (I, J) := LW.W2 (Natural (I), Natural (J));
+               end loop;
+            end loop;
+            for I in KV_Index loop
+               for J in Dim_Index loop
+                  Wk (I, J) := LW.Wk (Natural (I), Natural (J));
+               end loop;
+            end loop;
+            for I in Hidden_Index loop
+               for J in Dim_Index loop
+                  W1 (I, J) := LW.W1 (Natural (I), Natural (J));
+                  W3 (I, J) := LW.W3 (Natural (I), Natural (J));
+               end loop;
+            end loop;
+            for I in Vocab_Index loop
+               for J in Dim_Index loop
+                  Cls (I, J) := CP.W.Classifier (Natural (I), Natural (J));
+               end loop;
+            end loop;
+
+            RMS_Norm (Xb.all, X.all, Att_W.all);
+            Put_Dim (Prefix & "rmsnorm_att", Xb.all);
+            Y.all := X.all;
+            RMS_Norm (Y.all, Fin_W.all);
+            Put_Dim (Prefix & "rmsnorm_final_inplace", Y.all);
+            Matmul (Q.all, Xb.all, Wq.all);
+            Put_Dim (Prefix & "matmul_wq", Q.all);
+            Matmul (K.all, Xb.all, Wk.all);
+            Put_KV (Prefix & "matmul_wk", K.all);
+            Rope (Q.all, K.all, Last, HS);
+            Put_Dim (Prefix & "rope_q", Q.all);
+            Put_KV (Prefix & "rope_k", K.all);
+            Matmul (Hb.all, Xb.all, W1.all);
+            Matmul (Hb2.all, Xb.all, W3.all);
+            SwiGLU (Hb.all, Hb2.all);
+            Put_Hidden (Prefix & "swiglu", Hb.all);
+            Matmul (Y.all, Hb.all, W2.all);
+            Put_Dim (Prefix & "matmul_w2", Y.all);
+            Matmul (Logits.all, X.all, Cls.all);
+            Put_Vocab (Prefix & "matmul_wcls", Logits.all);
+            Softmax (Logits.all);
+            Put_Vocab (Prefix & "softmax_logits", Logits.all);
+         end;
+      else
+         Q.all := X.all;
+         for J in KV_Index loop
+            K (J) := CP.W.Token_Embedding (2, Natural (J));
+         end loop;
+         Rope (Q.all, K.all, Last, HS);
+         Put_Dim (Prefix & "rope_q", Q.all);
+         Put_KV (Prefix & "rope_k", K.all);
+      end if;
+
+      for I in Dim_Index loop
+         Q (I) := X (I) * 16.0;
+      end loop;
+      Attention (Xb.all, A.all, Q.all, KC.all, VC.all, Last, HS);
+      Put_Dim (Prefix & "attn_out", Xb.all);
+      Put_Att (Prefix & "attn_w.last_head",
+               A (Last_Head .. Last_Head + Att_Index'Base (Cfg.Seq_Len - 1)));
+   end Typed_Kernels;
 
    procedure Dump_Kernels (CP : Llamada.Model.Checkpoint) is
       C  : Config renames CP.Cfg;
@@ -666,6 +829,19 @@ package body Llamada.Diagnostics is
                Big_Att (2 + H * Seq .. 2 + H * Seq + 7));
          end loop;
       end;
+
+      --  The typed kernels: for this checkpoint's shape, and RoPE and
+      --  attention for a grouped-query shape (two key/value heads).
+      Typed_Kernels (CP, C, "typed_", X.all, Keys.all, Values.all, True);
+      if C.N_Heads mod 2 = 0 then
+         declare
+            Two_KV : Config := C;
+         begin
+            Two_KV.N_KV_Heads := 2;
+            Typed_Kernels
+              (CP, Two_KV, "typed_gqa_", X.all, Keys.all, Values.all, False);
+         end;
+      end if;
    end Dump_Kernels;
 
    procedure Dump_Forward (CP : Llamada.Model.Checkpoint) is

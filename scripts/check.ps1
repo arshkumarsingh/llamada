@@ -12,13 +12,20 @@
 # with a UTF-8 code page: llamada reads its arguments as UTF-8, and
 # run_c.exe would get them in the ANSI code page.
 #
+# The "shapes" piece checks the compiler instead of run.c: the typed
+# kernels of Llamada.Shapes must reject wrong-shaped calls. It compiles
+# tests/shapes/shapes_control.adb (one layer of forward () where every
+# dimension is 16 long), which must compile cleanly, then variants of it
+# with one statement swapped for a wrong one, each of which must fail with
+# a type error on that line and nowhere else. Needs alr on the PATH.
+#
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
 #
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
-    [ValidateSet('all', 'weights', 'math', 'kernels', 'forward', 'generate',
-                 'sample', 'decode', 'encode', 'text')]
+    [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'forward',
+                 'generate', 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -27,8 +34,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$all = 'weights', 'math', 'kernels', 'forward', 'generate', 'sample', 'decode',
-       'encode', 'text'
+$all = 'weights', 'math', 'kernels', 'shapes', 'forward', 'generate',
+       'sample', 'decode', 'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -139,7 +146,93 @@ function Test-Text {
     return @($bad, $runs.Count)
 }
 
+# Wrong statements for the "shapes" piece: each replaces one statement of
+# tests/shapes/shapes_control.adb. Every dimension there is 16 long, so
+# only the index types can reject these.
+$shapeCases = @(
+    @('Wq into the FFN buffer', 'Matmul (Q, Xb, Wq);', 'Matmul (Hb, Xb, Wq);'),
+    @('Wk into a Dim buffer', 'Matmul (K, Xb, Wk);', 'Matmul (Q, Xb, Wk);'),
+    @('W1 as the down projection', 'Matmul (Xb, Hb, W2);', 'Matmul (Xb, Hb, W1);'),
+    @('classifier from Wq', 'Matmul (Logits, X, Cls);', 'Matmul (Logits, X, Wq);'),
+    @('RoPE with Q and K swapped', 'Rope (Q, K, Natural (P), HS);', 'Rope (K, Q, Natural (P), HS);'),
+    @('attention on K', 'Attention (Xb, Att, Q, Keys, Values, Natural (P), HS);', 'Attention (Xb, Att, K, Keys, Values, Natural (P), HS);'),
+    @('SwiGLU on a Dim vector', 'SwiGLU (Hb, Hb2);', 'SwiGLU (Xb, Hb2);'),
+    @('RMS norm with FFN-sized weights', 'RMS_Norm (Xb, X, Att_W);', 'RMS_Norm (Xb, X, Hb);'),
+    @('Q into the key cache', 'Keys (P, J) := K (J);', 'Keys (P, J) := Q (J);'),
+    @('FFN hidden state into the residual', 'X (J) := X (J) + Xb (J);', 'X (J) := X (J) + Hb (J);')
+)
+
+# Compile out\shapes\shapes_control.adb (semantic check only) with the
+# project's own switches; return the exit code and the compiler's lines.
+function Invoke-Shapes {
+    $flags = [regex]::Matches((Get-Content config/llamada_config.gpr -Raw), '"(-[^"]+)"') |
+             ForEach-Object { $_.Groups[1].Value }
+    $src = (Resolve-Path src).Path
+    $cfg = (Resolve-Path config).Path
+    # Through cmd into a file, like the "text" piece: Windows PowerShell 5.1
+    # turns a native program's stderr into errors, which 'Stop' makes fatal.
+    $command = "alr exec -- gcc -c -gnatc $($flags -join ' ') ""-I$src"" ""-I$cfg"" shapes_control.adb"
+    Push-Location out\shapes
+    try {
+        cmd /c "$command > compile.log 2>&1"
+        $code = $LASTEXITCODE
+        $lines = @(Get-Content compile.log | Where-Object { $_ -notlike 'ERROR: Command*' })
+        return @($code, $lines)
+    } finally { Pop-Location }
+}
+
+function Test-Shapes {
+    if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
+        Write-Host '  alr is not on the PATH'
+        return @($true, 0, $shapeCases.Count)
+    }
+    New-Item -ItemType Directory -Force out\shapes | Out-Null
+    $control = Get-Content tests\shapes\shapes_control.adb -Raw
+    $target = Join-Path $PWD 'out\shapes\shapes_control.adb'
+    $bad = 0
+    [IO.File]::WriteAllText($target, $control)
+    $code, $lines = Invoke-Shapes
+    $controlBad = [bool]($code -or @($lines).Count)
+    if ($controlBad) {
+        Write-Host "  control: exit $code"
+        $lines | Select-Object -First $Show | ForEach-Object { Write-Host "    $_" }
+    }
+    foreach ($case in $shapeCases) {
+        $name, $old, $new = $case
+        $at = $control.IndexOf($old)
+        if ($at -lt 0 -or $control.IndexOf($old, $at + 1) -ge 0) {
+            Write-Host "  ${name}: '$old' is not in the control exactly once"
+            $bad++
+            continue
+        }
+        $line = ($control.Substring(0, $at) -split "`n").Count
+        [IO.File]::WriteAllText($target, $control.Remove($at, $old.Length).Insert($at, $new))
+        $code, $lines = Invoke-Shapes
+        $errors = @($lines | Where-Object { $_ -match ':\d+:\d+: error:' })
+        $elsewhere = @($errors | Where-Object { $_ -notmatch "^shapes_control\.adb:${line}:" })
+        $typed = @($errors | Where-Object { $_ -match 'expected type|no candidate interpretations' })
+        if (-not $code -or -not $errors.Count -or $elsewhere.Count -or -not $typed.Count) {
+            Write-Host ("  {0} (line {1}): exit {2}, {3} errors, {4} elsewhere, {5} type errors" -f
+                        $name, $line, $code, $errors.Count, $elsewhere.Count, $typed.Count)
+            $lines | Select-Object -First $Show | ForEach-Object { Write-Host "    $_" }
+            $bad++
+        }
+    }
+    return @($controlBad, $bad, $shapeCases.Count)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'shapes') {
+        $controlBad, $bad, $n = Test-Shapes
+        if ($controlBad -or $bad) {
+            Write-Host ("FAIL {0,-8} control {1}; {2} of {3} wrong calls not rejected on their own line by type" -f
+                        $p, $(if ($controlBad) { 'fails' } else { 'compiles' }), $bad, $n)
+            $failed++
+        } else {
+            Write-Host ("OK   {0,-8} the control compiles; all {1} wrong calls are type errors on their own line" -f $p, $n)
+        }
+        continue
+    }
     if ($p -eq 'text') {
         $bad, $n = Test-Text
         if ($bad) {

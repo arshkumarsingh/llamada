@@ -496,6 +496,61 @@ static void dump_kernels(Transformer *t) {
         vec(what, att + h * seq, 8);
     }
 
+    /* The Ada side runs the next calls through Llamada.Shapes' typed
+     * kernels, instantiated for this checkpoint and, for RoPE and
+     * attention, for a grouped-query shape of it (two key/value heads),
+     * at the last position and through the last head; C prints the same
+     * calls under those names. x is the last token's row. */
+    rmsnorm(xb, x, w->rms_att_weight + l*dim, dim);
+    vec("typed_rmsnorm_att", xb, dim);
+    memcpy(y, x, dim * sizeof(*y));
+    rmsnorm(y, y, w->rms_final_weight, dim);
+    vec("typed_rmsnorm_final_inplace", y, dim);
+    matmul(q, xb, w->wq + l*dim*dim, dim, dim);
+    vec("typed_matmul_wq", q, dim);
+    matmul(k, xb, w->wk + l*dim*kv_dim, dim, kv_dim);
+    vec("typed_matmul_wk", k, kv_dim);
+    rope(q, k, seq - 1, dim, kv_dim, head_size);
+    vec("typed_rope_q", q, dim);
+    vec("typed_rope_k", k, kv_dim);
+    matmul(hb, xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
+    matmul(hb2, xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
+    swiglu(hb, hb2, hidden_dim);
+    vec("typed_swiglu", hb, hidden_dim);
+    matmul(y, hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
+    vec("typed_matmul_w2", y, dim);
+    matmul(logits, x, w->wcls, dim, p->vocab_size);
+    vec("typed_matmul_wcls", logits, p->vocab_size);
+    softmax(logits, p->vocab_size);
+    vec("typed_softmax_logits", logits, p->vocab_size);
+    for (int j = 0; j < dim; j++) q[j] = x[j] * 16.0f;
+    attention(q, att, xb, keys, values, seq - 1, p->n_heads, seq, kv_dim,
+              kv_mul, head_size, 0);
+    vec("typed_attn_out", xb, dim);
+    vec("typed_attn_w.last_head", att + (p->n_heads - 1) * seq, seq);
+    if (p->n_heads % 2 == 0) {
+        int kv2 = 2 * head_size;
+        float *k2 = calloc(kv2, sizeof(float));
+        float *keys2 = calloc((size_t)seq * kv2, sizeof(float));
+        float *values2 = calloc((size_t)seq * kv2, sizeof(float));
+        for (int t = 0; t < seq; t++)
+            for (int j = 0; j < kv2; j++) {
+                keys2[(size_t)t * kv2 + j] = keys[(size_t)t * kv_dim + j];
+                values2[(size_t)t * kv2 + j] = values[(size_t)t * kv_dim + j];
+            }
+        memcpy(q, x, dim * sizeof(*q));
+        memcpy(k2, w->token_embedding_table + 2 * dim, kv2 * sizeof(*k2));
+        rope(q, k2, seq - 1, dim, kv2, head_size);
+        vec("typed_gqa_rope_q", q, dim);
+        vec("typed_gqa_rope_k", k2, kv2);
+        for (int j = 0; j < dim; j++) q[j] = x[j] * 16.0f;
+        attention(q, att, xb, keys2, values2, seq - 1, p->n_heads, seq, kv2,
+                  p->n_heads / 2, head_size, 0);
+        vec("typed_gqa_attn_out", xb, dim);
+        vec("typed_gqa_attn_w.last_head", att + (p->n_heads - 1) * seq, seq);
+        free(k2); free(keys2); free(values2);
+    }
+
     free(x); free(xb); free(y); free(q); free(k); free(hb); free(logits);
     free(big_x); free(big_out); free(hb2); free(keys); free(values); free(att);
 }

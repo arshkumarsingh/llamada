@@ -21,7 +21,11 @@ on every vocabulary piece and a set of hand-picked texts; sampling
 `sample_topp` bit for bit, ties included; and `llamada` prints the same
 bytes as `run.c` for greedy and seeded runs, with or without a prompt
 (for non-ASCII prompts, `run.c` running with a UTF-8 code page; see
-"Things that bite"). Next is milestone 5: typed indices and SPARK.
+"Things that bite"). Milestone 5 is under way: the kernels are generic
+over their index types, and `Llamada.Shapes` gives each dimension of a
+model its own index type, so a kernel call with the wrong shapes is a
+compile error (the `shapes` check). `Forward` still uses the untyped
+instances; moving it onto the typed shapes is next.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -34,7 +38,8 @@ achieved tok/s: ...
 > .\scripts\check.ps1
 OK   weights  29 lines match run.c bit for bit
 OK   math     2145 lines match run.c bit for bit
-OK   kernels  23310 lines match run.c bit for bit
+OK   kernels  31842 lines match run.c bit for bit
+OK   shapes   the control compiles; all 10 wrong calls are type errors on their own line
 OK   forward  16256 lines match run.c bit for bit
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
@@ -78,6 +83,12 @@ loaded in   24 ms
    - [x] Temperature and top-p sampling with `run.c`'s random numbers,
      seeded output byte-identical (both builds)
 5. [ ] Typed-index rewrite and SPARK-proven kernels
+   - [x] Kernels generic over index types; `Llamada.Shapes` with one index
+     type per dimension, wrong-shaped calls rejected at compile time
+     (typed instances bit-identical, both builds)
+   - [ ] The model and `Forward` on typed shapes
+   - [ ] SPARK proofs for the kernels
+   - [ ] The speed experiment
 6. [ ] Training, measured against stories15M's validation loss of 1.072
 
 ## How it is checked
@@ -90,7 +101,10 @@ loaded in   24 ms
   (`weights`, `math`, `kernels`, `forward`, `generate`, `sample`,
   `decode`, `encode`) and the same output: exact bit patterns. Each kernel is fed from the weights
   rather than another kernel's output, so a failure names the kernel at
-  fault. `forward` runs a fixed 256-token sequence
+  fault. `kernels` also runs every kernel through `Llamada.Shapes`'
+  typed instances, for this checkpoint and for a grouped-query shape of
+  it, at the last position and through the last head, with every index
+  check on in development builds. `forward` runs a fixed 256-token sequence
   through `run.c`'s real `forward()` and prints, per position, the argmax
   and an order-sensitive hash of all 32,000 logits (every logit for
   positions 0, 1, 2 and 255). `generate` runs greedy and seeded sampled
@@ -122,6 +136,17 @@ loaded in   24 ms
   never does (BOS merging with the next token, a pair scoring exactly the
   starting best of -1e10, a would-be merge with EOS, an outright tie).
   `scripts/check.ps1` compares them line by line.
+- **At compile time.** The `shapes` piece compiles
+  `tests/shapes/shapes_control.adb`, one layer of `forward()` through the
+  typed kernels for a model whose every dimension is 16 long, which must
+  compile cleanly with the project's own switches. Then it swaps single
+  statements for wrong ones (Wq into the FFN buffer, Wk into a `Dim`
+  buffer, W1 as the down projection, Wq as the classifier, RoPE with Q
+  and K swapped, attention on K, SwiGLU on a `Dim` vector, FFN-sized
+  RMS norm weights, Q into the key cache, the FFN's hidden state into
+  the residual), each of which must fail with a type error on its own
+  line and nowhere else. With every length equal, no precondition could
+  reject them.
 - **End to end.** The `text` piece runs `run_c.exe` and `llamada.exe`
   themselves with 48 command lines (default steps, `-n 1`, `-n 40`; `-n
   0`, `-n 1000` and `-n -5`, which all mean `seq_len`; `-i ""`; `-t 0.0`
@@ -194,7 +219,13 @@ loaded in   24 ms
   release, as expected: `To_Real` without saturation, and softmax's
   `exp (x - max)` back inside the kernel, since in release an infinity
   behaves as in C. Only the development build's validity checks catch
-  those (both did, before the code moved).
+  those (both did, before the code moved). For `shapes`: a legal call
+  listed as wrong (that case failed), a broken control (everything
+  failed), and `KV_Index` made a subtype of `Dim_Index` (9 of 10 wrong
+  calls were still rejected, since the array types stay distinct; only
+  `Keys (P, J) := Q (J)`, which mixes element indices, compiled). For the
+  generic kernels: `x * (1/sum)` in softmax failed 16,236 `kernels`
+  lines, 4,053 of them typed ones.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -254,7 +285,9 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix`, `Token_Array`, `BOS`, `EOS` |
 | `src/llamada-model.ad[sb]` | `Config`, per-layer `Weights`, `Load` |
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
-| `src/llamada-kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU` |
+| `src/llamada-generic_kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU`, generic over index types |
+| `src/llamada-kernels.ads` | The kernels over `Natural` (untyped `Vector`, `Matrix`) |
+| `src/llamada-shapes.ads` | One index type per dimension of a model, typed arrays, typed kernels |
 | `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `Argmax`, `run.c`'s random numbers (a `mod 2**64` type), `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids |
@@ -266,6 +299,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `scripts/` | C reference build and `check.ps1` |
+| `tests/shapes/` | The `shapes` check's control program |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
 
@@ -295,8 +329,23 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   development builds, and release (`-O3 -gnatn`) leaves it off. A
   wrong-shape `matmul` whose writes stay inside the output array (`Wq`'s
   288 rows into a 768-element buffer) raises nothing without contracts:
-  it quietly produces wrong values. Typed indices (milestone 5) are meant
-  to make that a compile error.
+  it quietly produces wrong values. With the typed kernels of
+  `Llamada.Shapes` it is a compile error (`Matmul (Hb, Xb, Wq)` has no
+  matching `Matmul`), but `Forward` doesn't use them yet.
+- **Index types can have ranges set at run time.** `Llamada.Shapes` is a
+  generic instantiated with a checkpoint's `Config` after its header is
+  read, and declares `type Dim_Index is new Natural range 0 .. Cfg.Dim -
+  1`: a distinct type, with a range no compiler could know. Offsets are
+  computed in `Dim_Index'Base`, which has no such range, so a shift or a
+  one-past-the-end value wouldn't raise. No run tests that: every typed
+  array starts at 0, so no offset leaves the range, and declaring them as
+  the index types instead changed no output.
+- **Types can't tell same-shaped tensors apart.** `Wq` and `Wo` are both
+  `Dim_Dim_Matrix`, `W1` and `W3` both `Hidden_Dim_Matrix`, `X` and `Xb`
+  both `Dim_Vector`. The earlier mutation that swapped W1 and W3 would
+  still compile; only the `forward` dump catches it. And slices of one
+  type can differ in length, so the kernels keep their length
+  preconditions.
 - **`Real` is a derived type, not a subtype** of `IEEE_Float_32`. A
   subtype would leave `+` and `*` behind in package `Interfaces`,
   invisible to the kernels.

@@ -47,6 +47,16 @@ it, then stop for the user's review before starting the next.
 - Tensors stay on the heap: `new Matrix (bounds)`, no aggregate
   initializers, never return a tensor from a function.
 - Kernels index relative to `'First`; callers will pass slices.
+- Kernels live in `Llamada.Generic_Kernels`, generic over their index and
+  array types, with offsets in each index type's `'Base` (never the index
+  type itself: `0 .. Dim - 1` can't hold a shift; no dump would catch it,
+  as typed arrays start at 0). `Llamada.Kernels` is
+  their `Natural` instances; `Llamada.Shapes` (one distinct index type per
+  dimension, instantiated from a `Config`) holds the typed ones. A new
+  kernel gets typed runs in the `kernels` dump that reach the last
+  position and head in a development build, and its wrong-shaped calls
+  go into `$shapeCases` in `check.ps1`, each one statement away from
+  `tests/shapes/shapes_control.adb`.
 - Code must pass Alire's development-profile style checks (lines up to 79
   columns, 3-space indent, `--  ` comments, no explicit `in` mode).
 - For token-for-token identity with `run.c`: same loop order, same
