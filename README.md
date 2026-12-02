@@ -262,7 +262,9 @@ git submodule update --init
 curl.exe -L --create-dirs -o models/stories15M.bin https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
 ```
 
-Developed with GNAT 16.1.0 and gprbuild 26.0.1. `ref/llama2.c` is a
+Developed with GNAT 16.1.0 and gprbuild 26.0.1. `alire.toml` depends on
+GNATprove 16.2.0 (with Alt-Ergo, cvc5 and Z3) for the SPARK proofs; Alire
+fetches it on the first build, a 533 MB download. `ref/llama2.c` is a
 submodule pinned to the `run.c` that the port is checked against.
 
 ## Build and run

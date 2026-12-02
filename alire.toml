@@ -8,3 +8,6 @@ executables = ["llamada", "llamada_dump"]
 # keeps them off for speed.
 [build-switches]
 development.contracts = "Yes"
+
+[[depends-on]]
+gnatprove = "^16.2.0"
