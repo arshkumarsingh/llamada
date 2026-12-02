@@ -13,11 +13,11 @@
 # run_c.exe would get them in the ANSI code page.
 #
 # The "shapes" piece checks the compiler instead of run.c: the typed
-# kernels of Llamada.Shapes must reject wrong-shaped calls. It compiles
-# tests/shapes/shapes_control.adb (one layer of forward () where every
-# dimension is 16 long), which must compile cleanly, then variants of it
-# with one statement swapped for a wrong one, each of which must fail with
-# a type error on that line and nowhere else. Needs alr on the PATH.
+# engine must reject wrong-shaped statements. It compiles copies of the
+# engine's real source (Forward, and its caller in Generation), which must
+# compile cleanly, then with one statement swapped for a wrong one, each of
+# which must fail with a type error on that line and nowhere else. Needs
+# alr on the PATH.
 #
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
@@ -146,32 +146,37 @@ function Test-Text {
     return @($bad, $runs.Count)
 }
 
-# Wrong statements for the "shapes" piece: each replaces one statement of
-# tests/shapes/shapes_control.adb. Every dimension there is 16 long, so
-# only the index types can reject these.
+# Wrong statements for the "shapes" piece, each swapped into a copy of the
+# engine's real source: Forward in src/llamada-engine.adb, and its caller in
+# src/llamada-generation.adb. Both are generic bodies, compiled with no
+# dimension known, so only the index types can reject these.
 $shapeCases = @(
-    @('Wq into the FFN buffer', 'Matmul (Q, Xb, Wq);', 'Matmul (Hb, Xb, Wq);'),
-    @('Wk into a Dim buffer', 'Matmul (K, Xb, Wk);', 'Matmul (Q, Xb, Wk);'),
-    @('W1 as the down projection', 'Matmul (Xb, Hb, W2);', 'Matmul (Xb, Hb, W1);'),
-    @('classifier from Wq', 'Matmul (Logits, X, Cls);', 'Matmul (Logits, X, Wq);'),
-    @('RoPE with Q and K swapped', 'Rope (Q, K, Natural (P), HS);', 'Rope (K, Q, Natural (P), HS);'),
-    @('attention on K', 'Attention (Xb, Att, Q, Keys, Values, Natural (P), HS);', 'Attention (Xb, Att, K, Keys, Values, Natural (P), HS);'),
-    @('SwiGLU on a Dim vector', 'SwiGLU (Hb, Hb2);', 'SwiGLU (Xb, Hb2);'),
-    @('RMS norm with FFN-sized weights', 'RMS_Norm (Xb, X, Att_W);', 'RMS_Norm (Xb, X, Hb);'),
-    @('Q into the key cache', 'Keys (P, J) := K (J);', 'Keys (P, J) := Q (J);'),
-    @('FFN hidden state into the residual', 'X (J) := X (J) + Xb (J);', 'X (J) := X (J) + Hb (J);')
+    @('engine', 'Wq into the FFN buffer', 'Matmul (Q, Xb, LW.Wq.all);', 'Matmul (Hb, Xb, LW.Wq.all);'),
+    @('engine', 'Wk into a Dim buffer', 'Matmul (K, Xb, LW.Wk.all);', 'Matmul (Q, Xb, LW.Wk.all);'),
+    @('engine', 'W1 as the down projection', 'Matmul (Xb, Hb, LW.W2.all);', 'Matmul (Xb, Hb, LW.W1.all);'),
+    @('engine', 'classifier from Wq', 'Matmul (St.Logits.all, X, W.Classifier.all);', 'Matmul (St.Logits.all, X, W.Layers (Layer_Index''First).Wq.all);'),
+    @('engine', 'RoPE with Q and K swapped', 'Rope (Q, K, Natural (Pos), Head_Size);', 'Rope (K, Q, Natural (Pos), Head_Size);'),
+    @('engine', 'attention on K', 'Attention (Xb, Att, Q, Keys, Values, Natural (Pos), Head_Size);', 'Attention (Xb, Att, K, Keys, Values, Natural (Pos), Head_Size);'),
+    @('engine', 'SwiGLU on a Dim vector', 'SwiGLU (Hb, Hb2);', 'SwiGLU (Xb, Hb2);'),
+    @('engine', 'RMS norm with FFN-sized weights', 'RMS_Norm (Xb, X, LW.RMS_Att.all);', 'RMS_Norm (Xb, X, Hb);'),
+    @('engine', 'Q into the key cache', 'Keys (Pos, J) := K (J);', 'Keys (Pos, J) := Q (J);'),
+    @('engine', 'FFN hidden state into the residual', 'X (J) := X (J) + Xb (J);', 'X (J) := X (J) + Hb (J);'),
+    @('engine', 'embedding row by position', 'X (J) := W.Token_Embedding (Token, J);', 'X (J) := W.Token_Embedding (Pos, J);'),
+    @('engine', 'cache row by token', 'Values (Pos, J) := V (J);', 'Values (Token, J) := V (J);'),
+    @('generation', 'Forward with token and position swapped', 'E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));', 'E.Forward (W, St, E.S.Position (Pos), E.S.Vocab_Index (Token));')
 )
+$shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb' }
 
-# Compile out\shapes\shapes_control.adb (semantic check only) with the
-# project's own switches; return the exit code and the compiler's lines.
-function Invoke-Shapes {
+# Compile out\shapes\<File> (semantic check only) with the project's own
+# switches; return the exit code and the compiler's lines.
+function Invoke-Shapes([string]$File) {
     $flags = [regex]::Matches((Get-Content config/llamada_config.gpr -Raw), '"(-[^"]+)"') |
              ForEach-Object { $_.Groups[1].Value }
     $src = (Resolve-Path src).Path
     $cfg = (Resolve-Path config).Path
     # Through cmd into a file, like the "text" piece: Windows PowerShell 5.1
     # turns a native program's stderr into errors, which 'Stop' makes fatal.
-    $command = "alr exec -- gcc -c -gnatc $($flags -join ' ') ""-I$src"" ""-I$cfg"" shapes_control.adb"
+    $command = "alr exec -- gcc -c -gnatc $($flags -join ' ') ""-I$src"" ""-I$cfg"" $File"
     Push-Location out\shapes
     try {
         cmd /c "$command > compile.log 2>&1"
@@ -187,33 +192,39 @@ function Test-Shapes {
         return @($true, 0, $shapeCases.Count)
     }
     New-Item -ItemType Directory -Force out\shapes | Out-Null
-    $control = Get-Content tests\shapes\shapes_control.adb -Raw
-    $target = Join-Path $PWD 'out\shapes\shapes_control.adb'
+    $controlBad = $false
     $bad = 0
-    [IO.File]::WriteAllText($target, $control)
-    $code, $lines = Invoke-Shapes
-    $controlBad = [bool]($code -or @($lines).Count)
-    if ($controlBad) {
-        Write-Host "  control: exit $code"
-        $lines | Select-Object -First $Show | ForEach-Object { Write-Host "    $_" }
+    # The control: each file, unchanged, compiles cleanly.
+    foreach ($file in $shapeTargets.Values) {
+        Copy-Item (Join-Path 'src' $file) out\shapes\ -Force
+        $code, $lines = Invoke-Shapes $file
+        if ($code -or @($lines).Count) {
+            Write-Host "  control ${file}: exit $code"
+            $lines | Select-Object -First $Show | ForEach-Object { Write-Host "    $_" }
+            $controlBad = $true
+        }
     }
     foreach ($case in $shapeCases) {
-        $name, $old, $new = $case
-        $at = $control.IndexOf($old)
-        if ($at -lt 0 -or $control.IndexOf($old, $at + 1) -ge 0) {
-            Write-Host "  ${name}: '$old' is not in the control exactly once"
+        $which, $name, $old, $new = $case
+        $file = $shapeTargets[$which]
+        $source = [IO.File]::ReadAllText((Join-Path $PWD (Join-Path 'src' $file)))
+        $target = Join-Path $PWD (Join-Path 'out\shapes' $file)
+        $at = $source.IndexOf($old)
+        if ($at -lt 0 -or $source.IndexOf($old, $at + 1) -ge 0) {
+            Write-Host "  ${name}: '$old' is not in $file exactly once"
             $bad++
             continue
         }
-        $line = ($control.Substring(0, $at) -split "`n").Count
-        [IO.File]::WriteAllText($target, $control.Remove($at, $old.Length).Insert($at, $new))
-        $code, $lines = Invoke-Shapes
+        $line = ($source.Substring(0, $at) -split "`n").Count
+        [IO.File]::WriteAllText($target, $source.Remove($at, $old.Length).Insert($at, $new))
+        $code, $lines = Invoke-Shapes $file
+        [IO.File]::WriteAllText($target, $source)
         $errors = @($lines | Where-Object { $_ -match ':\d+:\d+: error:' })
-        $elsewhere = @($errors | Where-Object { $_ -notmatch "^shapes_control\.adb:${line}:" })
+        $elsewhere = @($errors | Where-Object { $_ -notmatch ('^' + [regex]::Escape($file) + ":${line}:") })
         $typed = @($errors | Where-Object { $_ -match 'expected type|no candidate interpretations' })
         if (-not $code -or -not $errors.Count -or $elsewhere.Count -or -not $typed.Count) {
-            Write-Host ("  {0} (line {1}): exit {2}, {3} errors, {4} elsewhere, {5} type errors" -f
-                        $name, $line, $code, $errors.Count, $elsewhere.Count, $typed.Count)
+            Write-Host ("  {0} ({1}:{2}): exit {3}, {4} errors, {5} elsewhere, {6} type errors" -f
+                        $name, $file, $line, $code, $errors.Count, $elsewhere.Count, $typed.Count)
             $lines | Select-Object -First $Show | ForEach-Object { Write-Host "    $_" }
             $bad++
         }
@@ -225,11 +236,11 @@ foreach ($p in $pieces) {
     if ($p -eq 'shapes') {
         $controlBad, $bad, $n = Test-Shapes
         if ($controlBad -or $bad) {
-            Write-Host ("FAIL {0,-8} control {1}; {2} of {3} wrong calls not rejected on their own line by type" -f
+            Write-Host ("FAIL {0,-8} engine {1}; {2} of {3} wrong statements not rejected on their own line by type" -f
                         $p, $(if ($controlBad) { 'fails' } else { 'compiles' }), $bad, $n)
             $failed++
         } else {
-            Write-Host ("OK   {0,-8} the control compiles; all {1} wrong calls are type errors on their own line" -f $p, $n)
+            Write-Host ("OK   {0,-8} the engine compiles; all {1} wrong statements are type errors on their own line" -f $p, $n)
         }
         continue
     }

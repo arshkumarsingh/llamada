@@ -76,6 +76,22 @@ static void dump_weights(Transformer *t) {
     probe("w1", w->w1, H, D, l, 1, 0);   probe("w1", w->w1, H, D, l, 0, 1);
     probe("w2", w->w2, D, H, l, 1, 0);   probe("w2", w->w2, D, H, l, 0, 1);
     probe("w3", w->w3, H, D, l, 1, 0);   probe("w3", w->w3, H, D, l, 0, 1);
+
+    /* the Ada side repeats the fingerprints through its typed loader
+     * (Llamada.Engine.Load); C prints its own again under those names */
+    printf("typed shared=%d\n", shared);
+    tensor("typed_token_embedding", w->token_embedding_table, V * D);
+    tensor("typed_rms_att", w->rms_att_weight, L * D);
+    tensor("typed_wq", w->wq, L * D * D);
+    tensor("typed_wk", w->wk, L * KV * D);
+    tensor("typed_wv", w->wv, L * KV * D);
+    tensor("typed_wo", w->wo, L * D * D);
+    tensor("typed_rms_ffn", w->rms_ffn_weight, L * D);
+    tensor("typed_w1", w->w1, L * H * D);
+    tensor("typed_w2", w->w2, L * D * H);
+    tensor("typed_w3", w->w3, L * H * D);
+    tensor("typed_rms_final", w->rms_final_weight, D);
+    tensor("typed_wcls", w->wcls, V * D);
 }
 
 /* -------------------------------------------------------- math, kernels */

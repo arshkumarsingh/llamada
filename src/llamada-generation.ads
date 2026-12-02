@@ -1,10 +1,14 @@
-with Llamada.Model;
+with Llamada.Engine;
 with Llamada.Sampling;
-with Llamada.Transformer;
 
---  run.c's generation loop (generate ()), at the level of token ids.
---  Turning tokens into text is the caller's business, through Emit.
+--  run.c's generation loop (generate ()), at the level of token ids, on
+--  one model's typed engine.  Turning tokens into text is the caller's
+--  business, through Emit.
+generic
+   with package E is new Llamada.Engine (<>);
 package Llamada.Generation is
+
+   use type E.Dim_Ref;
 
    --  Run Prompt's first token at position 0, force the rest of the
    --  prompt one position at a time, then let Sampler choose each next
@@ -16,18 +20,18 @@ package Llamada.Generation is
    --  decoding needs.  Positions is how many positions ran (run.c's pos
    --  at the end of the loop).
    procedure Generate
-     (CP        : Llamada.Model.Checkpoint;
-      S         : in out Llamada.Transformer.Run_State;
+     (W         : E.Weights;
+      St        : in out E.Run_State;
       Sampler   : in out Llamada.Sampling.Sampler;
       Prompt    : Token_Array;
       Steps     : Positive;
       Emit      : not null access procedure (Prev, Next : Natural);
       Positions : out Natural)
-     with Pre => S.X /= null
+     with Pre => St.X /= null
                  and then Llamada.Sampling.Vocab_Size (Sampler)
-                          = CP.Cfg.Vocab_Size
+                          = E.S.Cfg.Vocab_Size
                  and then Prompt'Length >= 1
-                 and then Steps <= CP.Cfg.Seq_Len
-                 and then (for all T of Prompt => T < CP.Cfg.Vocab_Size);
+                 and then Steps <= E.S.Cfg.Seq_Len
+                 and then (for all T of Prompt => T < E.S.Cfg.Vocab_Size);
 
 end Llamada.Generation;

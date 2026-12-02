@@ -1,3 +1,6 @@
+with Ada.Streams.Stream_IO;
+with System;
+
 --  Loading a llama2.c checkpoint (the legacy "version 0" .bin that
 --  run.c reads): a header of seven int32 values, then float32 tensors.
 package Llamada.Model is
@@ -103,5 +106,42 @@ package Llamada.Model is
    --  when the header is implausible or the file size is not exactly what
    --  the header implies.
    procedure Load (Path : String; Result : out Checkpoint);
+
+   --  The header alone, checked as Load checks it (fields, divisibility,
+   --  the file's size against what the header implies), for instantiating
+   --  Llamada.Shapes before any tensor is read.
+   function Read_Config (Path : String) return Config;
+
+   --  Reading tensors into storage of the caller's choosing.  Open checks
+   --  the header and size; Read_Tensors goes through the file in run.c's
+   --  order (memory_map_weights), handing each tensor to the caller, which
+   --  reads its floats with Read_Floats; Close checks every byte was read.
+   --  Abandon closes the file after an error.
+   type Reader is limited private;
+
+   procedure Open (R : in out Reader; Path : String; Cfg : out Config);
+   procedure Close (R : in out Reader);
+   procedure Abandon (R : in out Reader);
+
+   --  Fill Count floats at Target straight from the file, in one read.
+   procedure Read_Floats
+     (R : in out Reader; Target : System.Address; Count : Positive);
+
+   generic
+      with procedure Embedding (R : in out Reader);
+      with procedure Layer_Norm
+        (R : in out Reader; T : Norm_Tensor; Layer : Natural);
+      with procedure Layer_Weight
+        (R : in out Reader; T : Matrix_Tensor; Layer : Natural);
+      with procedure Final_Norm (R : in out Reader);
+      --  Only called when the classifier is not shared.
+      with procedure Classifier (R : in out Reader);
+   procedure Read_Tensors (R : in out Reader; Cfg : Config);
+
+private
+
+   type Reader is limited record
+      F : Ada.Streams.Stream_IO.File_Type;
+   end record;
 
 end Llamada.Model;

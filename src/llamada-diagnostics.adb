@@ -6,13 +6,14 @@ with Ada.Unchecked_Conversion;
 with Interfaces.C;
 
 with Llamada.Generation;
+with Llamada.Engine;
 with Llamada.Kernels;
 with Llamada.Math;
 with Llamada.Sampling;
+with Llamada.Sampling.Untyped;
 with Llamada.Shapes;
 with Llamada.Tokenizer;
 with Llamada.Tokenizer.Hand_Built;
-with Llamada.Transformer;
 
 package body Llamada.Diagnostics is
 
@@ -76,14 +77,21 @@ package body Llamada.Diagnostics is
 
    --  An order-sensitive hash of every element's bits (FNV-1a over 32-bit
    --  words), the same as fnv() in ref_dump.c.
-   function Fnv (V : Vector) return Unsigned_64 is
+   generic
+      type Index is range <>;
+      type Array_Type is array (Index range <>) of Real;
+   function Fnv_Of (V : Array_Type) return Unsigned_64;
+
+   function Fnv_Of (V : Array_Type) return Unsigned_64 is
       H : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
    begin
       for X of V loop
          H := (H xor Unsigned_64 (Bits (X))) * 16#0000_0100_0000_01B3#;
       end loop;
       return H;
-   end Fnv;
+   end Fnv_Of;
+
+   function Fnv is new Fnv_Of (Natural, Vector);
 
    function Name (T : Layer_Tensor) return String is
      (Ada.Characters.Handling.To_Lower (Layer_Tensor'Image (T)));
@@ -120,6 +128,32 @@ package body Llamada.Diagnostics is
          Add (FP, X);
       end loop;
    end Add;
+
+   generic
+      type Index is range <>;
+      type Array_Type is array (Index range <>) of Real;
+   procedure Add_Array (FP : in out Fingerprint; V : Array_Type);
+
+   procedure Add_Array (FP : in out Fingerprint; V : Array_Type) is
+   begin
+      for X of V loop
+         Add (FP, X);
+      end loop;
+   end Add_Array;
+
+   generic
+      type Row_Index is range <>;
+      type Col_Index is range <>;
+      type Matrix_Type is
+        array (Row_Index range <>, Col_Index range <>) of Real;
+   procedure Add_Matrix (FP : in out Fingerprint; M : Matrix_Type);
+
+   procedure Add_Matrix (FP : in out Fingerprint; M : Matrix_Type) is
+   begin
+      for X of M loop
+         Add (FP, X);
+      end loop;
+   end Add_Matrix;
 
    procedure Put (Label : String; FP : Fingerprint) is
    begin
@@ -192,7 +226,68 @@ package body Llamada.Diagnostics is
         ("loaded in   " & Img (Integer (Load_Seconds * 1000)) & " ms");
    end Print_Summary;
 
-   procedure Dump_Weights (CP : Llamada.Model.Checkpoint) is
+   --  The same fingerprints through the typed loader, Llamada.Engine.Load,
+   --  named tensor by named tensor: unlike a shape, a swap of two fields
+   --  of one type (Wk and Wv, W1 and W3) would compile.
+   procedure Typed_Weights (Path : String; C : Config) is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      use Shape;
+      use type Engine.Vocab_Dim_Ref;
+
+      procedure Add_Dim is new Add_Array (Dim_Index, Dim_Array);
+      procedure Add_DD is new Add_Matrix
+        (Dim_Index, Dim_Index, Dim_Dim_Matrix);
+      procedure Add_KD is new Add_Matrix (KV_Index, Dim_Index, KV_Dim_Matrix);
+      procedure Add_HD is new Add_Matrix
+        (Hidden_Index, Dim_Index, Hidden_Dim_Matrix);
+      procedure Add_DH is new Add_Matrix
+        (Dim_Index, Hidden_Index, Dim_Hidden_Matrix);
+      procedure Add_VD is new Add_Matrix
+        (Vocab_Index, Dim_Index, Vocab_Dim_Matrix);
+
+      W          : Engine.Weights;
+      Embedding  : Fingerprint;
+      Final_Norm : Fingerprint;
+      Classifier : Fingerprint;
+   begin
+      Engine.Load (Path, W);
+      Put_Line
+        ("typed shared="
+         & (if W.Classifier = W.Token_Embedding then "1" else "0"));
+      Add_VD (Embedding, W.Token_Embedding.all);
+      Put ("typed_token_embedding", Embedding);
+      for T of File_Order loop
+         declare
+            FP : Fingerprint;
+         begin
+            for L in Layer_Index loop
+               declare
+                  LW : Engine.Layer_Weights renames W.Layers (L);
+               begin
+                  case T is
+                     when RMS_Att => Add_Dim (FP, LW.RMS_Att.all);
+                     when RMS_FFN => Add_Dim (FP, LW.RMS_FFN.all);
+                     when Wq      => Add_DD (FP, LW.Wq.all);
+                     when Wk      => Add_KD (FP, LW.Wk.all);
+                     when Wv      => Add_KD (FP, LW.Wv.all);
+                     when Wo      => Add_DD (FP, LW.Wo.all);
+                     when W1      => Add_HD (FP, LW.W1.all);
+                     when W2      => Add_DH (FP, LW.W2.all);
+                     when W3      => Add_HD (FP, LW.W3.all);
+                  end case;
+               end;
+            end loop;
+            Put ("typed_" & Name (T), FP);
+         end;
+      end loop;
+      Add_Dim (Final_Norm, W.RMS_Final.all);
+      Put ("typed_rms_final", Final_Norm);
+      Add_VD (Classifier, W.Classifier.all);
+      Put ("typed_wcls", Classifier);
+   end Typed_Weights;
+
+   procedure Dump_Weights (Path : String; CP : Llamada.Model.Checkpoint) is
       C           : Config renames CP.Cfg;
       W           : Weights renames CP.W;
       Probe_Layer : constant Natural := (if C.N_Layers > 1 then 1 else 0);
@@ -247,6 +342,8 @@ package body Llamada.Diagnostics is
             end;
          end if;
       end loop;
+
+      Typed_Weights (Path, C);
    end Dump_Weights;
 
    procedure Dump_Math (CP : Llamada.Model.Checkpoint) is
@@ -423,7 +520,7 @@ package body Llamada.Diagnostics is
 
       LW   : Layer_Weights renames
         CP.W.Layers (if CP.Cfg.N_Layers > 1 then 1 else 0);
-      HS   : constant Positive := Head_Size (Cfg);
+      HS   : constant Positive := S.Head_Size;
       Last : constant Natural := Cfg.Seq_Len - 1;
 
       X  : constant Dim_Ref := new Dim_Vector;
@@ -844,36 +941,49 @@ package body Llamada.Diagnostics is
       end if;
    end Dump_Kernels;
 
-   procedure Dump_Forward (CP : Llamada.Model.Checkpoint) is
-      use Llamada.Transformer;
-      C : Config renames CP.Cfg;
-      S : Run_State;
+   procedure Dump_Forward (Path : String; C : Config) is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      use Shape;
+
+      procedure Put_Vocab is new Put_Array (Vocab_Index, Vocab_Array);
+      function Fnv_Vocab is new Fnv_Of (Vocab_Index, Vocab_Array);
+
+      W  : Engine.Weights;
+      St : Engine.Run_State;
    begin
-      Allocate (S, C);
-      for Pos in 0 .. C.Seq_Len - 1 loop
+      --  Through the typed engine and its own loader, as llamada runs.
+      Engine.Load (Path, W);
+      Engine.Allocate (St);
+      for Pos in Position loop
          declare
             --  A fixed sequence from integer arithmetic, identical in C;
             --  position 0 gets token 1, the BOS token.
-            Token : constant Natural := (Pos * 7919 + 1) mod C.Vocab_Size;
+            P     : constant Natural := Natural (Pos);
+            Token : constant Natural := (P * 7919 + 1) mod C.Vocab_Size;
          begin
-            Forward (CP, S, Token, Pos);
+            Engine.Forward (W, St, Vocab_Index (Token), Pos);
             Put_Line
-              ("pos " & Img (Pos)
+              ("pos " & Img (P)
                & " token " & Img (Token)
-               & " argmax " & Img (Llamada.Sampling.Argmax (S.Logits.all))
-               & " fnv " & Hex (Fnv (S.Logits.all)));
-            if Pos <= 2 or else Pos = C.Seq_Len - 1 then
-               Put_Vector ("logits.p" & Img (Pos), S.Logits.all);
+               & " argmax " & Img (Engine.Sampling.Argmax (St.Logits.all))
+               & " fnv " & Hex (Fnv_Vocab (St.Logits.all)));
+            if P <= 2 or else P = C.Seq_Len - 1 then
+               Put_Vocab ("logits.p" & Img (P), St.Logits.all);
             end if;
          end;
       end loop;
    end Dump_Forward;
 
-   procedure Dump_Generate (CP : Llamada.Model.Checkpoint) is
-      use Llamada.Generation;
+   procedure Dump_Generate (Path : String; C : Config) is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      package Gen is new Llamada.Generation (Engine);
       use Llamada.Sampling;
+      use Llamada.Sampling.Untyped;
 
-      S         : Llamada.Transformer.Run_State;
+      W         : Engine.Weights;
+      St        : Engine.Run_State;
       Positions : Natural;
 
       --  The ids-as-text stand-in tokenizer in ref_dump.c makes run.c's
@@ -909,21 +1019,24 @@ package body Llamada.Diagnostics is
          Put_Line
            ("case " & Name & " steps " & Img (Steps)
             & " prompt " & Image (Prompt));
-         Generate (CP, S, With_S, Prompt, Steps, Put_Pair'Access, Positions);
+         Gen.Generate
+           (W, St, With_S, Prompt, Steps, Put_Pair'Access, Positions);
          Put_Line ("end pos " & Img (Positions));
       end Run;
 
       Once_Upon_A_Time : constant Token_Array := (BOS, 9038, 2501, 263, 931);
    begin
-      Llamada.Transformer.Allocate (S, CP.Cfg);
-      Build (Greedy, CP.Cfg.Vocab_Size, 0.0, 0.9, 1);
+      --  Through the typed engine and its own loader, as llamada runs.
+      Engine.Load (Path, W);
+      Engine.Allocate (St);
+      Build (Greedy, C.Vocab_Size, 0.0, 0.9, 1);
 
       --  An empty prompt (just BOS), against run.c's own generate (),
       --  which ends with a newline.
-      for Steps of Natural_List'(CP.Cfg.Seq_Len, 1) loop
+      for Steps of Natural_List'(C.Seq_Len, 1) loop
          Put_Line ("case bos steps " & Img (Steps));
-         Generate
-           (CP, S, Greedy, (1 => BOS), Steps, Put_Next'Access, Positions);
+         Gen.Generate
+           (W, St, Greedy, (1 => BOS), Steps, Put_Next'Access, Positions);
          New_Line;
       end loop;
 
@@ -938,17 +1051,18 @@ package body Llamada.Diagnostics is
       --  Sampled: from an empty prompt with top-p, and (top-p 1) with
       --  sample_mult, against run.c's own generate (); then a prompt,
       --  where no coin may be drawn while the prompt is forced.
-      Build (Sampled, CP.Cfg.Vocab_Size, 1.0, 0.9, 42);
+      Build (Sampled, C.Vocab_Size, 1.0, 0.9, 42);
       Put_Line ("case bos_sampled temperature 1 topp 0.9 seed 42 steps "
-                & Img (CP.Cfg.Seq_Len));
-      Generate (CP, S, Sampled, (1 => BOS), CP.Cfg.Seq_Len, Put_Next'Access,
-                Positions);
+                & Img (C.Seq_Len));
+      Gen.Generate
+        (W, St, Sampled, (1 => BOS), C.Seq_Len, Put_Next'Access, Positions);
       New_Line;
-      Build (Sampled, CP.Cfg.Vocab_Size, 1.0, 1.0, 7);
+      Build (Sampled, C.Vocab_Size, 1.0, 1.0, 7);
       Put_Line ("case bos_sampled temperature 1 topp 1 seed 7 steps 64");
-      Generate (CP, S, Sampled, (1 => BOS), 64, Put_Next'Access, Positions);
+      Gen.Generate
+        (W, St, Sampled, (1 => BOS), 64, Put_Next'Access, Positions);
       New_Line;
-      Build (Sampled, CP.Cfg.Vocab_Size, 1.0, 0.9, 42);
+      Build (Sampled, C.Vocab_Size, 1.0, 0.9, 42);
       Run ("once_upon_a_time_sampled", Once_Upon_A_Time, 40, Sampled);
 
       --  Ties, which real logits almost never produce: the first of
@@ -963,6 +1077,7 @@ package body Llamada.Diagnostics is
 
    procedure Dump_Sample (CP : Llamada.Model.Checkpoint) is
       use Llamada.Sampling;
+      use Llamada.Sampling.Untyped;
 
       N      : constant Positive := CP.Cfg.Vocab_Size;
       Logits : constant Vector_Access := new Vector (0 .. N - 1);

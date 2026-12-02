@@ -17,7 +17,8 @@ package Llamada.Diagnostics is
    --  first and last element and the wrap-around sum of all bit patterns.
    --  A sum cannot see a transposed square matrix, so it also prints probe
    --  elements (layer, row, col) on both sides of the diagonal.
-   procedure Dump_Weights (CP : Llamada.Model.Checkpoint);
+   --  Then the same fingerprints through the typed loader, from Path.
+   procedure Dump_Weights (Path : String; CP : Llamada.Model.Checkpoint);
 
    --  Piece "math": Llamada.Math's functions over inputs taken from the
    --  checkpoint, to compare with C's libm.
@@ -30,13 +31,15 @@ package Llamada.Diagnostics is
    --  Piece "forward": the full forward pass over every position of a
    --  fixed token sequence.  Per position, the argmax and an
    --  order-sensitive hash of all the logits' bits; every logit for
-   --  positions 0, 1, 2 and the last.
-   procedure Dump_Forward (CP : Llamada.Model.Checkpoint);
+   --  positions 0, 1, 2 and the last.  Through the typed engine, loaded
+   --  from Path, whose header is C.
+   procedure Dump_Forward (Path : String; C : Llamada.Model.Config);
 
    --  Piece "generate": greedy and seeded sampled generation at the level
    --  of token ids, from an empty prompt and from prompts given as ids,
-   --  plus argmax ties.
-   procedure Dump_Generate (CP : Llamada.Model.Checkpoint);
+   --  plus argmax ties.  Through the typed engine, loaded from Path, whose
+   --  header is C.
+   procedure Dump_Generate (Path : String; C : Llamada.Model.Config);
 
    --  Piece "sample": the random number generator; Sample_Mult and
    --  Sample_Top_P on distributions from the weights and on hand-built

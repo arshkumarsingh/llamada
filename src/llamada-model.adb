@@ -1,6 +1,3 @@
-with Ada.Streams.Stream_IO;
-with System;
-
 package body Llamada.Model is
 
    use Ada.Streams;
@@ -59,52 +56,11 @@ package body Llamada.Model is
       end if;
    end Read_Into;
 
-   --  Allocate without an initial value so nothing is built on the stack
-   --  (a 37 MB aggregate there raises Storage_Error), then read into it.
-   function Read_Vector (F : File_Type; Length : Positive) return Vector_Access
-   is
-      Result : constant Vector_Access := new Vector (0 .. Length - 1);
+   procedure Read_Floats
+     (R : in out Reader; Target : System.Address; Count : Positive) is
    begin
-      Read_Into
-        (F, Result.all'Address, Stream_Element_Offset (Length) * Real_Bytes);
-      return Result;
-   end Read_Vector;
-
-   function Read_Matrix
-     (F : File_Type; Rows, Cols : Positive) return Matrix_Access
-   is
-      Result : constant Matrix_Access :=
-        new Matrix (0 .. Rows - 1, 0 .. Cols - 1);
-   begin
-      Read_Into
-        (F, Result.all'Address,
-         Stream_Element_Offset (Rows) * Stream_Element_Offset (Cols)
-           * Real_Bytes);
-      return Result;
-   end Read_Matrix;
-
-   procedure Set_Norm
-     (LW : in out Layer_Weights; T : Norm_Tensor; V : Vector_Access) is
-   begin
-      case T is
-         when RMS_Att => LW.RMS_Att := V;
-         when RMS_FFN => LW.RMS_FFN := V;
-      end case;
-   end Set_Norm;
-
-   procedure Set_Weight
-     (LW : in out Layer_Weights; T : Matrix_Tensor; M : Matrix_Access) is
-   begin
-      case T is
-         when Wq => LW.Wq := M;
-         when Wk => LW.Wk := M;
-         when Wv => LW.Wv := M;
-         when Wo => LW.Wo := M;
-         when W1 => LW.W1 := M;
-         when W2 => LW.W2 := M;
-         when W3 => LW.W3 := M;
-      end case;
-   end Set_Weight;
+      Read_Into (R.F, Target, Stream_Element_Offset (Count) * Real_Bytes);
+   end Read_Floats;
 
    function Decode (Raw : Raw_Header) return Config is
       use type Interfaces.Integer_32;
@@ -145,63 +101,159 @@ package body Llamada.Model is
       end return;
    end Decode;
 
-   procedure Read_Weights (F : File_Type; C : Config; W : out Weights) is
-   begin
-      W.Token_Embedding := Read_Matrix (F, C.Vocab_Size, C.Dim);
-      W.Layers := new Layer_Array (0 .. C.N_Layers - 1);
-
-      for T of File_Order loop
-         for LW of W.Layers.all loop
-            if T in Norm_Tensor then
-               Set_Norm (LW, T, Read_Vector (F, C.Dim));
-            else
-               Set_Weight (LW, T, Read_Matrix (F, Rows (C, T), Cols (C, T)));
-            end if;
-         end loop;
-      end loop;
-
-      W.RMS_Final := Read_Vector (F, C.Dim);
-
-      --  run.c computes RoPE on the fly and steps over the stored tables.
-      Set_Index (F, Index (F) + Count (Rope_Skip (C) * Real_Bytes));
-
-      W.Classifier :=
-        (if C.Shared_Classifier then W.Token_Embedding
-         else Read_Matrix (F, C.Vocab_Size, C.Dim));
-   end Read_Weights;
-
-   procedure Load (Path : String; Result : out Checkpoint) is
-      F   : File_Type;
+   procedure Open (R : in out Reader; Path : String; Cfg : out Config) is
       Raw : Raw_Header;
    begin
-      Open (F, In_File, Path);
-      Read_Into (F, Raw'Address, Header_Bytes);
-      Result.Cfg := Decode (Raw);
+      Open (R.F, In_File, Path);
+      Read_Into (R.F, Raw'Address, Header_Bytes);
+      Cfg := Decode (Raw);
 
       --  Check the size before allocating anything, so a file that is not
       --  a checkpoint fails here instead of in a huge allocation.
-      if Expected_Bytes (Result.Cfg) /= Long_Long_Integer (Size (F)) then
+      if Expected_Bytes (Cfg) /= Long_Long_Integer (Size (R.F)) then
          raise Format_Error with
-           "header implies" & Long_Long_Integer'Image
-             (Expected_Bytes (Result.Cfg))
-           & " bytes but the file has" & Count'Image (Size (F));
+           "header implies" & Long_Long_Integer'Image (Expected_Bytes (Cfg))
+           & " bytes but the file has" & Count'Image (Size (R.F));
       end if;
+   end Open;
 
-      Read_Weights (F, Result.Cfg, Result.W);
-
-      --  And after reading: the reader must have consumed every byte.
-      if Index (F) /= Size (F) + 1 then
+   procedure Close (R : in out Reader) is
+   begin
+      --  The reader must have consumed every byte.
+      if Index (R.F) /= Size (R.F) + 1 then
          raise Format_Error with
-           "loader stopped at byte" & Count'Image (Index (F) - 1)
-           & " of" & Count'Image (Size (F));
+           "loader stopped at byte" & Count'Image (Index (R.F) - 1)
+           & " of" & Count'Image (Size (R.F));
       end if;
+      Close (R.F);
+   end Close;
 
-      Close (F);
+   procedure Abandon (R : in out Reader) is
+   begin
+      if Is_Open (R.F) then
+         Close (R.F);
+      end if;
+   end Abandon;
+
+   procedure Read_Tensors (R : in out Reader; Cfg : Config) is
+   begin
+      Embedding (R);
+      for T of File_Order loop
+         for Layer in 0 .. Cfg.N_Layers - 1 loop
+            if T in Norm_Tensor then
+               Layer_Norm (R, T, Layer);
+            else
+               Layer_Weight (R, T, Layer);
+            end if;
+         end loop;
+      end loop;
+      Final_Norm (R);
+
+      --  run.c computes RoPE on the fly and steps over the stored tables.
+      Set_Index (R.F, Index (R.F) + Count (Rope_Skip (Cfg) * Real_Bytes));
+
+      if not Cfg.Shared_Classifier then
+         Classifier (R);
+      end if;
+   end Read_Tensors;
+
+   function Read_Config (Path : String) return Config is
+      R   : Reader;
+      Cfg : Config;
+   begin
+      Open (R, Path, Cfg);
+      Abandon (R);
+      return Cfg;
    exception
       when others =>
-         if Is_Open (F) then
-            Close (F);
-         end if;
+         Abandon (R);
+         raise;
+   end Read_Config;
+
+   --  The untyped checkpoint: every tensor allocated without an initial
+   --  value (so nothing is built on the stack; a 37 MB aggregate there
+   --  raises Storage_Error), then read into.
+   procedure Load (Path : String; Result : out Checkpoint) is
+      R : Reader;
+
+      function Read_Vector
+        (R : in out Reader; Length : Positive) return Vector_Access
+      is
+         V : constant Vector_Access := new Vector (0 .. Length - 1);
+      begin
+         Read_Floats (R, V.all'Address, Length);
+         return V;
+      end Read_Vector;
+
+      function Read_Matrix
+        (R : in out Reader; Rows, Cols : Positive) return Matrix_Access
+      is
+         M : constant Matrix_Access :=
+           new Matrix (0 .. Rows - 1, 0 .. Cols - 1);
+      begin
+         Read_Floats (R, M.all'Address, Rows * Cols);
+         return M;
+      end Read_Matrix;
+
+      procedure Embedding (R : in out Reader) is
+      begin
+         Result.W.Token_Embedding :=
+           Read_Matrix (R, Result.Cfg.Vocab_Size, Result.Cfg.Dim);
+      end Embedding;
+
+      procedure Layer_Norm
+        (R : in out Reader; T : Norm_Tensor; Layer : Natural)
+      is
+         V : constant Vector_Access := Read_Vector (R, Result.Cfg.Dim);
+      begin
+         case T is
+            when RMS_Att => Result.W.Layers (Layer).RMS_Att := V;
+            when RMS_FFN => Result.W.Layers (Layer).RMS_FFN := V;
+         end case;
+      end Layer_Norm;
+
+      procedure Layer_Weight
+        (R : in out Reader; T : Matrix_Tensor; Layer : Natural)
+      is
+         M  : constant Matrix_Access :=
+           Read_Matrix (R, Rows (Result.Cfg, T), Cols (Result.Cfg, T));
+         LW : Layer_Weights renames Result.W.Layers (Layer);
+      begin
+         case T is
+            when Wq => LW.Wq := M;
+            when Wk => LW.Wk := M;
+            when Wv => LW.Wv := M;
+            when Wo => LW.Wo := M;
+            when W1 => LW.W1 := M;
+            when W2 => LW.W2 := M;
+            when W3 => LW.W3 := M;
+         end case;
+      end Layer_Weight;
+
+      procedure Final_Norm (R : in out Reader) is
+      begin
+         Result.W.RMS_Final := Read_Vector (R, Result.Cfg.Dim);
+      end Final_Norm;
+
+      procedure Classifier (R : in out Reader) is
+      begin
+         Result.W.Classifier :=
+           Read_Matrix (R, Result.Cfg.Vocab_Size, Result.Cfg.Dim);
+      end Classifier;
+
+      procedure Read_All is new Read_Tensors
+        (Embedding, Layer_Norm, Layer_Weight, Final_Norm, Classifier);
+   begin
+      Open (R, Path, Result.Cfg);
+      Result.W.Layers := new Layer_Array (0 .. Result.Cfg.N_Layers - 1);
+      Read_All (R, Result.Cfg);
+      if Result.Cfg.Shared_Classifier then
+         Result.W.Classifier := Result.W.Token_Embedding;
+      end if;
+      Close (R);
+   exception
+      when others =>
+         Abandon (R);
          raise;
    end Load;
 

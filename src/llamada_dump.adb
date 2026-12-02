@@ -61,11 +61,12 @@ begin
          Llamada.Diagnostics.Print_Summary
            (Argument (2), CP,
             Ada.Real_Time.To_Duration (Ada.Real_Time.Clock - Start));
-      when Weights  => Llamada.Diagnostics.Dump_Weights (CP);
+      when Weights  => Llamada.Diagnostics.Dump_Weights (Argument (2), CP);
       when Math     => Llamada.Diagnostics.Dump_Math (CP);
       when Kernels  => Llamada.Diagnostics.Dump_Kernels (CP);
-      when Forward  => Llamada.Diagnostics.Dump_Forward (CP);
-      when Generate => Llamada.Diagnostics.Dump_Generate (CP);
+      when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
+      when Generate =>
+         Llamada.Diagnostics.Dump_Generate (Argument (2), CP.Cfg);
       when Sample   => Llamada.Diagnostics.Dump_Sample (CP);
       when Decode   => Llamada.Diagnostics.Dump_Decode (CP, Tokenizer_Path);
       when Encode   => Llamada.Diagnostics.Dump_Encode (CP, Tokenizer_Path);

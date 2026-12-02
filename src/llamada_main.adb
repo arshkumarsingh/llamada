@@ -11,12 +11,13 @@ with Interfaces.C_Streams;
 with System;
 
 with Llamada;
+with Llamada.Engine;
 with Llamada.Generation;
 with Llamada.Math;
 with Llamada.Model;
 with Llamada.Sampling;
+with Llamada.Shapes;
 with Llamada.Tokenizer;
-with Llamada.Transformer;
 
 --  run.c's main (), flags, defaults and validation included:
 --
@@ -187,11 +188,20 @@ begin
       Usage;
    end if;
 
+   --  The header first: its Config gives every dimension of the model a
+   --  type of its own (Llamada.Shapes), and the engine runs on those.
    declare
-      CP      : Llamada.Model.Checkpoint;
+      Path : constant String := To_String (Checkpoint_Path);
+      Cfg  : constant Llamada.Model.Config := Llamada.Model.Read_Config (Path);
+
+      package Shape is new Llamada.Shapes (Cfg);
+      package Engine is new Llamada.Engine (Shape);
+      package Gen is new Llamada.Generation (Engine);
+
+      W       : Engine.Weights;
+      St      : Engine.Run_State;
       Tok     : Llamada.Tokenizer.Tokenizer;
       Sampler : Llamada.Sampling.Sampler;
-      State   : Llamada.Transformer.Run_State;
 
       Started   : Boolean := False;
       Start     : Ada.Real_Time.Time;
@@ -208,14 +218,14 @@ begin
          end if;
       end Print_Piece;
    begin
-      Llamada.Model.Load (To_String (Checkpoint_Path), CP);
-      if Steps = 0 or else Steps > CP.Cfg.Seq_Len then
-         Steps := CP.Cfg.Seq_Len;
+      Engine.Load (Path, W);
+      if Steps = 0 or else Steps > Cfg.Seq_Len then
+         Steps := Cfg.Seq_Len;
       end if;
 
       begin
          Llamada.Tokenizer.Load
-           (Tok, To_String (Tokenizer_Path), CP.Cfg.Vocab_Size);
+           (Tok, To_String (Tokenizer_Path), Cfg.Vocab_Size);
       exception
          when Ada.IO_Exceptions.Name_Error =>
             raise Ada.IO_Exceptions.Name_Error with
@@ -223,8 +233,8 @@ begin
       end;
 
       Llamada.Sampling.Build
-        (Sampler, CP.Cfg.Vocab_Size, Temperature, Top_P, Seed);
-      Llamada.Transformer.Allocate (State, CP.Cfg);
+        (Sampler, Cfg.Vocab_Size, Temperature, Top_P, Seed);
+      Engine.Allocate (St);
       declare
          Text   : constant String := To_String (Prompt);
          Tokens : Llamada.Token_Array (1 .. Text'Length + 3);
@@ -235,8 +245,8 @@ begin
          Llamada.Tokenizer.Encode
            (Tok, Text, Add_BOS => True, Add_EOS => False,
             Tokens => Tokens, Count => Count);
-         Llamada.Generation.Generate
-           (CP, State, Sampler, Tokens (1 .. Count), Steps,
+         Gen.Generate
+           (W, St, Sampler, Tokens (1 .. Count), Steps,
             Print_Piece'Access, Positions);
       end;
       Write ((1 => ASCII.LF));

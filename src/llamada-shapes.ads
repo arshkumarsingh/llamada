@@ -23,6 +23,9 @@ package Llamada.Shapes is
    type Position is new Natural range 0 .. Cfg.Seq_Len - 1;
    --  run.c's att: one Seq_Len span of scores per query head.
    type Att_Index is new Natural range 0 .. Cfg.N_Heads * Cfg.Seq_Len - 1;
+   type Layer_Index is new Natural range 0 .. Cfg.N_Layers - 1;
+
+   Head_Size : constant Positive := Model.Head_Size (Cfg);
 
    --  Vectors.  The Arrays take any span (a head's slice); the Vectors are
    --  the full length.

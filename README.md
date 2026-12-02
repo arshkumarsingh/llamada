@@ -24,8 +24,10 @@ bytes as `run.c` for greedy and seeded runs, with or without a prompt
 "Things that bite"). Milestone 5 is under way: the kernels are generic
 over their index types, and `Llamada.Shapes` gives each dimension of a
 model its own index type, so a kernel call with the wrong shapes is a
-compile error (the `shapes` check). `Forward` still uses the untyped
-instances; moving it onto the typed shapes is next.
+compile error. `llamada` now runs on those types: it reads the header,
+instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
+`Forward`), and a wrong-shaped statement in `Forward` doesn't compile (the
+`shapes` check tries 13). Next: SPARK proofs for the kernels.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -36,10 +38,10 @@ achieved tok/s: ...
 
 ```text
 > .\scripts\check.ps1
-OK   weights  29 lines match run.c bit for bit
+OK   weights  42 lines match run.c bit for bit
 OK   math     2145 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
-OK   shapes   the control compiles; all 10 wrong calls are type errors on their own line
+OK   shapes   the engine compiles; all 13 wrong statements are type errors on their own line
 OK   forward  16256 lines match run.c bit for bit
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
@@ -86,7 +88,8 @@ loaded in   24 ms
    - [x] Kernels generic over index types; `Llamada.Shapes` with one index
      type per dimension, wrong-shaped calls rejected at compile time
      (typed instances bit-identical, both builds)
-   - [ ] The model and `Forward` on typed shapes
+   - [x] The model and `Forward` on typed shapes: `Llamada.Engine`, which
+     `llamada` and the `forward` and `generate` dumps run on (both builds)
    - [ ] SPARK proofs for the kernels
    - [ ] The speed experiment
 6. [ ] Training, measured against stories15M's validation loss of 1.072
@@ -136,17 +139,24 @@ loaded in   24 ms
   never does (BOS merging with the next token, a pair scoring exactly the
   starting best of -1e10, a would-be merge with EOS, an outright tie).
   `scripts/check.ps1` compares them line by line.
-- **At compile time.** The `shapes` piece compiles
-  `tests/shapes/shapes_control.adb`, one layer of `forward()` through the
-  typed kernels for a model whose every dimension is 16 long, which must
-  compile cleanly with the project's own switches. Then it swaps single
-  statements for wrong ones (Wq into the FFN buffer, Wk into a `Dim`
-  buffer, W1 as the down projection, Wq as the classifier, RoPE with Q
-  and K swapped, attention on K, SwiGLU on a `Dim` vector, FFN-sized
-  RMS norm weights, Q into the key cache, the FFN's hidden state into
-  the residual), each of which must fail with a type error on its own
-  line and nowhere else. With every length equal, no precondition could
-  reject them.
+- **At compile time.** The `shapes` piece compiles copies of the engine's
+  real source: `Forward` in `src/llamada-engine.adb`, and the generation
+  loop that calls it. Unchanged, they must compile cleanly with the
+  project's own switches. Then it swaps single statements for wrong ones
+  (Wq into the FFN buffer, Wk into a `Dim` buffer, W1 as the down
+  projection, Wq as the classifier, RoPE with Q and K swapped, attention
+  on K, SwiGLU on a `Dim` vector, FFN-sized RMS norm weights, Q into the
+  key cache, the FFN's hidden state into the residual, the embedding row
+  looked up by position, a cache row indexed by token, and `Forward`
+  called with token and position swapped), each of which must fail with
+  a type error on its own line and nowhere else. These are generic
+  bodies, compiled with no dimension known, so only the types can reject
+  them.
+- **Through the typed engine.** `forward` and `generate` run
+  `Llamada.Engine`, loaded by its own typed loader from the file, as
+  `llamada` runs. `weights` adds the typed loader's fingerprint for every
+  named tensor, since two fields of one type (`Wk` and `Wv`) could be
+  swapped without a compile error.
 - **End to end.** The `text` piece runs `run_c.exe` and `llamada.exe`
   themselves with 48 command lines (default steps, `-n 1`, `-n 40`; `-n
   0`, `-n 1000` and `-n -5`, which all mean `seq_len`; `-i ""`; `-t 0.0`
@@ -219,11 +229,14 @@ loaded in   24 ms
   release, as expected: `To_Real` without saturation, and softmax's
   `exp (x - max)` back inside the kernel, since in release an infinity
   behaves as in C. Only the development build's validity checks catch
-  those (both did, before the code moved). For `shapes`: a legal call
-  listed as wrong (that case failed), a broken control (everything
-  failed), and `KV_Index` made a subtype of `Dim_Index` (9 of 10 wrong
-  calls were still rejected, since the array types stay distinct; only
-  `Keys (P, J) := Q (J)`, which mixes element indices, compiled). For the
+  those (both did, before the code moved). For `shapes`: a legal
+  statement listed as wrong (that case failed), a broken engine
+  (everything failed), and `KV_Index` made a subtype of `Dim_Index` (12
+  of 13 were still rejected, since the array types stay distinct; only
+  `Keys (Pos, J) := Q (J)`, which mixes element indices, compiled). The
+  typed loader with `Wk` and `Wv` swapped compiled, and failed the two
+  `typed_wk`/`typed_wv` lines of `weights` and every line of `forward`.
+  For the
   generic kernels: `x * (1/sum)` in softmax failed 16,236 `kernels`
   lines, 4,053 of them typed ones.
 - **Text alone would not have caught those.** With keys cached unrotated,
@@ -283,14 +296,15 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | Path | What |
 | --- | --- |
 | `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix`, `Token_Array`, `BOS`, `EOS` |
-| `src/llamada-model.ad[sb]` | `Config`, per-layer `Weights`, `Load` |
+| `src/llamada-model.ad[sb]` | `Config`, `Read_Config`, the tensor sequence (`Read_Tensors`) both loaders share, the untyped `Load` |
 | `src/llamada-math.ad[sb]` | The one place math functions come from |
 | `src/llamada-generic_kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU`, generic over index types |
 | `src/llamada-kernels.ads` | The kernels over `Natural` (untyped `Vector`, `Matrix`) |
 | `src/llamada-shapes.ads` | One index type per dimension of a model, typed arrays, typed kernels |
-| `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
-| `src/llamada-sampling.ad[sb]` | Choosing the next token: `Argmax`, `run.c`'s random numbers (a `mod 2**64` type), `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
-| `src/llamada-generation.ad[sb]` | The generation loop, on token ids |
+| `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights` and their loader, `Run_State`, `Forward` |
+| `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
+| `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
+| `src/llamada-generation.ad[sb]` | The generation loop, on token ids, generic over an engine |
 | `src/llamada-tokenizer.ad[sb]` | `tokenizer.bin`, `Encode` (BPE), `Decode`, `safe_printf`'s filter |
 | `src/llamada-tokenizer-hand_built.ad[sb]` | Tokenizers from a hand-written vocabulary, for checks |
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
@@ -299,7 +313,6 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `scripts/` | C reference build and `check.ps1` |
-| `tests/shapes/` | The `shapes` check's control program |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
 
@@ -312,7 +325,9 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   own weights after the RoPE tables; positive means it reuses the token
   embedding. stories15M shares, so that path was checked with a synthetic
   checkpoint (header negated, a distinct classifier appended): every
-  piece, `forward` included, matched `run.c`.
+  piece, `forward` included, matched `run.c`; again for the typed engine
+  (`weights`, `kernels`, `forward` and `generate`, the typed loader
+  reporting `shared=0`).
 - **The file is tensor-major**: all layers' `wq`, then all layers' `wk`,
   and so on, not layer by layer.
 - **Windows has no `mmap`.** `run.c` builds with the repo's `win.c`. GCC
@@ -330,8 +345,8 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   wrong-shape `matmul` whose writes stay inside the output array (`Wq`'s
   288 rows into a 768-element buffer) raises nothing without contracts:
   it quietly produces wrong values. With the typed kernels of
-  `Llamada.Shapes` it is a compile error (`Matmul (Hb, Xb, Wq)` has no
-  matching `Matmul`), but `Forward` doesn't use them yet.
+  `Llamada.Shapes`, which `Forward` uses, it is a compile error
+  (`Matmul (Hb, Xb, Wq)` has no matching `Matmul`).
 - **Index types can have ranges set at run time.** `Llamada.Shapes` is a
   generic instantiated with a checkpoint's `Config` after its header is
   read, and declares `type Dim_Index is new Natural range 0 .. Cfg.Dim -
@@ -343,8 +358,10 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 - **Types can't tell same-shaped tensors apart.** `Wq` and `Wo` are both
   `Dim_Dim_Matrix`, `W1` and `W3` both `Hidden_Dim_Matrix`, `X` and `Xb`
   both `Dim_Vector`. The earlier mutation that swapped W1 and W3 would
-  still compile; only the `forward` dump catches it. And slices of one
-  type can differ in length, so the kernels keep their length
+  still compile; only the `forward` dump catches it. A loader that
+  stored `Wk` as `Wv` compiles too (the typed `weights` lines catch it).
+  `Pos` and `Head_Size` reach the kernels as plain integers. And slices
+  of one type can differ in length, so the kernels keep their length
   preconditions.
 - **`Real` is a derived type, not a subtype** of `IEEE_Float_32`. A
   subtype would leave `+` and `*` behind in package `Interfaces`,

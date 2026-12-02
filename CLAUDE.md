@@ -54,9 +54,13 @@ it, then stop for the user's review before starting the next.
   their `Natural` instances; `Llamada.Shapes` (one distinct index type per
   dimension, instantiated from a `Config`) holds the typed ones. A new
   kernel gets typed runs in the `kernels` dump that reach the last
-  position and head in a development build, and its wrong-shaped calls
-  go into `$shapeCases` in `check.ps1`, each one statement away from
-  `tests/shapes/shapes_control.adb`.
+  position and head in a development build. `Llamada.Engine` (generic
+  over a `Shapes` instance) is the typed model, run state and `Forward`
+  that `llamada` and the `forward`, `generate` and `weights` dumps use,
+  loaded through its own typed loader from the file; both loaders share
+  `Model.Read_Tensors`. Wrong-shaped statements go into `$shapeCases` in
+  `check.ps1`, each one statement away from the real `Forward` (or its
+  caller in `Generation`).
 - Code must pass Alire's development-profile style checks (lines up to 79
   columns, 3-space indent, `--  ` comments, no explicit `in` mode).
 - For token-for-token identity with `run.c`: same loop order, same

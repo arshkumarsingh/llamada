@@ -1,8 +1,8 @@
 package body Llamada.Generation is
 
    procedure Generate
-     (CP        : Llamada.Model.Checkpoint;
-      S         : in out Llamada.Transformer.Run_State;
+     (W         : E.Weights;
+      St        : in out E.Run_State;
       Sampler   : in out Llamada.Sampling.Sampler;
       Prompt    : Token_Array;
       Steps     : Positive;
@@ -14,13 +14,13 @@ package body Llamada.Generation is
       Pos   : Natural := 0;
    begin
       while Pos < Steps loop
-         Llamada.Transformer.Forward (CP, S, Token, Pos);
+         E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));
 
          if Pos < Prompt'Length - 1 then
             --  Still inside the prompt: force its next token.
             Next := Prompt (Prompt'First + Pos + 1);
          else
-            Next := Llamada.Sampling.Sample (Sampler, S.Logits.all);
+            Next := E.Sampling.Sample (Sampler, St.Logits.all);
          end if;
          Pos := Pos + 1;
 
