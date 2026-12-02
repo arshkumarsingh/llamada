@@ -13,10 +13,17 @@ Milestone 1 is done: the checkpoint loader reads `stories15M.bin` and is
 verified bit for bit against `run.c`'s own loader. Milestone 2 is done:
 the full forward pass produces the same logits as `run.c`'s `forward()`,
 bit for bit, at every position of a 256-token sequence, in development
-and release builds. Milestone 3 is under way: greedy generation matches
-`run.c` token for token, including where it stops. What remains is
-turning tokens into text and a `run.c`-style command line, so `llamada`
-can print the story itself.
+and release builds. Milestone 3 is done: `llamada -t 0` prints the same
+bytes as `run.c -t 0`, and exits the same way, over a set of command
+lines. Next is milestone 4: the BPE encoder (prompts) and sampling at
+temperatures above 0.
+
+```text
+> bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
+Once upon a time, there was a little girl named Lily. She loved to play
+outside in the sunshine. One day, she saw a big, red ball in the sky. ...
+achieved tok/s: ...
+```
 
 ```text
 > .\scripts\check.ps1
@@ -25,14 +32,18 @@ OK   math     2141 lines match run.c bit for bit
 OK   kernels  23310 lines match run.c bit for bit
 OK   forward  16256 lines match run.c bit for bit
 OK   generate 319 lines match run.c bit for bit
+OK   decode   32000 lines match run.c bit for bit
+OK   text     14 command lines give run.c's bytes and exit code
 ```
 
-The development build runs this in about two and a half minutes, almost
-all of it `forward` and `generate` (`-Og` with every check on); the
-release build in about 10 s.
+The release build runs this in under half a minute; the development
+build (`-Og`, every check on) takes several times longer. On this laptop
+the development build's `forward` dump has taken anywhere from about
+16 s to 60 s, from the same compiled objects; the cause isn't known, so
+single timings mean little.
 
 ```text
-> bin\llamada models\stories15M.bin
+> bin\llamada_dump info models\stories15M.bin
 checkpoint  models\stories15M.bin
 shape       dim 288, hidden 768, layers 6, heads 6 (kv 6), head size 48
 vocab       32000, context 256, classifier shared with token embedding
@@ -49,10 +60,10 @@ loaded in   24 ms
    - [x] Attention, SwiGLU (bit-identical, both builds, overflow included)
    - [x] The full `forward`: embedding, layers, KV cache, residuals, logits
      (bit-identical at all 256 positions, both builds)
-3. [ ] Greedy generation (`-t 0`), token for token identical to `run.c`
+3. [x] Greedy generation (`-t 0`), token for token identical to `run.c`
    - [x] The generation loop and greedy choice, on token ids (both builds)
-   - [ ] Decoding tokens to text, and `llamada <ckpt> -t 0` printing the
-     same bytes as `run_c.exe <ckpt> -t 0`
+   - [x] Decoding tokens to text, and `llamada <ckpt> -t 0` printing the
+     same bytes as `run_c.exe <ckpt> -t 0` (both builds)
 4. [ ] Tokenizer and top-p sampling; seeded (`-s`) output identical
 5. [ ] Typed-index rewrite and SPARK-proven kernels
 6. [ ] Training, measured against stories15M's validation loss of 1.072
@@ -64,8 +75,10 @@ loaded in   24 ms
   reorders float arithmetic).
 - **Piece by piece.** `tools/ref_dump.c` runs `run.c`'s own functions and
   `bin/llamada_dump` runs the Ada port, with the same subcommand per piece
-  (`weights`, `math`, `kernels`, `forward`, `generate`) and the same
-  output: exact bit patterns. `forward` runs a fixed 256-token sequence
+  (`weights`, `math`, `kernels`, `forward`, `generate`, `decode`) and the
+  same output: exact bit patterns. Each kernel is fed from the weights
+  rather than another kernel's output, so a failure names the kernel at
+  fault. `forward` runs a fixed 256-token sequence
   through `run.c`'s real `forward()` and prints, per position, the argmax
   and an order-sensitive hash of all 32,000 logits (every logit for
   positions 0, 1, 2 and 255). `generate` runs greedy generation; for an
@@ -73,10 +86,18 @@ loaded in   24 ms
   stand-in tokenizer whose "pieces" are the token ids, so it prints ids
   instead of text. Prompts given as ids use `generate()`'s loop lifted
   verbatim, since `encode()` would mangle the stand-in vocabulary.
-  `scripts/check.ps1` compares them line by line. Each kernel is fed from
-  the weights rather than another kernel's output, so a failure names the
-  kernel at fault. Each check was made to fail on purpose before it was
-  trusted: a transposed matrix for `weights`, `sqrt` nudged by one ULP for
+  `decode` runs `run.c`'s real `decode()` on all 32,000 tokens, after BOS
+  and not, with whether `safe_printf()` would print the result.
+  `scripts/check.ps1` compares them line by line.
+- **End to end.** The `text` piece runs `run_c.exe` and `llamada.exe`
+  themselves with 14 command lines (default steps, `-n 1`, `-n 40`; `-n
+  0`, `-n 1000` and `-n -5`, which all mean `seq_len`; `-i ""`; `-t 0.0`
+  with unused `-p` and `-s`; `-t abc`, `-t -1` and `-n 12abc` as atof and
+  atoi read them; a missing value, an unknown flag and an empty one) and
+  compares the bytes each writes to stdout, through `cmd` redirection
+  into files so PowerShell never re-encodes them, plus the exit codes.
+- **Every check was made to fail on purpose** before it was trusted: a
+  transposed matrix for `weights`, `sqrt` nudged by one ULP for
   `math`, and for `kernels` a regrouped multiply, a double accumulator,
   `x * (1/sum)` in place of `x / sum`, RoPE turning the wrong way,
   attention scaled by `1/sqrt` instead of divided by `sqrt`, query heads
@@ -90,7 +111,11 @@ loaded in   24 ms
   sampling it). Forcing one token too many didn't reach the comparison at
   all: Ada's index check stopped it, release build included. C has no
   such check; `generate()` would read an unset element of its prompt
-  buffer.
+  buffer. For `decode` and `text`: no space stripped after BOS (both
+  failed), Latin-1's idea of printable instead of C's (only `decode`
+  failed, on the 96 byte tokens `<0xA0>` to `<0xFF>`; the greedy story is
+  plain ASCII), and no clamp on a negative temperature (only the `-t -1`
+  case failed).
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -122,11 +147,19 @@ submodule pinned to the `run.c` that the port is checked against.
 ```powershell
 alr build                                   # Ada, -Og, contracts checked
 alr build --release                         # Ada, -O3, contracts off
-bin\llamada models\stories15M.bin           # summary
 .\scripts\build-ref.ps1                     # bin\run_c.exe, bin\ref_dump.exe
 .\scripts\check.ps1                         # every piece vs. run.c
-bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once upon a time"
+bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
+bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
+bin\llamada_dump info models\stories15M.bin # checkpoint summary
 ```
+
+`llamada` takes `run.c`'s flags with `run.c`'s defaults, so without
+`-t 0` it means temperature 1.0 and refuses (sampling is milestone 4), as
+it does a non-empty `-i` prompt and `-m chat`. `-p`, `-s` and `-y` are
+read and ignored, as `run.c` ignores them at temperature 0 and outside
+chat. Numbers go through C's own `atof` and `atoi`, so odd inputs parse
+as in `run.c` (`-t abc` is 0, `-n 12abc` is 12; both are `text` cases).
 
 ## Layout
 
@@ -139,9 +172,10 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
 | `src/llamada-transformer.ad[sb]` | `Run_State` (activations, KV cache) and `Forward` |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token (`Argmax` for now) |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids |
+| `src/llamada-tokenizer.ad[sb]` | `tokenizer.bin`, `Decode`, `safe_printf`'s filter |
+| `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
-| `src/llamada_main.adb` | Command-line driver (`bin/llamada`) |
-| `src/llamada_dump.adb` | Dump tool, one subcommand per piece (`bin/llamada_dump`) |
+| `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
 | `scripts/` | C reference build and `check.ps1` |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
@@ -215,8 +249,33 @@ bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -i "Once 
   the end-of-sequence token 2 (`</s>`) stops nothing. Greedy from an
   empty prompt, stories15M writes 221 tokens and then predicts BOS.
 - **`run.c` reports speed on stderr.** Its `generate()` prints
-  `achieved tok/s: …` to stderr, so it shows up when `check.ps1` runs the
-  `generate` piece; only stdout is compared.
+  `achieved tok/s: …` to stderr, and so does `llamada`; only stdout is
+  compared.
+- **Pieces are C strings.** `run.c`'s pieces end at the first NUL byte,
+  so `<0x00>` decodes to the empty string, not to a NUL. The `decode`
+  check found that on token 3; `Decode` now cuts at the first NUL too.
+- **"Printable" means the C locale.** `safe_printf()` uses `isprint` and
+  `isspace` as `run.c` never calls `setlocale`. Ada's
+  `Ada.Characters.Handling` counts bytes 16#A0# to 16#FF# as graphic
+  (Latin-1), so the port spells out C's rules instead.
+- **Output goes through C's stdout.** `llamada` writes with
+  `Interfaces.C_Streams.fwrite` to the stream `run.c`'s `printf` uses, so
+  Windows turns `\n` into `\r\n` the same way for both (checked: 4 `CRLF`
+  in the 817-byte story, byte-identical). `Ada.Text_IO` was avoided
+  because it adds its own processing, and the build's UTF-8 setting
+  (`-gnatW8`) may re-encode bytes above 127. No byte above 127 has gone
+  through `llamada`'s output yet: the greedy story is plain ASCII.
+- **Milestone 3 covers the empty prompt only.** That's the only prompt
+  `llamada` accepts until the encoder lands, so `run.c`'s real
+  `generate()` with a text prompt is still unchecked.
+- **Some command-line rules need the development build to be seen.**
+  The greedy story stops at position 222, so removing the clamp that
+  turns `-n 1000` into `seq_len` changes no output; in release it passes
+  every `text` case. In development builds `Generate`'s precondition
+  (`Steps <= Seq_Len`) fails instead, and the exit code gives it away.
+- **Scripts return their last program's exit code** unless they `exit`
+  explicitly. `check.ps1` once reported failure after all its checks
+  passed, because its last program was a deliberate usage error.
 
 ## Credits
 

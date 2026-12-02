@@ -14,9 +14,19 @@ it, then stop for the user's review before starting the next.
 - Build Ada with `alr build`; build the C side with
   `scripts/build-ref.ps1`. Never `-Ofast` or `-ffast-math` on either side.
   Run `scripts/check.ps1` under both `alr build` and `alr build --release`.
-  The `forward` and `generate` pieces take about a minute each in the
-  development build; for mutation runs, iterate with `--release` and
-  `-Piece <name>`, then do the final full check in development.
+  The development build is slow (`forward`, `generate` and `text` run
+  hundreds of positions with every check on); for mutation runs, iterate
+  with `--release` and `-Piece <name>`, then do the final full check in
+  development. Wall-clock time on this laptop has varied about 4x for the
+  same compiled code (cause unknown): confirm which build is in `bin/` by
+  contents, not by how long it takes (a development `llamada_dump.exe`
+  contains "failed precondition" strings, a release one none), and don't
+  quote single timings as speed results.
+- `llamada` mirrors `run.c`'s command line. Options `run.c` would act on
+  but the port can't yet must be refused with a message; options `run.c`
+  itself ignores in that situation (`-p`, `-s` at temperature 0, `-y`
+  outside chat) may be read and ignored. Add new behavior to the `text`
+  piece's command lines in `check.ps1`.
 - Prefer calling run.c's real functions over lifted copies. `generate`
   calls the real `generate()` through a stand-in tokenizer whose pieces
   are the token ids ("9038\n"); only prompts given as ids need the lifted

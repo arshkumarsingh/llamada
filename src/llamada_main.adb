@@ -1,39 +1,229 @@
 with Ada.Command_Line;
 with Ada.Exceptions;
 with Ada.IO_Exceptions;
+with Ada.Long_Float_Text_IO;
 with Ada.Real_Time;
+with Ada.Strings.Unbounded;
 with Ada.Text_IO;
+with Interfaces.C;
+with Interfaces.C_Streams;
 
-with Llamada.Diagnostics;
+with Llamada;
+with Llamada.Generation;
 with Llamada.Model;
+with Llamada.Tokenizer;
+with Llamada.Transformer;
 
---  For now: load a checkpoint and describe it.  The run.c-style interface
---  (-t, -s, -n, -i) arrives with generation in milestone 3.  Bit-exact
---  dumps for checking against run.c live in llamada_dump.
+--  run.c's main (), flags, defaults and validation included:
+--
+--    llamada <checkpoint> [-t temp] [-p topp] [-s seed] [-n steps]
+--            [-i prompt] [-z tokenizer] [-m mode] [-y system prompt]
+--
+--  For now only greedy generation (-t 0) from an empty prompt.  Sampling,
+--  prompts and chat arrive in milestone 4 and are refused until then.
 procedure Llamada_Main is
    use Ada.Command_Line;
+   use Ada.Strings.Unbounded;
    use Ada.Text_IO;
    use type Ada.Real_Time.Time;
+   use type Llamada.Real;
 
-   CP    : Llamada.Model.Checkpoint;
-   Start : Ada.Real_Time.Time;
+   package C renames Interfaces.C;
+   subtype Real is Llamada.Real;
+
+   --  run.c reads numbers with atof and atoi; calling the same functions
+   --  keeps every odd input ("-t .5", "-n 12abc", "-t x" = 0) identical.
+   function Atof (S : C.char_array) return C.double
+     with Import, Convention => C, External_Name => "atof";
+   function Atoi (S : C.char_array) return C.int
+     with Import, Convention => C, External_Name => "atoi";
+
+   Usage_Error : exception;
+   Not_Yet     : exception;
+
+   procedure Usage is
+   begin
+      Put_Line (Standard_Error, "Usage:   llamada <checkpoint> [options]");
+      Put_Line (Standard_Error, "Example: llamada model.bin -t 0 -n 256");
+      Put_Line (Standard_Error, "Options:");
+      Put_Line (Standard_Error,
+                "  -t <float>  temperature in [0,inf], default 1.0");
+      Put_Line (Standard_Error,
+                "  -p <float>  p value in top-p (nucleus) sampling in [0,1]"
+                & " default 0.9");
+      Put_Line (Standard_Error,
+                "  -s <int>    random seed, default time(NULL)");
+      Put_Line (Standard_Error,
+                "  -n <int>    number of steps to run for, default 256."
+                & " 0 = max_seq_len");
+      Put_Line (Standard_Error, "  -i <string> input prompt");
+      Put_Line (Standard_Error,
+                "  -z <string> optional path to custom tokenizer");
+      Put_Line (Standard_Error,
+                "  -m <string> mode: generate|chat, default: generate");
+      Put_Line (Standard_Error,
+                "  -y <string> (optional) system prompt in chat mode");
+      Put_Line (Standard_Error,
+                "For now: only -t 0 with an empty prompt, in generate mode.");
+      raise Usage_Error;
+   end Usage;
+
+   --  Bytes straight to C's stdout, the stream run.c's printf writes to,
+   --  so the C runtime's newline translation applies the same way.
+   --  (Ada.Text_IO adds its own processing, and the build's UTF-8 setting,
+   --  -gnatW8, may re-encode bytes above 127.)
+   procedure Write (Bytes : String) is
+      use Interfaces.C_Streams;
+      use type Interfaces.C_Streams.size_t;
+   begin
+      if Bytes'Length > 0
+        and then fwrite (Bytes'Address, 1, Bytes'Length, stdout)
+                 /= size_t (Bytes'Length)
+      then
+         raise Ada.IO_Exceptions.Device_Error with "writing stdout failed";
+      end if;
+      if fflush (stdout) /= 0 then
+         raise Ada.IO_Exceptions.Device_Error with "flushing stdout failed";
+      end if;
+   end Write;
+
+   --  run.c's defaults.
+   Checkpoint_Path : Unbounded_String;
+   Tokenizer_Path  : Unbounded_String := To_Unbounded_String ("tokenizer.bin");
+   Temperature     : Real := 1.0;
+   Steps           : Integer := 256;
+   Prompt          : Unbounded_String;
+   Mode            : Unbounded_String := To_Unbounded_String ("generate");
 begin
-   if Argument_Count /= 1 then
-      Put_Line (Standard_Error, "usage: llamada <checkpoint.bin>");
-      Set_Exit_Status (Failure);
-      return;
+   --  run.c's argument loop: flags come in pairs, "-x value".
+   if Argument_Count < 1 then
+      Usage;
+   end if;
+   Checkpoint_Path := To_Unbounded_String (Argument (1));
+   declare
+      I : Positive := 2;
+   begin
+      while I <= Argument_Count loop
+         if I + 1 > Argument_Count then
+            Usage;  --  must have arg after flag
+         end if;
+         declare
+            Flag  : constant String := Argument (I);
+            Value : constant String := Argument (I + 1);
+         begin
+            --  Length first: an empty argument has no first character to
+            --  test (run.c reads its terminating NUL instead).
+            if Flag'Length /= 2 or else Flag (Flag'First) /= '-' then
+               Usage;
+            end if;
+            case Flag (Flag'First + 1) is
+               when 't' => Temperature := Real (Atof (C.To_C (Value)));
+               when 'n' => Steps := Integer (Atoi (C.To_C (Value)));
+               when 'i' => Prompt := To_Unbounded_String (Value);
+               when 'z' => Tokenizer_Path := To_Unbounded_String (Value);
+               when 'm' => Mode := To_Unbounded_String (Value);
+               --  Top-p and the seed only matter when sampling, and the
+               --  system prompt only in chat mode: read, then unused.
+               when 'p' | 's' | 'y' => null;
+               when others => Usage;
+            end case;
+         end;
+         I := I + 2;
+      end loop;
+   end;
+
+   --  run.c's validation.
+   if Temperature < 0.0 then
+      Temperature := 0.0;
+   end if;
+   if Steps < 0 then
+      Steps := 0;
    end if;
 
-   Start := Ada.Real_Time.Clock;
-   Llamada.Model.Load (Argument (1), CP);
+   --  What this milestone cannot do yet.
+   if Mode /= "generate" then
+      if Mode = "chat" then
+         raise Not_Yet with "chat mode is not ported yet";
+      end if;
+      Put_Line (Standard_Error, "unknown mode: " & To_String (Mode));
+      Usage;
+   end if;
+   if Temperature /= 0.0 then
+      raise Not_Yet with
+        "sampling (temperature above 0) arrives in milestone 4; use -t 0";
+   end if;
+   if Length (Prompt) > 0 then
+      raise Not_Yet with
+        "prompts need the BPE encoder, which arrives in milestone 4";
+   end if;
 
-   Llamada.Diagnostics.Print_Summary
-     (Path         => Argument (1),
-      CP           => CP,
-      Load_Seconds =>
-        Ada.Real_Time.To_Duration (Ada.Real_Time.Clock - Start));
+   declare
+      CP    : Llamada.Model.Checkpoint;
+      Tok   : Llamada.Tokenizer.Tokenizer;
+      State : Llamada.Transformer.Run_State;
+
+      Started   : Boolean := False;
+      Start     : Ada.Real_Time.Time;
+      Positions : Natural;
+
+      procedure Print_Piece (Prev, Next : Natural) is
+      begin
+         Write (Llamada.Tokenizer.Printable
+                  (Llamada.Tokenizer.Decode (Tok, Prev, Next)));
+         --  Like run.c, time from the end of the first step on.
+         if not Started then
+            Start := Ada.Real_Time.Clock;
+            Started := True;
+         end if;
+      end Print_Piece;
+   begin
+      Llamada.Model.Load (To_String (Checkpoint_Path), CP);
+      if Steps = 0 or else Steps > CP.Cfg.Seq_Len then
+         Steps := CP.Cfg.Seq_Len;
+      end if;
+
+      begin
+         Llamada.Tokenizer.Load
+           (Tok, To_String (Tokenizer_Path), CP.Cfg.Vocab_Size);
+      exception
+         when Ada.IO_Exceptions.Name_Error =>
+            raise Ada.IO_Exceptions.Name_Error with
+              "couldn't load " & To_String (Tokenizer_Path);
+      end;
+
+      Llamada.Transformer.Allocate (State, CP.Cfg);
+      Llamada.Generation.Generate
+        (CP, State, (1 => Llamada.Generation.BOS), Steps,
+         Print_Piece'Access, Positions);
+      Write ((1 => ASCII.LF));
+
+      --  run.c's speed report, on stderr: steps after the first, per
+      --  second.
+      if Positions > 1 then
+         declare
+            Ms : constant Long_Float := Long_Float'Floor
+              (Long_Float (Ada.Real_Time.To_Duration
+                             (Ada.Real_Time.Clock - Start)) * 1000.0);
+         begin
+            Put (Standard_Error, "achieved tok/s: ");
+            if Ms = 0.0 then
+               Put (Standard_Error, "inf");
+            else
+               Ada.Long_Float_Text_IO.Put
+                 (Standard_Error, Long_Float (Positions - 1) / Ms * 1000.0,
+                  Fore => 1, Aft => 6, Exp => 0);
+            end if;
+            New_Line (Standard_Error);
+         end;
+      end if;
+   end;
 exception
-   when E : Llamada.Model.Format_Error | Ada.IO_Exceptions.Name_Error =>
+   when Usage_Error =>
+      Set_Exit_Status (Failure);
+   when E : Not_Yet
+          | Llamada.Model.Format_Error
+          | Llamada.Tokenizer.Format_Error
+          | Ada.IO_Exceptions.Name_Error =>
       Put_Line
         (Standard_Error, "llamada: " & Ada.Exceptions.Exception_Message (E));
       Set_Exit_Status (Failure);

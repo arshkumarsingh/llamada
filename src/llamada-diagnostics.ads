@@ -37,4 +37,9 @@ package Llamada.Diagnostics is
    --  an empty prompt and from prompts given as ids, plus argmax ties.
    procedure Dump_Generate (CP : Llamada.Model.Checkpoint);
 
+   --  Piece "decode": for every token id, the bytes Decode gives after a
+   --  non-BOS token and after BOS, each with whether Printable keeps it.
+   procedure Dump_Decode
+     (CP : Llamada.Model.Checkpoint; Tokenizer_Path : String);
+
 end Llamada.Diagnostics;

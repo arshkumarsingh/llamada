@@ -7,6 +7,7 @@ with Llamada.Generation;
 with Llamada.Kernels;
 with Llamada.Math;
 with Llamada.Sampling;
+with Llamada.Tokenizer;
 with Llamada.Transformer;
 
 package body Llamada.Diagnostics is
@@ -692,5 +693,44 @@ package body Llamada.Diagnostics is
          & Img (Argmax (Vector'(-1.0, -2.0, -1.0))) & " "
          & Img (Argmax (Vector'(1 => 5.0))));
    end Dump_Generate;
+
+   procedure Dump_Decode
+     (CP : Llamada.Model.Checkpoint; Tokenizer_Path : String)
+   is
+      use Llamada.Tokenizer;
+
+      T : Llamada.Tokenizer.Tokenizer;
+
+      --  The bytes as two hex digits each, "-" for none.
+      function Hex_Bytes (S : String) return String is
+         Result : String (1 .. 2 * S'Length);
+      begin
+         if S'Length = 0 then
+            return "-";
+         end if;
+         for K in S'Range loop
+            declare
+               Two : constant String :=
+                 Hex (Unsigned_32 (Character'Pos (S (K))));
+               J   : constant Positive := 2 * (K - S'First) + 1;
+            begin
+               Result (J .. J + 1) := Two (7 .. 8);
+            end;
+         end loop;
+         return Result;
+      end Hex_Bytes;
+
+      function Field (Piece : String) return String is
+        (" " & Hex_Bytes (Piece)
+         & (if Printable (Piece)'Length > 0 then " 1" else " 0"));
+   begin
+      Load (T, Tokenizer_Path, CP.Cfg.Vocab_Size);
+      for Id in 0 .. CP.Cfg.Vocab_Size - 1 loop
+         Put_Line
+           (Img (Id)
+            & Field (Decode (T, 0, Id))
+            & Field (Decode (T, Llamada.Generation.BOS, Id)));
+      end loop;
+   end Dump_Decode;
 
 end Llamada.Diagnostics;

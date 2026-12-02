@@ -610,20 +610,66 @@ static void dump_generate(Transformer *t) {
     free_tokenizer(&tokenizer);
 }
 
+/* ----------------------------------------------------------------- decode */
+
+static const char *tokenizer_path = "tokenizer.bin";  /* run.c's default */
+
+/* the bytes as two hex digits each, "-" for none (C strings end at NUL) */
+static void hex_bytes(const char *s) {
+    if (!*s) { printf(" -"); return; }
+    printf(" ");
+    for (const unsigned char *c = (const unsigned char *)s; *c; c++) printf("%02X", *c);
+}
+
+/* safe_printf()'s test (run.c lines 431-443), lifted: 1 if it prints the
+ * piece, 0 if it skips it. The test itself is unchanged. */
+static int safe_prints(char *piece) {
+    // piece might be a raw byte token, and we only want to print printable chars or whitespace
+    // because some of the other bytes can be various control codes, backspace, etc.
+    if (piece == NULL) { return 0; }
+    if (piece[0] == '\0') { return 0; }
+    if (piece[1] == '\0') {
+        unsigned char byte_val = piece[0];
+        if (!(isprint(byte_val) || isspace(byte_val))) {
+            return 0; // bad byte, don't print it
+        }
+    }
+    return 1;
+}
+
+/* run.c's real decode() for every token id, after a non-BOS token and
+ * after BOS */
+static void dump_decode(Transformer *t) {
+    Tokenizer tok;
+    build_tokenizer(&tok, (char *)tokenizer_path, t->config.vocab_size);
+    for (int id = 0; id < t->config.vocab_size; id++) {
+        char *a = decode(&tok, 0, id);
+        char *b = decode(&tok, 1, id);
+        printf("%d", id);
+        hex_bytes(a); printf(" %d", safe_prints(a));
+        hex_bytes(b); printf(" %d", safe_prints(b));
+        printf("\n");
+    }
+    free_tokenizer(&tok);
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate> <checkpoint.bin>\n";
-    if (argc != 3) {
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate|decode>"
+                        " <checkpoint.bin> [tokenizer.bin]\n";
+    if (argc != 3 && argc != 4) {
         fprintf(stderr, "%s", usage);
         return 1;
     }
+    if (argc == 4) tokenizer_path = argv[3];
     void (*dump)(Transformer *) =
         strcmp(argv[1], "weights") == 0 ? dump_weights :
         strcmp(argv[1], "math") == 0    ? dump_math :
         strcmp(argv[1], "kernels") == 0 ? dump_kernels :
         strcmp(argv[1], "forward") == 0 ? dump_forward :
-        strcmp(argv[1], "generate") == 0 ? dump_generate : NULL;
+        strcmp(argv[1], "generate") == 0 ? dump_generate :
+        strcmp(argv[1], "decode") == 0 ? dump_decode : NULL;
     if (!dump) {
         fprintf(stderr, "%s", usage);
         return 1;
