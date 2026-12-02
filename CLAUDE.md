@@ -80,7 +80,17 @@ it, then stop for the user's review before starting the next.
   loaded through its own typed loader from the file; both loaders share
   `Model.Read_Tensors`. Wrong-shaped statements go into `$shapeCases` in
   `check.ps1`, each one statement away from the real `Forward` (or its
-  caller in `Generation`).
+  caller in `Generation`, or `Llamada.Training`'s `Forward`).
+- Training (milestone 6) starts from the released stories15M, the user's
+  choice. `ref/llama2.c` has no training code, so what `run.c` computes
+  stays bit for bit (`Llamada.Training.Forward` against a copy of
+  `forward()` lifted with recording calls, which must give the real
+  logits), and what it doesn't (loss, gradients, the optimizer) is
+  checked against llama2.c's `model.py` within a stated tolerance and
+  against float64 finite differences, also the user's choice. Ask before
+  installing torch, numpy or sentencepiece, or downloading TinyStories.
+  GPU code is checked against the CPU path within a tolerance, never
+  instead of it.
 - Code must pass Alire's development-profile style checks (lines up to 79
   columns, 3-space indent, `--  ` comments, no explicit `in` mode).
 - For token-for-token identity with `run.c`: same loop order, same

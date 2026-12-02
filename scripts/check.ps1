@@ -14,10 +14,10 @@
 #
 # The "shapes" piece checks the compiler instead of run.c: the typed
 # engine must reject wrong-shaped statements. It compiles copies of the
-# engine's real source (Forward, and its caller in Generation), which must
-# compile cleanly, then with one statement swapped for a wrong one, each of
-# which must fail with a type error on that line and nowhere else. Needs
-# alr on the PATH.
+# engine's real source (Forward, its caller in Generation, and Training's
+# Forward), which must compile cleanly, then with one statement swapped
+# for a wrong one, each of which must fail with a type error on that line
+# and nowhere else. Needs alr on the PATH.
 #
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
@@ -34,7 +34,8 @@
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
-                 'forward', 'generate', 'sample', 'decode', 'encode', 'text')]
+                 'forward', 'sequence', 'generate', 'sample', 'decode',
+                 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -45,7 +46,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
-       'generate', 'sample', 'decode', 'encode', 'text'
+       'sequence', 'generate', 'sample', 'decode', 'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -157,8 +158,9 @@ function Test-Text {
 }
 
 # Wrong statements for the "shapes" piece, each swapped into a copy of the
-# engine's real source: Forward in src/llamada-engine.adb, and its caller in
-# src/llamada-generation.adb. Both are generic bodies, compiled with no
+# engine's real source: Forward in src/llamada-engine.adb, its caller in
+# src/llamada-generation.adb, and the sequence Forward in
+# src/llamada-training.adb. All are generic bodies, compiled with no
 # dimension known, so only the index types can reject these.
 $shapeCases = @(
     @('engine', 'Wq into the FFN buffer', 'Matmul (Q, Xb, LW.Wq.all);', 'Matmul (Hb, Xb, LW.Wq.all);'),
@@ -173,9 +175,14 @@ $shapeCases = @(
     @('engine', 'FFN hidden state into the residual', 'X (J) := X (J) + Xb (J);', 'X (J) := X (J) + Hb (J);'),
     @('engine', 'embedding row by position', 'X (J) := W.Token_Embedding (Token, J);', 'X (J) := W.Token_Embedding (Pos, J);'),
     @('engine', 'cache row by token', 'Values (Pos, J) := V (J);', 'Values (Token, J) := V (J);'),
-    @('generation', 'Forward with token and position swapped', 'E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));', 'E.Forward (W, St, E.S.Position (Pos), E.S.Vocab_Index (Token));')
+    @('generation', 'Forward with token and position swapped', 'E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));', 'E.Forward (W, St, E.S.Position (Pos), E.S.Vocab_Index (Token));'),
+    @('training', 'stored gate from W2', 'Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W1.all);', 'Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W2.all);'),
+    @('training', 'FFN norm over hidden rows', 'RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);', 'RMS_Norm (LA.Xb_FFN (T), LA.Hb2 (T), LW.RMS_FFN.all);'),
+    @('training', 'a query row into the key cache', 'Keys (T, J) := K (J);', 'Keys (T, J) := LA.Q (T) (J);'),
+    @('training', 'logits from logits rows', 'Matmul (A.Logits (T), A.X_Norm (T), W.Classifier.all);', 'Matmul (A.Logits (T), A.Logits (T), W.Classifier.all);')
 )
-$shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb' }
+$shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb'
+                   training = 'llamada-training.adb' }
 
 # Compile out\shapes\<File> (semantic check only) with the project's own
 # switches; return the exit code and the compiler's lines.

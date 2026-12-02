@@ -35,7 +35,13 @@ justified rather than proved. And the speed experiment: Ada's run-time
 checks cost about a third of the speed (the release build runs at 0.64
 of `run.c`'s), nearly all of it in the kernels, and with the checks of
 the proved kernels suppressed, the rest kept, `llamada` runs as fast as
-`run.c` (see "Speed"). Next: training.
+`run.c` (see "Speed").
+
+Milestone 6, training, has started, from the released stories15M rather
+than from scratch (see "Milestones" for why): `Llamada.Training` runs a
+whole sequence through the model layer by layer, keeping every activation
+the backward pass will need, and gives `run.c`'s logits bit for bit (the
+`sequence` check). Next: the loss.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -49,9 +55,10 @@ achieved tok/s: ...
 OK   weights  42 lines match run.c bit for bit
 OK   math     2213 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
-OK   shapes   the engine compiles; all 13 wrong statements are type errors on their own line
+OK   shapes   the engine compiles; all 17 wrong statements are type errors on their own line
 OK   prove    726 checks: 634 proved, 92 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
+OK   sequence 32443 lines match run.c bit for bit
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -103,7 +110,18 @@ loaded in   24 ms
      overflow justified
    - [x] The speed experiment: with checks, 0.64x of `run.c`'s speed;
      with the proved kernels' checks suppressed, the same speed as `run.c`
-6. [ ] Training, measured against stories15M's validation loss of 1.072
+6. [ ] Training, measured against stories15M's validation loss of 1.072.
+   It starts from the released checkpoint: `train.py`'s defaults (128 ×
+   256 × 4 tokens a step for 100,000 steps, about 13 billion tokens) would
+   take about nine years on one CPU thread at today's speed. `ref/llama2.c`
+   has no C training code, so what `run.c` computes stays bit for bit, and
+   the rest (loss, gradients, the optimizer) is checked against llama2.c's
+   own `model.py` (PyTorch) within a stated tolerance, and against
+   finite differences. The laptop's GPU (an RTX 4080 Laptop) comes in for
+   the long runs, checked against the CPU path.
+   - [x] Forward over a whole sequence, keeping every activation
+     (bit-identical to `run.c`, both builds)
+   - [ ] The loss, the backward pass, AdamW; then the GPU
 
 ## How it is checked
 
@@ -112,8 +130,9 @@ loaded in   24 ms
   reorders float arithmetic).
 - **Piece by piece.** `tools/ref_dump.c` runs `run.c`'s own functions and
   `bin/llamada_dump` runs the Ada port, with the same subcommand per piece
-  (`weights`, `math`, `kernels`, `forward`, `generate`, `sample`,
-  `decode`, `encode`) and the same output: exact bit patterns. Each kernel is fed from the weights
+  (`weights`, `math`, `kernels`, `forward`, `sequence`, `generate`,
+  `sample`, `decode`, `encode`) and the same output: exact bit patterns.
+  Each kernel is fed from the weights
   rather than another kernel's output, so a failure names the kernel at
   fault. `kernels` also runs every kernel through `Llamada.Shapes`'
   typed instances, for this checkpoint and for a grouped-query shape of
@@ -121,8 +140,16 @@ loaded in   24 ms
   check on in development builds. `forward` runs a fixed 256-token sequence
   through `run.c`'s real `forward()` and prints, per position, the argmax
   and an order-sensitive hash of all 32,000 logits (every logit for
-  positions 0, 1, 2 and 255). `generate` runs greedy and seeded sampled
-  generation; for an empty prompt the C side calls `run.c`'s real
+  positions 0, 1, 2 and 255). `sequence` runs `Llamada.Training`'s
+  forward pass over that sequence, then a 37-token one through the same
+  storage; for each, it hashes every activation kept, per layer in the
+  order they are computed (the attention weights only at positions 0 .. T
+  of each head), then prints `forward`'s lines for the logits. `run.c`
+  keeps none of these, so `ref_dump.c` lifts `forward()` with a call
+  after each step that records it, and stops unless the lifted copy's
+  logits equal the real `forward()`'s at every position. `generate` runs
+  greedy and seeded sampled generation; for an empty prompt the C side
+  calls `run.c`'s real
   `generate()`, with a stand-in tokenizer whose "pieces" are the token
   ids, so it prints ids instead of text. Prompts given as ids use
   `generate()`'s loop lifted verbatim, since `encode()` would mangle the
@@ -159,7 +186,10 @@ loaded in   24 ms
   on K, SwiGLU on a `Dim` vector, FFN-sized RMS norm weights, Q into the
   key cache, the FFN's hidden state into the residual, the embedding row
   looked up by position, a cache row indexed by token, and `Forward`
-  called with token and position swapped), each of which must fail with
+  called with token and position swapped), and four in the training
+  forward pass (`W2` as the gate, the FFN norm over hidden rows, a query
+  row into the key cache, logits rows as the classifier's input), each
+  of which must fail with
   a type error on its own line and nowhere else. These are generic
   bodies, compiled with no dimension known, so only the types can reject
   them.
@@ -272,7 +302,13 @@ loaded in   24 ms
   alike), and SwiGLU's justification removed (6 unproved, and 86
   justified against the pinned 92). `Rope_Angle` as `pos / pow (...)`
   instead of `pos * (1 / pow (...))` failed 48 of the 68 `rope_angle`
-  lines of `math`, each by an ulp or so.
+  lines of `math`, each by an ulp or so. For `sequence`: the gate kept
+  after SwiGLU instead of before failed exactly the 12 `hb` lines (6
+  layers, 2 sequences) with every logit still matching, which only the
+  hashes can see; RoPE one position off failed from the first `q` line;
+  the final norm read from the last layer's mid stream failed from
+  `x_norm` on, with every layer's lines intact; and the lifted C copy with
+  the wrong norm weights stopped `ref_dump` at position 0.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -426,6 +462,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-shapes.ads` | One index type per dimension of a model, typed arrays, typed kernels |
 | `src/llamada-kernel_proofs.ad[sb]` | Never called: instantiates `Shapes` for any valid `Config`, so GNATprove proves the typed kernels |
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights` and their loader, `Run_State`, `Forward` |
+| `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`) |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids, generic over an engine |
@@ -653,6 +690,12 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   their own, they are easy again. Inline assertions instead made the
   goals so large that other checks flipped between proved and unproved
   from one edit to the next.
+- **A row of a matrix isn't an array in Ada.** The engine's `Forward`
+  copies k and v into the cache's rows for that reason. `Llamada.Training`
+  keeps its activations as arrays of rows instead (`array (Position range
+  <>) of Dim_Vector`), so a kernel takes `LA.Q (T)` directly, by
+  reference. Types don't tell its six `Dim_Vector` rows apart, or its
+  three `Hidden_Vector` rows; the `sequence` hashes do.
 - **A nested subprogram doesn't see its parent's precondition.**
   `Matmul`'s inner `Dot` restates the part it needs (`X'Length =
   W'Length (2)`).

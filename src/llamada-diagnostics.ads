@@ -35,6 +35,14 @@ package Llamada.Diagnostics is
    --  from Path, whose header is C.
    procedure Dump_Forward (Path : String; C : Llamada.Model.Config);
 
+   --  Piece "sequence": Llamada.Training's forward pass over whole
+   --  sequences: the "forward" piece's sequence, then a shorter one through
+   --  the same activations.  Per sequence, a hash of every activation it
+   --  keeps, per layer in the order they are computed (attention weights
+   --  only at positions 0 .. T, per head), then the "forward" piece's lines
+   --  for the logits.  Loaded from Path, whose header is C.
+   procedure Dump_Sequence (Path : String; C : Llamada.Model.Config);
+
    --  Piece "generate": greedy and seeded sampled generation at the level
    --  of token ids, from an empty prompt and from prompts given as ids,
    --  plus argmax ties.  Through the typed engine, loaded from Path, whose

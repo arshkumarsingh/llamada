@@ -616,6 +616,245 @@ static void dump_forward(Transformer *t) {
     }
 }
 
+/* --------------------------------------------------------------- sequence */
+
+/* What Llamada.Training keeps of each layer at every position, in the
+ * order forward() computes it */
+enum { ACT_X, ACT_XB_ATT, ACT_Q, ACT_K, ACT_V, ACT_ATT, ACT_XB_OUT,
+       ACT_X_MID, ACT_XB_FFN, ACT_HB, ACT_HB2, ACT_H, N_ACTS };
+static const char *act_names[N_ACTS] = {
+    "x", "xb_att", "q", "k", "v", "att", "xb_out", "x_mid", "xb_ffn",
+    "hb", "hb2", "h"};
+#define MAX_LAYERS 64
+/* fnv() continued over each activation's rows, position by position */
+static uint64_t act_hash[MAX_LAYERS][N_ACTS], x_out_hash, x_norm_hash;
+
+static void fnv_add(uint64_t *h, const float *v, int n) {
+    for (int i = 0; i < n; i++) {
+        *h ^= bits(v[i]);
+        *h *= 0x100000001B3ULL;
+    }
+}
+
+static void rec(unsigned long long l, int what, const float *v, int n) {
+    fnv_add(&act_hash[l][what], v, n);
+}
+
+/* run.c's forward() (lines 231-362), lifted verbatim except for the
+ * plumbing: the RunState is a parameter, and rec() records each
+ * activation Llamada.Training keeps (attention weights per head, 0 .. pos).
+ * dump_sequence checks its logits against the real forward()'s. */
+static float* forward_recorded(Transformer* transformer, RunState* s, int token, int pos) {
+
+    // a few convenience variables
+    Config* p = &transformer->config;
+    TransformerWeights* w = &transformer->weights;
+    float *x = s->x;
+    int dim = p->dim;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int kv_mul = p->n_heads / p->n_kv_heads; // integer multiplier of the kv sharing in multiquery
+    int hidden_dim =  p->hidden_dim;
+    int head_size = dim / p->n_heads;
+
+    // copy the token embedding into x
+    float* content_row = w->token_embedding_table + token * dim;
+    memcpy(x, content_row, dim*sizeof(*x));
+
+    // forward all the layers
+    for(unsigned long long l = 0; l < p->n_layers; l++) {
+        rec(l, ACT_X, x, dim);
+
+        // attention rmsnorm
+        rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);
+        rec(l, ACT_XB_ATT, s->xb, dim);
+
+        // key and value point to the kv cache
+        int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
+        s->k = s->key_cache + loff + pos * kv_dim;
+        s->v = s->value_cache + loff + pos * kv_dim;
+
+        // qkv matmuls for this position
+        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
+        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
+        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
+
+        // RoPE relative positional encoding: complex-valued rotate q and k in each head
+        for (int i = 0; i < dim; i+=2) {
+            int head_dim = i % head_size;
+            float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
+            float val = pos * freq;
+            float fcr = cosf(val);
+            float fci = sinf(val);
+            int rotn = i < kv_dim ? 2 : 1; // how many vectors? 2 = q & k, 1 = q only
+            for (int v = 0; v < rotn; v++) {
+                float* vec = v == 0 ? s->q : s->k; // the vector to rotate (query or key)
+                float v0 = vec[i];
+                float v1 = vec[i+1];
+                vec[i]   = v0 * fcr - v1 * fci;
+                vec[i+1] = v0 * fci + v1 * fcr;
+            }
+        }
+        rec(l, ACT_Q, s->q, dim);
+        rec(l, ACT_K, s->k, kv_dim);
+        rec(l, ACT_V, s->v, kv_dim);
+
+        // multihead attention. iterate over all heads
+        int h;
+        #pragma omp parallel for private(h)
+        for (h = 0; h < p->n_heads; h++) {
+            // get the query vector for this head
+            float* q = s->q + h * head_size;
+            // attention scores for this head
+            float* att = s->att + h * p->seq_len;
+            // iterate over all timesteps, including the current one
+            for (int t = 0; t <= pos; t++) {
+                // get the key vector for this head and at this timestep
+                float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+                // calculate the attention score as the dot product of q and k
+                float score = 0.0f;
+                for (int i = 0; i < head_size; i++) {
+                    score += q[i] * k[i];
+                }
+                score /= sqrtf(head_size);
+                // save the score to the attention buffer
+                att[t] = score;
+            }
+
+            // softmax the scores to get attention weights, from 0..pos inclusively
+            softmax(att, pos + 1);
+
+            // weighted sum of the values, store back into xb
+            float* xb = s->xb + h * head_size;
+            memset(xb, 0, head_size * sizeof(float));
+            for (int t = 0; t <= pos; t++) {
+                // get the value vector for this head and at this timestep
+                float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+                // get the attention weight for this timestep
+                float a = att[t];
+                // accumulate the weighted value into xb
+                for (int i = 0; i < head_size; i++) {
+                    xb[i] += a * v[i];
+                }
+            }
+        }
+        for (h = 0; h < p->n_heads; h++) rec(l, ACT_ATT, s->att + h * p->seq_len, pos + 1);
+        rec(l, ACT_XB_OUT, s->xb, dim);
+
+        // final matmul to get the output of the attention
+        matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
+
+        // residual connection back into x
+        for (int i = 0; i < dim; i++) {
+            x[i] += s->xb2[i];
+        }
+        rec(l, ACT_X_MID, x, dim);
+
+        // ffn rmsnorm
+        rmsnorm(s->xb, x, w->rms_ffn_weight + l*dim, dim);
+        rec(l, ACT_XB_FFN, s->xb, dim);
+
+        // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
+        // first calculate self.w1(x) and self.w3(x)
+        matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
+        matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
+        rec(l, ACT_HB, s->hb, hidden_dim);
+        rec(l, ACT_HB2, s->hb2, hidden_dim);
+
+        // SwiGLU non-linearity
+        for (int i = 0; i < hidden_dim; i++) {
+            float val = s->hb[i];
+            // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
+            val *= (1.0f / (1.0f + expf(-val)));
+            // elementwise multiply with w3(x)
+            val *= s->hb2[i];
+            s->hb[i] = val;
+        }
+        rec(l, ACT_H, s->hb, hidden_dim);
+
+        // final matmul to get the output of the ffn
+        matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
+
+        // residual connection
+        for (int i = 0; i < dim; i++) {
+            x[i] += s->xb[i];
+        }
+    }
+    fnv_add(&x_out_hash, x, dim);
+
+    // final rmsnorm
+    rmsnorm(x, x, w->rms_final_weight, dim);
+    fnv_add(&x_norm_hash, x, dim);
+
+    // classifier into logits
+    matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    return s->logits;
+}
+
+/* Sequence seq: length tokens, (pos * mul + 1) % vocab_size at position
+ * pos, through the lifted copy (on rs) and the real forward() (on the
+ * Transformer's own state), which must agree on every logit. Prints the
+ * activation hashes, then the "forward" piece's lines for the logits. */
+static void run_sequence(Transformer *t, RunState *rs, int seq, int length, int mul) {
+    Config *p = &t->config;
+    int n = p->vocab_size;
+    int *tokens = malloc(length * sizeof(int));
+    int *argmax = malloc(length * sizeof(int));
+    uint64_t *hash = malloc(length * sizeof(uint64_t));
+    float *shown = malloc(4 * (size_t)n * sizeof(float)); /* p0, p1, p2, last */
+    for (int l = 0; l < p->n_layers; l++)
+        for (int a = 0; a < N_ACTS; a++) act_hash[l][a] = 0xCBF29CE484222325ULL;
+    x_out_hash = x_norm_hash = 0xCBF29CE484222325ULL;
+
+    for (int pos = 0; pos < length; pos++) {
+        int token = (pos * mul + 1) % n;
+        float *lifted = forward_recorded(t, rs, token, pos);
+        float *logits = forward(t, token, pos);
+        if (memcmp(lifted, logits, n * sizeof(float)) != 0) {
+            fprintf(stderr, "ref_dump: the lifted forward() differs from run.c's"
+                    " (sequence %d, position %d)\n", seq, pos);
+            exit(1);
+        }
+        tokens[pos] = token;
+        argmax[pos] = sample_argmax(logits, n);
+        hash[pos] = fnv(logits, n);
+        if (pos <= 2) memcpy(shown + (size_t)pos * n, logits, n * sizeof(float));
+        if (pos == length - 1) memcpy(shown + 3 * (size_t)n, logits, n * sizeof(float));
+    }
+
+    printf("seq %d length %d\n", seq, length);
+    for (int l = 0; l < p->n_layers; l++)
+        for (int a = 0; a < N_ACTS; a++)
+            printf("act %d layer %d %s fnv %016" PRIX64 "\n", seq, l, act_names[a],
+                   act_hash[l][a]);
+    printf("act %d final x_out fnv %016" PRIX64 "\n", seq, x_out_hash);
+    printf("act %d final x_norm fnv %016" PRIX64 "\n", seq, x_norm_hash);
+    for (int pos = 0; pos < length; pos++) {
+        printf("pos %d token %d argmax %d fnv %016" PRIX64 "\n", pos, tokens[pos],
+               argmax[pos], hash[pos]);
+        if (pos <= 2 || pos == length - 1) {
+            char what[32];
+            snprintf(what, sizeof what, "logits.p%d", pos);
+            vec(what, shown + (size_t)(pos == length - 1 ? 3 : pos) * n, n);
+        }
+    }
+    free(tokens); free(argmax); free(hash); free(shown);
+}
+
+/* the "forward" piece's sequence, then a shorter one through the same
+ * state */
+static void dump_sequence(Transformer *t) {
+    Config *p = &t->config;
+    if (p->n_layers > MAX_LAYERS) {
+        fprintf(stderr, "ref_dump: more than %d layers\n", MAX_LAYERS);
+        exit(1);
+    }
+    RunState rs;
+    malloc_run_state(&rs, p);
+    run_sequence(t, &rs, 1, p->seq_len, 7919);
+    run_sequence(t, &rs, 2, p->seq_len < 37 ? p->seq_len : 37, 104729);
+    free_run_state(&rs);
+}
+
 /* --------------------------------------------------------------- generate */
 
 /* A stand-in for tokenizer.bin whose pieces are the token ids followed by
@@ -1070,7 +1309,7 @@ static void dump_encode(Transformer *t) {
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward|generate|sample|decode|encode>"
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward|sequence|generate|sample|decode|encode>"
                         " <checkpoint.bin> [tokenizer.bin]\n";
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "%s", usage);
@@ -1082,6 +1321,7 @@ int main(int argc, char *argv[]) {
         strcmp(argv[1], "math") == 0    ? dump_math :
         strcmp(argv[1], "kernels") == 0 ? dump_kernels :
         strcmp(argv[1], "forward") == 0 ? dump_forward :
+        strcmp(argv[1], "sequence") == 0 ? dump_sequence :
         strcmp(argv[1], "generate") == 0 ? dump_generate :
         strcmp(argv[1], "sample") == 0 ? dump_sample :
         strcmp(argv[1], "decode") == 0 ? dump_decode :

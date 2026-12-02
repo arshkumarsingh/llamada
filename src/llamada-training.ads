@@ -1,0 +1,83 @@
+with Llamada.Engine;
+
+--  Training on one model's typed engine.  So far, the forward pass over a
+--  whole sequence that keeps every activation the backward pass will need.
+--
+--  Forward computes, for each position, what Engine.Forward (run.c's
+--  forward ()) computes for that position's token, with the same
+--  operations in the same order, but layer by layer over the whole
+--  sequence rather than position by position: position T of a layer needs
+--  only that layer's keys and values at positions 0 .. T, which are
+--  computed by then.  scripts/check.ps1, piece "sequence", compares the
+--  logits with run.c's forward () and every stored activation with a copy
+--  of it that records them.
+generic
+   with package E is new Llamada.Engine (<>);
+package Llamada.Training is
+
+   use E.S;
+   use type E.Layer_Array_Ref;
+
+   --  Tokens (T) goes in at position T.
+   type Token_Sequence is array (Position range <>) of Vocab_Index;
+
+   --  One row per position.
+   type Dim_Rows is array (Position range <>) of Dim_Vector;
+   type Hidden_Rows is array (Position range <>) of Hidden_Vector;
+   type Att_Rows is array (Position range <>) of Att_Vector;
+   type Vocab_Rows is array (Position range <>) of Vocab_Vector;
+
+   type Dim_Rows_Ref is access Dim_Rows;
+   type Hidden_Rows_Ref is access Hidden_Rows;
+   type Att_Rows_Ref is access Att_Rows;
+   type Vocab_Rows_Ref is access Vocab_Rows;
+
+   --  One layer's activations at every position, in the order Forward
+   --  computes them.  Types don't tell the same-shaped fields apart (the
+   --  six Dim_Rows, the three Hidden_Rows); the "sequence" check does.
+   type Layer_Activations is record
+      X      : Dim_Rows_Ref;     --  the residual stream into the layer
+      Xb_Att : Dim_Rows_Ref;     --  its attention rmsnorm
+      Q      : Dim_Rows_Ref;     --  queries, rotated
+      Keys   : E.Cache_Ref;      --  keys, rotated, and values: what
+      Values : E.Cache_Ref;      --  run.c's KV cache holds
+      Att    : Att_Rows_Ref;     --  attention weights, 0 .. T per head
+      Xb_Out : Dim_Rows_Ref;     --  attention's output, into Wo
+      X_Mid  : Dim_Rows_Ref;     --  the residual stream after attention
+      Xb_FFN : Dim_Rows_Ref;     --  its FFN rmsnorm
+      Hb     : Hidden_Rows_Ref;  --  W1 x, the gate before SwiGLU
+      Hb2    : Hidden_Rows_Ref;  --  W3 x, the up projection
+      H      : Hidden_Rows_Ref;  --  SwiGLU's output, into W2
+   end record;
+
+   type Layer_Activations_Array is array (Layer_Index) of Layer_Activations;
+   type Layer_Activations_Ref is access Layer_Activations_Array;
+
+   type Activations is record
+      Layers : Layer_Activations_Ref;
+      X_Out  : Dim_Rows_Ref;    --  the residual stream after the last layer
+      X_Norm : Dim_Rows_Ref;    --  its final rmsnorm, into the classifier
+      Logits : Vocab_Rows_Ref;
+      --  One position's scratch: its key and value before they go into
+      --  the cache rows, and Wo's and W2's outputs.
+      K, V   : E.KV_Ref;
+      Xb     : E.Dim_Ref;
+   end record;
+
+   --  Room for a whole context (every position), zero-filled.
+   procedure Allocate (A : out Activations);
+
+   --  Run Tokens through the model, Tokens (T) at position T, keeping every
+   --  activation at positions Tokens'Range; later rows keep what they
+   --  held.  A.Logits (T) is then what Engine.Forward leaves for
+   --  Tokens (T) at T after positions 0 .. T - 1.
+   procedure Forward
+     (W      : E.Weights;
+      A      : in out Activations;
+      Tokens : Token_Sequence)
+     with Pre => Tokens'Length > 0
+                 and then Tokens'First = Position'First
+                 and then W.Layers /= null
+                 and then A.Layers /= null;
+
+end Llamada.Training;

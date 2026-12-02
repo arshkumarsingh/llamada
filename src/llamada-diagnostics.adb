@@ -14,6 +14,7 @@ with Llamada.Sampling.Untyped;
 with Llamada.Shapes;
 with Llamada.Tokenizer;
 with Llamada.Tokenizer.Hand_Built;
+with Llamada.Training;
 
 package body Llamada.Diagnostics is
 
@@ -92,6 +93,21 @@ package body Llamada.Diagnostics is
    end Fnv_Of;
 
    function Fnv is new Fnv_Of (Natural, Vector);
+
+   --  The same hash, continued over several arrays in turn.
+   Fnv_Basis : constant Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
+
+   generic
+      type Index is range <>;
+      type Array_Type is array (Index range <>) of Real;
+   procedure Fnv_Add (H : in out Unsigned_64; V : Array_Type);
+
+   procedure Fnv_Add (H : in out Unsigned_64; V : Array_Type) is
+   begin
+      for X of V loop
+         H := (H xor Unsigned_64 (Bits (X))) * 16#0000_0100_0000_01B3#;
+      end loop;
+   end Fnv_Add;
 
    function Name (T : Layer_Tensor) return String is
      (Ada.Characters.Handling.To_Lower (Layer_Tensor'Image (T)));
@@ -991,6 +1007,139 @@ package body Llamada.Diagnostics is
          end;
       end loop;
    end Dump_Forward;
+
+   procedure Dump_Sequence (Path : String; C : Config) is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      package Train is new Llamada.Training (Engine);
+      use Shape;
+
+      procedure Put_Vocab is new Put_Array (Vocab_Index, Vocab_Array);
+      function Fnv_Vocab is new Fnv_Of (Vocab_Index, Vocab_Array);
+      procedure Add_Dim is new Fnv_Add (Dim_Index, Dim_Array);
+      procedure Add_Hidden is new Fnv_Add (Hidden_Index, Hidden_Array);
+      procedure Add_KV is new Fnv_Add (KV_Index, KV_Array);
+      procedure Add_Att is new Fnv_Add (Att_Index, Att_Array);
+
+      W   : Engine.Weights;
+      A   : Train.Activations;
+      Row : constant Engine.KV_Ref := new KV_Vector;  --  a cache row
+
+      --  Sequence Seq: Length tokens, (P * Mul + 1) mod the vocabulary
+      --  size at position P (so BOS at position 0), integer arithmetic
+      --  that C repeats.
+      procedure Run (Seq, Length, Mul : Positive) is
+         Last   : constant Position := Position (Length - 1);
+         Tokens : Train.Token_Sequence (Position'First .. Last);
+
+         procedure Put_Hash (What : String; H : Unsigned_64) is
+         begin
+            Put_Line ("act " & Img (Seq) & " " & What & " fnv " & Hex (H));
+         end Put_Hash;
+
+         --  Each hash runs over positions Tokens'Range in order, each
+         --  row in index order.
+         function Dim_Hash (R : Train.Dim_Rows_Ref) return Unsigned_64 is
+            H : Unsigned_64 := Fnv_Basis;
+         begin
+            for T in Tokens'Range loop
+               Add_Dim (H, R (T));
+            end loop;
+            return H;
+         end Dim_Hash;
+
+         function Hidden_Hash
+           (R : Train.Hidden_Rows_Ref) return Unsigned_64
+         is
+            H : Unsigned_64 := Fnv_Basis;
+         begin
+            for T in Tokens'Range loop
+               Add_Hidden (H, R (T));
+            end loop;
+            return H;
+         end Hidden_Hash;
+
+         function Cache_Hash (M : Engine.Cache_Ref) return Unsigned_64 is
+            H : Unsigned_64 := Fnv_Basis;
+         begin
+            for T in Tokens'Range loop
+               for J in KV_Index loop
+                  Row (J) := M (T, J);
+               end loop;
+               Add_KV (H, Row.all);
+            end loop;
+            return H;
+         end Cache_Hash;
+
+         --  Per position, each head's weights over positions 0 .. T.
+         function Att_Hash (R : Train.Att_Rows_Ref) return Unsigned_64 is
+            H : Unsigned_64 := Fnv_Basis;
+         begin
+            for T in Tokens'Range loop
+               for Head in 0 .. C.N_Heads - 1 loop
+                  declare
+                     First : constant Att_Index :=
+                       Att_Index (Head * C.Seq_Len);
+                  begin
+                     Add_Att
+                       (H, R (T) (First .. First + Att_Index'Base (T)));
+                  end;
+               end loop;
+            end loop;
+            return H;
+         end Att_Hash;
+      begin
+         for T in Tokens'Range loop
+            Tokens (T) :=
+              Vocab_Index ((Natural (T) * Mul + 1) mod C.Vocab_Size);
+         end loop;
+         Train.Forward (W, A, Tokens);
+
+         Put_Line ("seq " & Img (Seq) & " length " & Img (Length));
+         for L in Layer_Index loop
+            declare
+               LA  : Train.Layer_Activations renames A.Layers (L);
+               Pre : constant String := "layer " & Img (Natural (L)) & " ";
+            begin
+               Put_Hash (Pre & "x", Dim_Hash (LA.X));
+               Put_Hash (Pre & "xb_att", Dim_Hash (LA.Xb_Att));
+               Put_Hash (Pre & "q", Dim_Hash (LA.Q));
+               Put_Hash (Pre & "k", Cache_Hash (LA.Keys));
+               Put_Hash (Pre & "v", Cache_Hash (LA.Values));
+               Put_Hash (Pre & "att", Att_Hash (LA.Att));
+               Put_Hash (Pre & "xb_out", Dim_Hash (LA.Xb_Out));
+               Put_Hash (Pre & "x_mid", Dim_Hash (LA.X_Mid));
+               Put_Hash (Pre & "xb_ffn", Dim_Hash (LA.Xb_FFN));
+               Put_Hash (Pre & "hb", Hidden_Hash (LA.Hb));
+               Put_Hash (Pre & "hb2", Hidden_Hash (LA.Hb2));
+               Put_Hash (Pre & "h", Hidden_Hash (LA.H));
+            end;
+         end loop;
+         Put_Hash ("final x_out", Dim_Hash (A.X_Out));
+         Put_Hash ("final x_norm", Dim_Hash (A.X_Norm));
+
+         for T in Tokens'Range loop
+            declare
+               P : constant Natural := Natural (T);
+            begin
+               Put_Line
+                 ("pos " & Img (P)
+                  & " token " & Img (Natural (Tokens (T)))
+                  & " argmax "
+                  & Img (Engine.Sampling.Argmax (A.Logits (T)))
+                  & " fnv " & Hex (Fnv_Vocab (A.Logits (T))));
+               if P <= 2 or else T = Last then
+                  Put_Vocab ("logits.p" & Img (P), A.Logits (T));
+               end if;
+            end;
+         end loop;
+      end Run;
+   begin
+      Engine.Load (Path, W);
+      Train.Allocate (A);
+      Run (1, C.Seq_Len, 7919);
+      Run (2, Integer'Min (37, C.Seq_Len), 104_729);
+   end Dump_Sequence;
 
    procedure Dump_Generate (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);
