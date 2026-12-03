@@ -1428,6 +1428,7 @@ package body Llamada.Diagnostics is
       procedure Put_Dim is new Put_Case (Dim_Index, Dim_Array);
       procedure Put_Hidden is new Put_Case (Hidden_Index, Hidden_Array);
       procedure Put_Vocab is new Put_Case (Vocab_Index, Vocab_Array);
+      procedure Put_KV is new Put_Case (KV_Index, KV_Array);
       procedure Put_Natural is new Put_Case (Natural, Vector);
 
       --  The token embedding read as one flat array, as torch_ref.py's E.
@@ -1688,6 +1689,265 @@ package body Llamada.Diagnostics is
          One (2) := 3.5;
          Cross_Entropy_Backward (D_One.all, One.all, 2, 1);
          Put_Natural ("ceb.single", D_One.all);
+      end;
+
+      --  SwiGLU_Backward: gates from the embedding at two scales, the
+      --  wider reaching past -88.7, where expf (-x) overflows, then the
+      --  Natural instance away from index 0 with gates picked out to 1000
+      --  either way.
+      declare
+         Hb   : constant Engine.Hidden_Ref := new Hidden_Vector;
+         Hb2  : constant Engine.Hidden_Ref := new Hidden_Vector;
+         DH   : constant Engine.Hidden_Ref := new Hidden_Vector;
+         DHb  : constant Engine.Hidden_Ref := new Hidden_Vector;
+         DHb2 : constant Engine.Hidden_Ref := new Hidden_Vector;
+
+         procedure Run (Name : String; Scale : Real) is
+         begin
+            Fill_Hidden (Hb.all, 22000, Scale);
+            Fill_Hidden (Hb2.all, 23000, 16.0);
+            Fill_Hidden (DH.all, 24000, 64.0);
+            SwiGLU_Backward (DHb.all, DHb2.all, DH.all, Hb.all, Hb2.all);
+            Put_Hidden (Name & ".dhb", DHb.all);
+            Put_Hidden (Name & ".dhb2", DHb2.all);
+         end Run;
+      begin
+         Run ("swb.x16", 16.0);
+         Run ("swb.x256", 256.0);
+      end;
+      declare
+         Gates : constant array (1 .. 24) of Real :=
+           (-1000.0, -150.0, -103.5, -100.0, -88.8, -88.7, -87.5, -50.0,
+            -20.0, -5.0, -1.0, -1.0E-7, 0.0, 1.0E-30, 0.5, 1.0, 5.0, 20.0,
+            50.0, 88.7, 88.8, 100.0, 150.0, 1000.0);
+         Hb   : constant Vector_Access := new Vector (3 .. 26);
+         Hb2  : constant Vector_Access := new Vector (5 .. 28);
+         DH   : constant Vector_Access := new Vector (2 .. 25);
+         DHb  : constant Vector_Access := new Vector (7 .. 30);
+         DHb2 : constant Vector_Access := new Vector (4 .. 27);
+      begin
+         for K in Gates'Range loop
+            Hb (2 + K) := Gates (K);
+         end loop;
+         Fill_Natural (Hb2.all, 26000, 16.0);
+         Fill_Natural (DH.all, 26100, 64.0);
+         SwiGLU_Backward (DHb.all, DHb2.all, DH.all, Hb.all, Hb2.all);
+         Put_Natural ("swb.nat.dhb", DHb.all);
+         Put_Natural ("swb.nat.dhb2", DHb2.all);
+      end;
+
+      --  Rope_Backward: the typed instance at the first, second, eighth and
+      --  last position (the first turns nothing), then the Natural
+      --  instance with head size 8 and K shorter than Q, away from index 0.
+      declare
+         DQ : constant Engine.Dim_Ref := new Dim_Vector;
+         DK : constant Engine.KV_Ref := new KV_Vector;
+      begin
+         for P of Natural_List'(0, 1, 7, C.Seq_Len - 1) loop
+            Fill_Dim (DQ.all, 27000, 64.0);
+            Fill_KV (DK.all, 28000, 64.0);
+            Rope_Backward (DQ.all, DK.all, P, Shape.Head_Size);
+            Put_Dim ("rb.p" & Img (P) & ".dq", DQ.all);
+            Put_KV ("rb.p" & Img (P) & ".dk", DK.all);
+         end loop;
+      end;
+      declare
+         DQ : constant Vector_Access := new Vector (3 .. 34);
+         DK : constant Vector_Access := new Vector (5 .. 20);
+      begin
+         for P of Natural_List'(3, C.Seq_Len - 1) loop
+            Fill_Natural (DQ.all, 29000, 64.0);
+            Fill_Natural (DK.all, 29100, 64.0);
+            Rope_Backward (DQ.all, DK.all, P, 8);
+            Put_Natural ("rb.nat.p" & Img (P) & ".dq", DQ.all);
+            Put_Natural ("rb.nat.p" & Img (P) & ".dk", DK.all);
+         end loop;
+      end;
+
+      --  Attention_Backward, several calls into the same key and value
+      --  gradients (filled from the embedding first, so "+=" shows), each
+      --  call with its own query, output gradient and weights.  The weights
+      --  are built with float operations Python repeats exactly: each
+      --  head's span 0 .. Pos holds squares of embedding values plus 1/64,
+      --  over their running sum, and past Pos holds 1000, which a kernel
+      --  reading there would show.  The typed instance at the last
+      --  position, the eighth and the first (where the one weight is 1, so
+      --  ds and the query's gradient are 0); then the Natural instance away
+      --  from index 0, with two query heads to each key/value head.
+      declare
+         generic
+            type Index is range <>;
+            type Array_Type is array (Index range <>) of Real;
+         procedure Fill_Weights
+           (A : out Array_Type; Off, Heads, Seq, Pos : Natural);
+
+         procedure Fill_Weights
+           (A : out Array_Type; Off, Heads, Seq, Pos : Natural) is
+         begin
+            for K in A'Range loop
+               A (K) := 1000.0;
+            end loop;
+            for H in 0 .. Heads - 1 loop
+               declare
+                  First : constant Index := A'First + Index (H * Seq);
+                  Sum   : Real := 0.0;
+               begin
+                  for T in 0 .. Pos loop
+                     declare
+                        E : constant Real := Flat (Off + H * Seq + T) * 16.0;
+                     begin
+                        A (First + Index (T)) := E * E + 1.0 / 64.0;
+                        Sum := Sum + A (First + Index (T));
+                     end;
+                  end loop;
+                  for T in 0 .. Pos loop
+                     A (First + Index (T)) := A (First + Index (T)) / Sum;
+                  end loop;
+               end;
+            end loop;
+         end Fill_Weights;
+
+         procedure Fill_Att is new Fill_Weights (Att_Index, Att_Array);
+         procedure Fill_Nat is new Fill_Weights (Natural, Vector);
+
+         --  M (r, c) := Flat (Off + r * columns + c) * Scale, counting r and
+         --  c from M's first row and column.
+         procedure Fill_Cache
+           (M : out Cache_Matrix; Off : Natural; Scale : Real) is
+         begin
+            for R in M'Range (1) loop
+               for J in M'Range (2) loop
+                  M (R, J) :=
+                    Flat (Off + Natural (R - M'First (1)) * M'Length (2)
+                          + Natural (J - M'First (2))) * Scale;
+               end loop;
+            end loop;
+         end Fill_Cache;
+
+         procedure Fill_Matrix (M : out Matrix; Off : Natural; Scale : Real)
+         is
+         begin
+            for R in M'Range (1) loop
+               for J in M'Range (2) loop
+                  M (R, J) :=
+                    Flat (Off + (R - M'First (1)) * M'Length (2)
+                          + (J - M'First (2))) * Scale;
+               end loop;
+            end loop;
+         end Fill_Matrix;
+
+         S   : constant Positive := C.Seq_Len;
+         NH  : constant Positive := C.N_Heads;
+         KC  : constant Engine.Cache_Ref :=
+           new Cache_Matrix (Position, KV_Index);
+         VC  : constant Engine.Cache_Ref :=
+           new Cache_Matrix (Position, KV_Index);
+         DKC : constant Engine.Cache_Ref :=
+           new Cache_Matrix (Position, KV_Index);
+         DVC : constant Engine.Cache_Ref :=
+           new Cache_Matrix (Position, KV_Index);
+         Q   : constant Engine.Dim_Ref := new Dim_Vector;
+         DXb : constant Engine.Dim_Ref := new Dim_Vector;
+         DQ  : constant Engine.Dim_Ref := new Dim_Vector;
+         A   : constant Engine.Att_Ref := new Att_Vector;
+         DA  : constant Engine.Att_Ref := new Att_Vector;
+         Row : constant Engine.KV_Ref := new KV_Vector;
+
+         procedure Call (J, P : Natural) is
+            Off  : constant Natural := 700_000 + J * 10_000;
+            Name : constant String := "atb.p" & Img (P);
+            DS   : constant Vector_Access :=
+              new Vector (0 .. NH * (P + 1) - 1);
+         begin
+            Fill_Dim (Q.all, Off, 16.0);
+            Fill_Dim (DXb.all, Off + 1000, 64.0);
+            Fill_Att (A.all, Off + 2000, NH, S, P);
+            Attention_Backward
+              (DQ.all, DKC.all, DVC.all, DA.all, DXb.all, A.all, Q.all,
+               KC.all, VC.all, P, Shape.Head_Size);
+            Put_Dim (Name & ".dq", DQ.all);
+            for H in 0 .. NH - 1 loop
+               for T in 0 .. P loop
+                  DS (H * (P + 1) + T) := DA (Att_Index (H * S + T));
+               end loop;
+            end loop;
+            Put_Natural (Name & ".ds", DS.all);
+         end Call;
+      begin
+         Fill_Cache (KC.all, 300_000, 16.0);
+         Fill_Cache (VC.all, 400_000, 16.0);
+         Fill_Cache (DKC.all, 500_000, 1.0);
+         Fill_Cache (DVC.all, 600_000, 1.0);
+         for E of DA.all loop
+            E := 0.0;
+         end loop;
+         Call (0, S - 1);
+         Call (1, 7);
+         Call (2, 0);
+         for R of Natural_List'(0, 7, 8, S - 1) loop
+            for J in KV_Index loop
+               Row (J) := DKC (Position (R), J);
+            end loop;
+            Put_KV ("atb.dk.r" & Img (R), Row.all);
+            for J in KV_Index loop
+               Row (J) := DVC (Position (R), J);
+            end loop;
+            Put_KV ("atb.dv.r" & Img (R), Row.all);
+         end loop;
+
+         declare
+            NQ   : constant Vector_Access := new Vector (3 .. 34);
+            NG   : constant Vector_Access := new Vector (6 .. 37);
+            NDQ  : constant Vector_Access := new Vector (2 .. 33);
+            NK   : constant Matrix_Access := new Matrix (2 .. 13, 4 .. 19);
+            NV   : constant Matrix_Access := new Matrix (1 .. 12, 3 .. 18);
+            NDK  : constant Matrix_Access := new Matrix (4 .. 15, 1 .. 16);
+            NDV  : constant Matrix_Access := new Matrix (3 .. 14, 2 .. 17);
+            NA   : constant Vector_Access := new Vector (5 .. 52);
+            NDA  : constant Vector_Access := new Vector (2 .. 49);
+            NRow : constant Vector_Access := new Vector (0 .. 15);
+         begin
+            Fill_Matrix (NK.all, 800_000, 16.0);
+            Fill_Matrix (NV.all, 800_300, 16.0);
+            Fill_Matrix (NDK.all, 800_600, 1.0);
+            Fill_Matrix (NDV.all, 800_900, 1.0);
+            for E of NDA.all loop
+               E := 0.0;
+            end loop;
+            for Call in 0 .. 1 loop
+               declare
+                  P    : constant Natural := (if Call = 0 then 5 else 0);
+                  Off  : constant Natural := 801_200 + Call * 1000;
+                  Name : constant String := "atb.nat.p" & Img (P);
+                  NDS  : constant Vector_Access :=
+                    new Vector (0 .. 4 * (P + 1) - 1);
+               begin
+                  Fill_Natural (NQ.all, Off, 16.0);
+                  Fill_Natural (NG.all, Off + 100, 64.0);
+                  Fill_Nat (NA.all, Off + 200, 4, 12, P);
+                  Attention_Backward
+                    (NDQ.all, NDK.all, NDV.all, NDA.all, NG.all, NA.all,
+                     NQ.all, NK.all, NV.all, P, 8);
+                  Put_Natural (Name & ".dq", NDQ.all);
+                  for H in 0 .. 3 loop
+                     for T in 0 .. P loop
+                        NDS (H * (P + 1) + T) := NDA (2 + H * 12 + T);
+                     end loop;
+                  end loop;
+                  Put_Natural (Name & ".ds", NDS.all);
+               end;
+            end loop;
+            for R of Natural_List'(0, 5, 6, 11) loop
+               for J in 0 .. 15 loop
+                  NRow (J) := NDK (4 + R, 1 + J);
+               end loop;
+               Put_Natural ("atb.nat.dk.r" & Img (R), NRow.all);
+               for J in 0 .. 15 loop
+                  NRow (J) := NDV (3 + R, 2 + J);
+               end loop;
+               Put_Natural ("atb.nat.dv.r" & Img (R), NRow.all);
+            end loop;
+         end;
       end;
    end Dump_Backward;
 

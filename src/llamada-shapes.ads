@@ -89,6 +89,13 @@ is
       X       : Dim_Array;
       Weight  : Dim_Array)
      renames Dim_Ops.RMS_Norm_Backward;
+   procedure SwiGLU_Backward
+     (DHb  : out Hidden_Array;
+      DHb2 : out Hidden_Array;
+      DH   : Hidden_Array;
+      Hb   : Hidden_Array;
+      Hb2  : Hidden_Array)
+     renames Hidden_Ops.SwiGLU_Backward;
 
    procedure Matmul is new Generic_Kernels.Matmul          --  Wq, Wo
      (Dim_Index, Dim_Index, Dim_Array, Dim_Array, Dim_Dim_Matrix);
@@ -136,8 +143,19 @@ is
    procedure Rope is new Generic_Kernels.Rope
      (Q_Index => Dim_Index, Q_Vector => Dim_Array,
       K_Index => KV_Index, K_Vector => KV_Array);
+   procedure Rope_Backward is new Generic_Kernels.Rope_Backward
+     (Q_Index => Dim_Index, Q_Vector => Dim_Array,
+      K_Index => KV_Index, K_Vector => KV_Array);
 
    procedure Attention is new Generic_Kernels.Attention
+     (Q_Index    => Dim_Index,
+      Q_Vector   => Dim_Array,
+      Position   => Position,
+      KV_Index   => KV_Index,
+      Cache      => Cache_Matrix,
+      Att_Index  => Att_Index,
+      Att_Vector => Att_Array);
+   procedure Attention_Backward is new Generic_Kernels.Attention_Backward
      (Q_Index    => Dim_Index,
       Q_Vector   => Dim_Array,
       Position   => Position,

@@ -27,6 +27,9 @@ is
    procedure RMS_Norm_Backward
      (DX : out Vector; DWeight : in out Vector; DOut, X, Weight : Vector)
      renames Natural_Ops.RMS_Norm_Backward;
+   procedure SwiGLU_Backward
+     (DHb, DHb2 : out Vector; DH, Hb, Hb2 : Vector)
+     renames Natural_Ops.SwiGLU_Backward;
 
    procedure Matmul is new Generic_Kernels.Matmul
      (Natural, Natural, Vector, Vector, Matrix);
@@ -39,8 +42,18 @@ is
 
    procedure Rope is new Generic_Kernels.Rope
      (Natural, Vector, Natural, Vector);
+   procedure Rope_Backward is new Generic_Kernels.Rope_Backward
+     (Natural, Vector, Natural, Vector);
 
    procedure Attention is new Generic_Kernels.Attention
+     (Q_Index    => Natural,
+      Q_Vector   => Vector,
+      Position   => Natural,
+      KV_Index   => Natural,
+      Cache      => Matrix,
+      Att_Index  => Natural,
+      Att_Vector => Vector);
+   procedure Attention_Backward is new Generic_Kernels.Attention_Backward
      (Q_Index    => Natural,
       Q_Vector   => Vector,
       Position   => Natural,

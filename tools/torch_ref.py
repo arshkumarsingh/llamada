@@ -13,18 +13,21 @@ within bounds rather than bit for bit:
   loss.p<t> <loss>           position, F.cross_entropy at each position,
   loss mean <loss>           and model.py's own loss (their mean)
 
-    python tools/torch_ref.py backward <checkpoint.bin>
+    python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>
 
 prints, for each case `llamada_dump backward` prints, the exact gradient
-(autograd in float64 on the same float32 inputs) and a bound per element:
+(autograd in float64 on the same float32 inputs) and a bound per element;
+the second file is `ref_dump rope_coefficients`, run.c's RoPE cosines and
+sines, which Python can't compute bit for bit:
 
   case <name> length <n>     as llamada_dump prints it
   bound <name> k <k>         the kernel's rounding steps (see put_array)
   <name>[<i>] ...            the exact values, eight a line
   <name>|abs[<i>] ...        the magnitudes their error is bounded by
   fd <name> <n> worst <r>    finite differences against autograd, and
-  check <name> worst <r>     model.py's float32 RMSNorm against float64:
-                             each ratio must be at most 1
+  check <name> worst <r>     model.py's own code against what the exact
+                             values use (its float32 RMSNorm, its RoPE
+                             lines and cosines): each ratio at most 1
 
 Needs torch and numpy. One thread, eval mode, float32 (float64 for the
 backward pass's exact values).
@@ -40,7 +43,8 @@ import torch.nn.functional as F
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ref", "llama2.c"))
-from model import ModelArgs, Transformer  # noqa: E402
+from model import (ModelArgs, Transformer, precompute_freqs_cis,  # noqa: E402
+                   repeat_kv, reshape_for_broadcast)
 
 
 def load(path):
@@ -238,11 +242,40 @@ def t64(a):
     return torch.tensor(np.asarray(a, dtype=np.float64))
 
 
-def backward(checkpoint):
+def read_rope(path):
+    """run.c's RoPE cosines and sines, as `ref_dump rope_coefficients`
+    prints them (float bit patterns in hex): (head size, position) ->
+    (cosines, sines), float32, one per pair of a head."""
+    table = {}
+    with open(path) as f:
+        for line in f:
+            words = line.split()
+            _, hs, pos = words[0].split("[")[0].split(".")  # rope.hs48.p7
+            bits = np.array([int(h, 16) for h in words[1:]], dtype=np.uint32)
+            table.setdefault((int(hs[2:]), int(pos[1:])), []).append(bits.view(np.float32))
+    return {key: (np.concatenate(v)[0::2], np.concatenate(v)[1::2]) for key, v in table.items()}
+
+
+def rotary64(x, freqs_cos, freqs_sin):
+    """model.py's apply_rotary_emb for one tensor, its lines kept in float64:
+    without xq.float(), which would round to float32."""
+    x_r, x_i = x.reshape(x.shape[:-1] + (-1, 2)).unbind(-1)
+    freqs_cos = reshape_for_broadcast(freqs_cos, x_r)
+    freqs_sin = reshape_for_broadcast(freqs_sin, x_r)
+    out_r = x_r * freqs_cos - x_i * freqs_sin
+    out_i = x_r * freqs_sin + x_i * freqs_cos
+    return torch.stack([out_r, out_i], dim=-1).flatten(3)
+
+
+def backward(checkpoint, coefficients):
     """What `llamada_dump backward` prints, with the exact values: each
     backward kernel on inputs taken from the weights, through PyTorch's
     autograd in float64 of model.py's operations (F.linear, model.py's
-    RMSNorm formula, F.cross_entropy), with finite differences beside."""
+    RMSNorm formula, F.cross_entropy, F.silu), with finite differences
+    beside; RoPE's with run.c's cosines and sines, read from coefficients
+    (`ref_dump rope_coefficients`), checked through model.py's rotation;
+    attention's from its backward formula with the weights given, checked
+    against autograd through model.py's attention lines."""
     model, w = load(checkpoint)
     flat = w["emb"].ravel()
     vocab, dim = w["emb"].shape
@@ -381,13 +414,225 @@ def backward(checkpoint):
     ceb("ceb.nat", w["w1"][0][0] * np.float32(256.0), 3, 1)
     ceb("ceb.single", np.array([3.5], dtype=np.float32), 0, 1)
 
+    # SwiGLU_Backward. s = 1 / (1 + expf (-x)): expf within an ulp (2u),
+    # which reaches s scaled by e / (1 + e) <= 1, then u for the sum and u
+    # for the division: s within 4u of the exact sigmoid, relatively, and
+    # within 2**-126 absolutely, for where expf (-x) overflows (s = 0) or s
+    # is subnormal. Counting each leaf's errors along its path to the result
+    # (Higham):
+    #   DHb2 = g (x s):                       k = 4 + 2 over |g x| s
+    #   DHb  = (g up) (s (1 + x (1 - s))):    k = 4 + 5 over
+    #                                         |g up| s (1 + |x| (1 + s))
+    # s's absolute 2**-126 adds |g x| 2**-126 and |g up| (1 + 2 |x|) 2**-126
+    # (through both of DHb's s), given as magnitudes over gamma_k, since
+    # check.ps1 multiplies the magnitude by gamma_k.
+    eta = 2.0 ** -126
+
+    def gamma(k):
+        return k * U / (1 - k * U)
+
+    def silu64(v):
+        with np.errstate(over="ignore"):
+            return v / (1.0 + np.exp(-v))
+
+    def swb(name, x, up, g):
+        x64, u64 = t64(x).requires_grad_(), t64(up).requires_grad_()
+        (F.silu(x64) * u64 * t64(g)).sum().backward()
+        xs, us, gs = (a.astype(np.float64) for a in (x, up, g))
+        with np.errstate(over="ignore"):
+            s = 1.0 / (1.0 + np.exp(-xs))
+        k_hb, k_hb2 = 9, 6
+        put_array(f"{name}.dhb", k_hb, x64.grad.numpy(),
+                  np.abs(gs * us) * (s * (1 + np.abs(xs) * (1 + s))
+                                     + (1 + 2 * np.abs(xs)) * eta / gamma(k_hb)))
+        put_array(f"{name}.dhb2", k_hb2, u64.grad.numpy(),
+                  np.abs(gs * xs) * (s + eta / gamma(k_hb2)))
+        n = len(x)
+        fd_check(f"{name}.dhb", lambda v: float(gs @ (silu64(v) * us)), xs.copy(),
+                 x64.grad.numpy(), [0, n // 2, n - 1])
+        fd_check(f"{name}.dhb2", lambda v: float(gs @ (silu64(xs) * v)), us.copy(),
+                 u64.grad.numpy(), [0, n // 2, n - 1])
+
+    hidden = w["w1"].shape[1]
+    swb("swb.x16", E(22000, hidden, 16), E(23000, hidden, 16), E(24000, hidden, 64))
+    swb("swb.x256", E(22000, hidden, 256), E(23000, hidden, 16), E(24000, hidden, 64))
+    gates = np.array([-1000.0, -150.0, -103.5, -100.0, -88.8, -88.7, -87.5, -50.0,
+                      -20.0, -5.0, -1.0, -1.0e-7, 0.0, 1.0e-30, 0.5, 1.0, 5.0, 20.0,
+                      50.0, 88.7, 88.8, 100.0, 150.0, 1000.0], dtype=np.float32)
+    swb("swb.nat", gates, E(26000, 24, 16), E(26100, 24, 64))
+
+    # Rope_Backward: each pair turned by minus run.c's angle, with run.c's
+    # own cosine and sine (from ref_dump, exact):
+    #   (g0 c + g1 s, g1 c - g0 s): two products and a sum, k = 2.
+    rope = read_rope(coefficients)
+
+    def rb(name, d, hs, pos):
+        c32, s32 = rope[(hs, pos)]
+        n = len(d)
+        c, s = np.tile(c32, n // hs), np.tile(s32, n // hs)
+        g0, g1 = d[0::2].astype(np.float64), d[1::2].astype(np.float64)
+        exact, mag = np.empty(n), np.empty(n)
+        exact[0::2], exact[1::2] = g0 * c + g1 * s, g1 * c - g0 * s
+        mag[0::2], mag[1::2] = np.abs(g0 * c) + np.abs(g1 * s), np.abs(g0 * s) + np.abs(g1 * c)
+        put_array(name, 2, exact, mag)
+        # the same through model.py's rotation lines in float64, by autograd
+        x = torch.zeros(1, 1, n // hs, hs, dtype=torch.float64, requires_grad=True)
+        cos, sin = t64(c32).view(1, hs // 2), t64(s32).view(1, hs // 2)
+        (rotary64(x, cos, sin) * t64(d).view(1, 1, n // hs, hs)).sum().backward()
+        worst = np.max(np.abs(x.grad.numpy().ravel() - exact)) / (2.0 ** -50 * np.max(mag) + 1e-300)
+        print(f"check {name}.model_py worst {float(worst)!r}")
+
+    dim = w["emb"].shape[1]
+    kv_dim = w["wk"].shape[1]
+    head_size = dim // model.params.n_heads
+    seq_len = model.params.max_seq_len
+    for pos in (0, 1, 7, seq_len - 1):
+        rb(f"rb.p{pos}.dq", E(27000, dim, 64), head_size, pos)
+        rb(f"rb.p{pos}.dk", E(28000, kv_dim, 64), head_size, pos)
+    for pos in (3, seq_len - 1):
+        rb(f"rb.nat.p{pos}.dq", E(29000, 32, 64), 8, pos)
+        rb(f"rb.nat.p{pos}.dk", E(29100, 16, 64), 8, pos)
+
+    # model.py's own cosines and sines (precompute_freqs_cis, float32)
+    # against run.c's: its frequency's pow may differ from powf by an ulp,
+    # moving the angle by up to angle 2**-23, and each cos and sin may be
+    # an ulp off, so within 2**-22 (1 + angle), fixed before the first run.
+    for hs in (head_size, 8):
+        cos_m, sin_m = (a.numpy().astype(np.float64) for a in precompute_freqs_cis(hs, seq_len))
+        worst = 0.0
+        for pos in range(seq_len):
+            c32, s32 = rope[(hs, pos)]
+            angle = pos * 10000.0 ** (-np.arange(0, hs, 2) / hs)
+            dev = np.maximum(np.abs(cos_m[pos] - c32), np.abs(sin_m[pos] - s32))
+            worst = max(worst, float(np.max(dev / (2.0 ** -22 * (1 + angle)))))
+        print(f"check rope.hs{hs}.model_py worst {worst!r}")
+
+    # Attention_Backward, per query head h (key/value head h // m), with the
+    # weights a given, r = Attention's float32 sqrt (head size), P = Pos + 1
+    # terms over t and hs the head size; each leaf's errors counted along
+    # its path:
+    #   da (t) = dxb . v (t)                gamma_hs over A (t) = sum |dxb v (t)|
+    #   c = sum of a (t) da (t)             gamma_(P+hs) over C = sum a (t) A (t)
+    #   ds (t) = a (t) (da (t) - c) / r     gamma_(P+hs+3) over
+    #                                       S (t) = a (t) (A (t) + C) / r
+    #   dq = sum of ds (t) k (t), from 0    gamma_(2P+hs+3) over sum S (t) |k (t)|
+    #   dk (t) += ds (t) q and dv (t) += a (t) dxb, n times over the calls
+    #   and the heads sharing the row: the start plus n terms,
+    #   gamma_(n+1+the largest ds k) and gamma_(n+1), over |start| plus the
+    #   terms' S (t) |q| and a (t) |dxb|.
+    def attb(q, kc, vc, att, dxb, pos, hs, m, r, dk, dv, dk_mag, dv_mag):
+        """That formula in float64 for one call: dq and ds with their
+        magnitudes; dk, dv and theirs updated in place. The exact values and
+        the check against autograd both come from here."""
+        heads, seq = len(q) // hs, kc.shape[0]
+        dq, dq_mag = np.zeros(len(q)), np.zeros(len(q))
+        ds_all, ds_mag = [], []
+        for h in range(heads):
+            cols, span = slice((h // m) * hs, (h // m + 1) * hs), slice(h * hs, (h + 1) * hs)
+            a = att[h * seq:h * seq + pos + 1]
+            K, V, g, qh = kc[:pos + 1, cols], vc[:pos + 1, cols], dxb[span], q[span]
+            da, A = V @ g, np.abs(V) @ np.abs(g)
+            c, C = a @ da, a @ A
+            ds, S = a * (da - c) / r, a * (A + C) / r
+            dq[span], dq_mag[span] = ds @ K, S @ np.abs(K)
+            dk[:pos + 1, cols] += np.outer(ds, qh)
+            dk_mag[:pos + 1, cols] += np.outer(S, np.abs(qh))
+            dv[:pos + 1, cols] += np.outer(a, g)
+            dv_mag[:pos + 1, cols] += np.outer(a, np.abs(g))
+            ds_all.append(ds)
+            ds_mag.append(S)
+        return dq, dq_mag, np.concatenate(ds_all), np.concatenate(ds_mag)
+
+    def weights(off, heads, seq, pos):
+        """llamada_dump's weights, by its float32 operations in its order:
+        per head, squares of embedding values times 16 plus 1/64, over their
+        running sum (a loop, as np.sum adds pairwise); 1000 past pos."""
+        att = np.full(heads * seq, 1000.0, dtype=np.float32)
+        for h in range(heads):
+            e = E(off + h * seq, pos + 1, 16)
+            u = e * e + np.float32(1.0 / 64.0)
+            s = np.float32(0.0)
+            for v in u:
+                s = np.float32(s + v)
+            att[h * seq:h * seq + pos + 1] = u / s
+        return att
+
+    def attb_check(name, q, kc, vc, dxb, pos, hs, m, r):
+        """The formula against autograd through model.py's attention lines
+        (its path without flash, repeat_kv included), in float64, with the
+        weights its softmax gives; within 2**-40 of each gradient's
+        largest, fixed before the first run."""
+        heads, kv_heads, p = len(q) // hs, kc.shape[1] // hs, pos + 1
+        xq = t64(q).view(1, 1, heads, hs).requires_grad_()
+        xk = t64(kc[:p]).view(1, p, kv_heads, hs).requires_grad_()
+        xv = t64(vc[:p]).view(1, p, kv_heads, hs).requires_grad_()
+        keys, values = repeat_kv(xk, m).transpose(1, 2), repeat_kv(xv, m).transpose(1, 2)
+        scores = F.softmax(torch.matmul(xq.transpose(1, 2), keys.transpose(2, 3)) / r, dim=-1)
+        out = torch.matmul(scores, values).transpose(1, 2).reshape(-1)
+        (out * t64(dxb)).sum().backward()
+        seq = kc.shape[0]
+        att = np.zeros(heads * seq)
+        for h, row in enumerate(scores.detach().numpy().reshape(heads, p)):
+            att[h * seq:h * seq + p] = row
+        dk, dv = np.zeros(kc.shape), np.zeros(vc.shape)
+        dq, *_ = attb(q, kc, vc, att, dxb, pos, hs, m, r, dk, dv, np.zeros(kc.shape),
+                      np.zeros(vc.shape))
+        worst = 0.0
+        for grad, ours in ((xq.grad.numpy().ravel(), dq), (xk.grad.numpy().reshape(p, -1), dk[:p]),
+                           (xv.grad.numpy().reshape(p, -1), dv[:p])):
+            worst = max(worst, float(np.max(np.abs(grad - ours)) / (2.0 ** -40 * np.max(np.abs(grad)))))
+        print(f"check {name}.model_py worst {worst!r}")
+
+    def attb_run(name, hs, m, seq, cache_offs, calls, rows):
+        """llamada_dump's calls into one pair of gradient caches: offsets of
+        the keys, values and their gradients' starts; per call its position
+        and the offset of its query (gradient at +1000 or +100, weights at
+        +2000 or +200); then the rows to print."""
+        width = kv_heads_of(hs, m) * hs
+        kc, vc, dk0, dv0 = (E(o, seq * width, s).reshape(seq, width).astype(np.float64)
+                            for o, s in zip(cache_offs, (16, 16, 1, 1)))
+        dk, dv, dk_mag, dv_mag = dk0.copy(), dv0.copy(), np.abs(dk0), np.abs(dv0)
+        r = float(np.sqrt(np.float32(hs)))
+        k_ds = 0
+        for pos, off, step in calls:
+            q, dxb = E(off, heads_of(hs) * hs, 16), E(off + step, heads_of(hs) * hs, 64)
+            att = weights(off + 2 * step, heads_of(hs), seq, pos)
+            dq, dq_mag, ds, ds_mag = attb(q.astype(np.float64), kc, vc, att.astype(np.float64),
+                                          dxb.astype(np.float64), pos, hs, m, r,
+                                          dk, dv, dk_mag, dv_mag)
+            put_array(f"{name}.p{pos}.dq", 2 * (pos + 1) + hs + 3, dq, dq_mag)
+            put_array(f"{name}.p{pos}.ds", pos + 1 + hs + 3, ds, ds_mag)
+            k_ds = max(k_ds, pos + 1 + hs + 3)
+            if pos > 0:
+                attb_check(f"{name}.p{pos}", q, kc, vc, dxb, pos, hs, m, r)
+        n = len(calls) * m
+        for row in rows:
+            put_array(f"{name}.dk.r{row}", n + 1 + k_ds, dk[row], dk_mag[row])
+            put_array(f"{name}.dv.r{row}", n + 1, dv[row], dv_mag[row])
+
+    n_heads = model.params.n_heads
+    kv_heads = kv_dim // head_size
+
+    def heads_of(hs):
+        return n_heads if hs == head_size else 4
+
+    def kv_heads_of(hs, m):
+        return kv_heads if hs == head_size else 4 // m
+
+    attb_run("atb", head_size, n_heads // kv_heads, seq_len,
+             (300_000, 400_000, 500_000, 600_000),
+             [(seq_len - 1, 700_000, 1000), (7, 710_000, 1000), (0, 720_000, 1000)],
+             (0, 7, 8, seq_len - 1))
+    attb_run("atb.nat", 8, 2, 12, (800_000, 800_300, 800_600, 800_900),
+             [(5, 801_200, 100), (0, 802_200, 100)], (0, 5, 6, 11))
+
 
 if __name__ == "__main__":
     torch.set_num_threads(1)
     if len(sys.argv) == 4 and sys.argv[1] == "loss":
         loss(sys.argv[2], sys.argv[3])
-    elif len(sys.argv) == 3 and sys.argv[1] == "backward":
-        backward(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == "backward":
+        backward(sys.argv[2], sys.argv[3])
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"
-                 "       python tools/torch_ref.py backward <checkpoint.bin>")
+                 "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>")

@@ -111,6 +111,25 @@ is
                     and then DOut'Length = X'Length
                     and then Weight'Length = X'Length;
 
+      --  Backward of SwiGLU (Hb, Hb2), Hb being the gate before it: given
+      --  DH, the gradient with respect to SwiGLU's output, set DHb and DHb2
+      --  to the gradients with respect to the gate and the up projection.
+      --  With x = Hb (j), s = sigmoid (x) as SwiGLU computes it, and silu's
+      --  derivative grouped as PyTorch's silu backward groups it:
+      --    DHb2 (j) := DH (j) * (x * s)
+      --    DHb (j)  := (DH (j) * Hb2 (j)) * (s * (1 + x * (1 - s)))
+      procedure SwiGLU_Backward
+        (DHb  : out Vector_Type;
+         DHb2 : out Vector_Type;
+         DH   : Vector_Type;
+         Hb   : Vector_Type;
+         Hb2  : Vector_Type)
+        with Pre => Hb'Length <= Max_Length
+                    and then DHb'Length = Hb'Length
+                    and then DHb2'Length = Hb'Length
+                    and then DH'Length = Hb'Length
+                    and then Hb2'Length = Hb'Length;
+
    end Vector_Ops;
 
    --  run.c's matmul: Xout := W * X, where W (D, N) maps N inputs to D
@@ -185,6 +204,31 @@ is
                  and then Q'Length mod Head_Size = 0
                  and then K'Length mod Head_Size = 0;
 
+   --  Backward of Rope (Q, K, Pos, Head_Size): DQ and DK, the gradients
+   --  with respect to the rotated Q and K, become in place the gradients
+   --  with respect to Q and K before it.  A rotation's transpose turns the
+   --  other way: each pair turns by minus Rope's angle, with the same
+   --  cosine and the sine negated (exact), so with Rope's products.
+   generic
+      type Q_Index is range <>;
+      type Q_Vector is array (Q_Index range <>) of Real;
+      type K_Index is range <>;
+      type K_Vector is array (K_Index range <>) of Real;
+   procedure Rope_Backward
+     (DQ        : in out Q_Vector;
+      DK        : in out K_Vector;
+      Pos       : Natural;
+      Head_Size : Positive)
+     with Pre => Head_Size mod 2 = 0
+                 and then Head_Size <= Max_Length
+                 and then Pos <= Max_Length
+                 and then DQ'First >= 0
+                 and then DK'First >= 0
+                 and then DQ'Length <= Max_Length
+                 and then DK'Length <= DQ'Length
+                 and then DQ'Length mod Head_Size = 0
+                 and then DK'Length mod Head_Size = 0;
+
    --  One layer's multi-head attention at position Pos, as forward () in
    --  run.c does it inline.  For each query head: score its span of Q
    --  against the cached keys of positions 0 .. Pos (dot product divided
@@ -235,5 +279,76 @@ is
        and then Att'Length <= Max_Length
        and then Att'Length mod Key_Cache'Length (1) = 0
        and then Att'Length / Key_Cache'Length (1) = Q'Length / Head_Size;
+
+   --  Backward of Attention (Xb, Att, Q, Key_Cache, Value_Cache, Pos,
+   --  Head_Size): given DXb, the gradient with respect to Xb, and the
+   --  weights Att that Attention left, set DQ to the gradient with respect
+   --  to Q, and add into rows 0 .. Pos of DKey_Cache and DValue_Cache the
+   --  gradients with respect to those cached keys and values.  For each
+   --  query head, with a its weights, k (t) and v (t) the rows of its
+   --  key/value head, q its span of Q and r = sqrt (Head_Size) as
+   --  Attention takes it:
+   --    da (t) := DXb . v (t)              the weights' gradient
+   --    c      := sum over t of a (t) * da (t)
+   --    ds (t) := (a (t) * (da (t) - c)) / r
+   --                                       the scores' (the softmax's
+   --                                       backward, then the division's)
+   --    DValue_Cache (t) += a (t) * DXb    over the head's span
+   --    DQ               += ds (t) * k (t)  in the order of t
+   --    DKey_Cache (t)   += ds (t) * q
+   --  DAtt is scratch shaped like Att, left holding each head's ds; only
+   --  positions 0 .. Pos of Att are read.  Query heads that share a
+   --  key/value head add into its rows in turn.
+   generic
+      type Q_Index is range <>;
+      type Q_Vector is array (Q_Index range <>) of Real;
+      type Position is range <>;
+      type KV_Index is range <>;
+      type Cache is array (Position range <>, KV_Index range <>) of Real;
+      type Att_Index is range <>;
+      type Att_Vector is array (Att_Index range <>) of Real;
+   procedure Attention_Backward
+     (DQ           : out Q_Vector;       --  (Dim)
+      DKey_Cache   : in out Cache;       --  (Seq_Len, KV_Dim)
+      DValue_Cache : in out Cache;       --  (Seq_Len, KV_Dim)
+      DAtt         : in out Att_Vector;  --  (N_Heads * Seq_Len)
+      DXb          : Q_Vector;           --  (Dim)
+      Att          : Att_Vector;         --  (N_Heads * Seq_Len)
+      Q            : Q_Vector;           --  (Dim)
+      Key_Cache    : Cache;              --  (Seq_Len, KV_Dim)
+      Value_Cache  : Cache;              --  (Seq_Len, KV_Dim)
+      Pos          : Natural;
+      Head_Size    : Positive)
+     with Pre =>
+       --  As Attention's, for every array here.
+       DQ'First >= 0 and then DXb'First >= 0 and then Q'First >= 0
+       and then Att'First >= 0 and then DAtt'First >= 0
+       and then Key_Cache'First (1) >= 0 and then Key_Cache'First (2) >= 0
+       and then Value_Cache'First (1) >= 0
+       and then Value_Cache'First (2) >= 0
+       and then DKey_Cache'First (1) >= 0
+       and then DKey_Cache'First (2) >= 0
+       and then DValue_Cache'First (1) >= 0
+       and then DValue_Cache'First (2) >= 0
+       and then DQ'Length = Q'Length
+       and then DXb'Length = Q'Length
+       and then Q'Length in Head_Size .. Max_Length
+       and then Q'Length mod Head_Size = 0
+       and then Key_Cache'Length (2) in Head_Size .. Max_Length
+       and then Key_Cache'Length (2) mod Head_Size = 0
+       and then (Q'Length / Head_Size)
+                  mod (Key_Cache'Length (2) / Head_Size) = 0
+       and then Key_Cache'Length (1) <= Max_Length
+       and then Value_Cache'Length (1) = Key_Cache'Length (1)
+       and then Value_Cache'Length (2) = Key_Cache'Length (2)
+       and then DKey_Cache'Length (1) = Key_Cache'Length (1)
+       and then DKey_Cache'Length (2) = Key_Cache'Length (2)
+       and then DValue_Cache'Length (1) = Key_Cache'Length (1)
+       and then DValue_Cache'Length (2) = Key_Cache'Length (2)
+       and then Pos < Key_Cache'Length (1)
+       and then Att'Length <= Max_Length
+       and then Att'Length mod Key_Cache'Length (1) = 0
+       and then Att'Length / Key_Cache'Length (1) = Q'Length / Head_Size
+       and then DAtt'Length = Att'Length;
 
 end Llamada.Generic_Kernels;

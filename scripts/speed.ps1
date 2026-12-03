@@ -64,8 +64,9 @@ $variants = [ordered]@{
 }
 
 # Where "proved" adds pragma Suppress (All_Checks): first in each generic
-# body (Vector_Ops, Matmul, Rotate, Rope, Attention, and the two backward
-# matmuls, which llamada doesn't call yet). Each anchor must
+# body (Vector_Ops, Matmul, Rotate, Rope, Attention, and the backward
+# kernels' own: the two backward matmuls, Rope_Backward and
+# Attention_Backward, which llamada doesn't call yet). Each anchor must
 # occur exactly once.
 $suppress = 'pragma Suppress (All_Checks);  --  proved: no check here can fail'
 $kernelEdits = @(
@@ -78,7 +79,9 @@ $kernelEdits = @(
     @("   procedure Matmul_Backward_Input`n     (DX : out In_Vector; DXout : Out_Vector; W : Weights)`n   is`n",
       "      $suppress`n"),
     @("   procedure Matmul_Backward_Weights`n     (DW : in out Weights; DXout : Out_Vector; X : In_Vector)`n   is`n",
-      "      $suppress`n")
+      "      $suppress`n"),
+    @("   is`n      procedure Turn_Q is new", "      $suppress`n"),
+    @("   procedure Attention_Backward`n     (DQ           : out Q_Vector;`n", "      $suppress`n")
 )
 
 function Build-Variant([string]$Name, $V) {

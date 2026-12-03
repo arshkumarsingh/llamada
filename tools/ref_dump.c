@@ -251,6 +251,31 @@ static void rope(float *q, float *k, int pos, int dim, int kv_dim, int head_size
     }
 }
 
+/* RoPE's cosines and sines as forward() computes them, for the backward
+ * piece's oracle (tools/torch_ref.py), which can't reproduce powf, cosf and
+ * sinf bit for bit. rope() above turns pairs (1, 0) into (1 fcr - 0 fci,
+ * 1 fci + 0 fcr), which is (fcr, fci) exactly. For the model's head size
+ * and 8 (llamada_dump's hand-built case), at every position. */
+static void dump_rope_coefficients(Transformer *t) {
+    Config *p = &t->config;
+    int sizes[2] = {p->dim / p->n_heads, 8};
+    for (int s = 0; s < 2; s++) {
+        int hs = sizes[s];
+        float *v = malloc(hs * sizeof(float));
+        for (int pos = 0; pos < p->seq_len; pos++) {
+            for (int i = 0; i < hs; i += 2) {
+                v[i] = 1.0f;
+                v[i + 1] = 0.0f;
+            }
+            rope(v, v, pos, hs, 0, hs);  /* kv_dim 0: only q turns */
+            char name[64];
+            snprintf(name, sizeof name, "rope.hs%d.p%d", hs, pos);
+            vec(name, v, hs);
+        }
+        free(v);
+    }
+}
+
 /* Multihead attention exactly as forward() does it inline (run.c lines
  * 281-319), lifted into a function: s->q, s->att, s->xb, s->key_cache and
  * s->value_cache became parameters, and so did p->n_heads, p->seq_len and
@@ -1328,8 +1353,8 @@ static void dump_encode(Transformer *t) {
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward|sequence|generate|sample|decode|encode>"
-                        " <checkpoint.bin> [tokenizer.bin]\n";
+    const char *usage = "usage: ref_dump <weights|math|kernels|forward|sequence|generate|sample|decode|encode"
+                        "|rope_coefficients> <checkpoint.bin> [tokenizer.bin]\n";
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "%s", usage);
         return 1;
@@ -1344,7 +1369,8 @@ int main(int argc, char *argv[]) {
         strcmp(argv[1], "generate") == 0 ? dump_generate :
         strcmp(argv[1], "sample") == 0 ? dump_sample :
         strcmp(argv[1], "decode") == 0 ? dump_decode :
-        strcmp(argv[1], "encode") == 0 ? dump_encode : NULL;
+        strcmp(argv[1], "encode") == 0 ? dump_encode :
+        strcmp(argv[1], "rope_coefficients") == 0 ? dump_rope_coefficients : NULL;
     if (!dump) {
         fprintf(stderr, "%s", usage);
         return 1;

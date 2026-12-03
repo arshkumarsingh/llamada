@@ -260,7 +260,7 @@ function Test-Shapes {
 # Float overflow checks justified in src/llamada-generic_kernels.adb, over
 # all the instances GNATprove analyses. A new justification changes it, so
 # it has to be made here on purpose.
-$proveJustified = 190
+$proveJustified = 240
 
 function Test-Prove {
     if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
@@ -411,7 +411,10 @@ function Test-Backward {
     New-Item -ItemType Directory -Force out | Out-Null
     cmd /c "bin\llamada_dump.exe backward $Checkpoint > out\backward_ada.txt 2> out\backward_ada.err"
     if ($LASTEXITCODE) { Get-Content out\backward_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python tools\torch_ref.py backward $Checkpoint > out\backward_py.txt 2> out\backward_py.err"
+    # run.c's RoPE cosines and sines, which Python can't compute bit for bit.
+    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
+    if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py backward $Checkpoint out\rope_coefficients.txt > out\backward_py.txt 2> out\backward_py.err"
     if ($LASTEXITCODE) { Get-Content out\backward_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
     $ada = @(Get-Content out\backward_ada.txt)
     $py = @(Get-Content out\backward_py.txt)

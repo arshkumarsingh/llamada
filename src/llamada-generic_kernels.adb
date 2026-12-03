@@ -292,6 +292,61 @@ is
          end;
       end RMS_Norm_Backward;
 
+      procedure SwiGLU_Backward
+        (DHb  : out Vector_Type;
+         DHb2 : out Vector_Type;
+         DH   : Vector_Type;
+         Hb   : Vector_Type;
+         Hb2  : Vector_Type)
+      is
+      begin
+         --  Two passes.  The first leaves silu (x) in DHb2 and silu's
+         --  derivative in DHb: products of x with values in 0 .. 1, and 1
+         --  plus one, so no larger than x, which the provers show from
+         --  Sigmoid's contract.  The second multiplies the gradient in:
+         --  products nothing bounds, whose justified overflow checks the
+         --  provers then try on plain stored floats.  With the sigmoid in
+         --  view, cvc5 ran eleven minutes on one without finishing.
+
+         --  Zeroed first only so that flow analysis sees DHb2 initialized:
+         --  the loop writes it through an offset.
+         DHb2 := (others => 0.0);
+         for J in DHb'Range loop
+            declare
+               K : constant Index'Base := Hb'First + (J - DHb'First);
+               X : constant Real := Hb (K);
+               --  SwiGLU's sigmoid, from the same Math function.
+               S : constant Real := Math.Sigmoid (X);
+            begin
+               DHb2 (DHb2'First + (K - Hb'First)) := X * S;
+               DHb (J) := S * (1.0 + X * (1.0 - S));
+            end;
+         end loop;
+
+         for J in DHb'Range loop
+            declare
+               K    : constant Index'Base := Hb'First + (J - DHb'First);
+               I2   : constant Index'Base := DHb2'First + (K - Hb'First);
+               G    : constant Real := DH (DH'First + (K - Hb'First));
+               Up   : constant Real := Hb2 (Hb2'First + (K - Hb'First));
+               G_Up : constant Real := G * Up;
+               pragma Annotate
+                 (GNATprove, Intentional, "float overflow check might fail",
+                  "gradient times up projection: unbounded");
+            begin
+               DHb2 (I2) := G * DHb2 (I2);
+               pragma Annotate
+                 (GNATprove, Intentional, "float overflow check might fail",
+                  "gradient times silu: unbounded");
+               DHb (J) := G_Up * DHb (J);
+               pragma Annotate
+                 (GNATprove, Intentional, "float overflow check might fail",
+                  "gradient times up projection times silu's derivative:"
+                  & " unbounded");
+            end;
+         end loop;
+      end SwiGLU_Backward;
+
    end Vector_Ops;
 
    procedure Matmul (Xout : out Out_Vector; X : In_Vector; W : Weights) is
@@ -423,6 +478,34 @@ is
          end;
       end loop;
    end Rope;
+
+   procedure Rope_Backward
+     (DQ        : in out Q_Vector;
+      DK        : in out K_Vector;
+      Pos       : Natural;
+      Head_Size : Positive)
+   is
+      procedure Turn_Q is new Rotate (Q_Index, Q_Vector);
+      procedure Turn_K is new Rotate (K_Index, K_Vector);
+   begin
+      for Pair in 0 .. DQ'Length / 2 - 1 loop
+         declare
+            I        : constant Natural := 2 * Pair;
+            Head_Dim : constant Natural := I mod Head_Size;
+            --  Rope's angle, cosine and sine, from the same Math functions.
+            Val      : constant Real :=
+              Math.Rope_Angle (Pos, Head_Dim, Head_Size);
+            Fcr      : constant Real := Math.Cos (Val);
+            Fci      : constant Real := Math.Sin (Val);
+         begin
+            --  Turned by minus the angle: v0 fcr + v1 fci, v1 fcr - v0 fci.
+            Turn_Q (DQ, DQ'First + Q_Index'Base (I), Fcr, -Fci);
+            if I < DK'Length then
+               Turn_K (DK, DK'First + K_Index'Base (I), Fcr, -Fci);
+            end if;
+         end;
+      end loop;
+   end Rope_Backward;
 
    --  Lemmas for Attention's index arithmetic.  The facts are nonlinear,
    --  which the solvers prove alone but not inside Attention's body; each
@@ -568,5 +651,147 @@ is
          end;
       end loop;
    end Attention;
+
+   procedure Attention_Backward
+     (DQ           : out Q_Vector;
+      DKey_Cache   : in out Cache;
+      DValue_Cache : in out Cache;
+      DAtt         : in out Att_Vector;
+      DXb          : Q_Vector;
+      Att          : Att_Vector;
+      Q            : Q_Vector;
+      Key_Cache    : Cache;
+      Value_Cache  : Cache;
+      Pos          : Natural;
+      Head_Size    : Positive)
+   is
+      Seq_Len  : constant Positive := Key_Cache'Length (1);
+      N_Heads  : constant Positive := Q'Length / Head_Size;
+      KV_Heads : constant Positive := Key_Cache'Length (2) / Head_Size;
+      KV_Mul   : constant Positive := N_Heads / KV_Heads;
+      --  Attention's divisor, sqrtf (head_size): at least 1.
+      Root     : constant Real := Math.Sqrt (Real (Head_Size));
+   begin
+      --  The shapes, multiplied out, as in Attention.
+      Lemma_Exact_Division (Long (Q'Length), Long (Head_Size));
+      Lemma_Exact_Division (Long (Key_Cache'Length (2)), Long (Head_Size));
+      Lemma_Exact_Division (Long (N_Heads), Long (KV_Heads));
+      Lemma_Exact_Division (Long (Att'Length), Long (Seq_Len));
+
+      --  Each head adds its terms into its own span.
+      DQ := (others => 0.0);
+
+      for H in 0 .. N_Heads - 1 loop
+         --  Each head's spans lie inside the vectors, the caches and Att.
+         Lemma_Span
+           (Long (H), Long (N_Heads), Long (Head_Size), Long (Q'Length));
+         Lemma_Group (Long (H), Long (KV_Heads), Long (KV_Mul));
+         Lemma_Span
+           (Long (H / KV_Mul), Long (KV_Heads), Long (Head_Size),
+            Long (Key_Cache'Length (2)));
+         Lemma_Span
+           (Long (H), Long (N_Heads), Long (Seq_Len), Long (Att'Length));
+         declare
+            Span    : constant Natural := H * Head_Size;
+            --  The key/value head's columns start here: h / kv_mul.
+            Col     : constant Natural := (H / KV_Mul) * Head_Size;
+            A_First : constant Att_Index'Base :=
+              Att'First + Att_Index'Base (H * Seq_Len);
+            D_First : constant Att_Index'Base :=
+              DAtt'First + Att_Index'Base (H * Seq_Len);
+            C       : Real := 0.0;
+         begin
+            --  da (t), kept in DAtt, and c.
+            for T in 0 .. Pos loop
+               declare
+                  DA : Real := 0.0;
+               begin
+                  for I in 0 .. Head_Size - 1 loop
+                     DA := DA
+                       + DXb (DXb'First + Q_Index'Base (Span + I))
+                         * Value_Cache
+                             (Value_Cache'First (1) + Position'Base (T),
+                              Value_Cache'First (2) + KV_Index'Base (Col + I));
+                     pragma Annotate
+                       (GNATprove, Intentional,
+                        "float overflow check might fail",
+                        "dot product of a gradient and a value: unbounded");
+                  end loop;
+                  DAtt (D_First + Att_Index'Base (T)) := DA;
+                  C := C + Att (A_First + Att_Index'Base (T)) * DA;
+                  pragma Annotate
+                    (GNATprove, Intentional,
+                     "float overflow check might fail",
+                     "weights times gradients, summed: unbounded");
+               end;
+            end loop;
+
+            --  ds (t), in place of da (t).
+            for T in 0 .. Pos loop
+               declare
+                  At_T : constant Att_Index'Base :=
+                    D_First + Att_Index'Base (T);
+                  A    : constant Real := Att (A_First + Att_Index'Base (T));
+               begin
+                  DAtt (At_T) := (A * (DAtt (At_T) - C)) / Root;
+                  pragma Annotate
+                    (GNATprove, Intentional,
+                     "float overflow check might fail",
+                     "a weight times a difference of gradients: unbounded");
+               end;
+            end loop;
+
+            --  The values', the query's and the keys' gradients, t by t.
+            for T in 0 .. Pos loop
+               declare
+                  A  : constant Real := Att (A_First + Att_Index'Base (T));
+                  DS : constant Real := DAtt (D_First + Att_Index'Base (T));
+               begin
+                  for I in 0 .. Head_Size - 1 loop
+                     declare
+                        G  : constant Real :=
+                          DXb (DXb'First + Q_Index'Base (Span + I));
+                        QI : constant Real :=
+                          Q (Q'First + Q_Index'Base (Span + I));
+                        K  : constant Real :=
+                          Key_Cache
+                            (Key_Cache'First (1) + Position'Base (T),
+                             Key_Cache'First (2) + KV_Index'Base (Col + I));
+                        DQ_I : constant Q_Index'Base :=
+                          DQ'First + Q_Index'Base (Span + I);
+                        V_Row : constant Position'Base :=
+                          DValue_Cache'First (1) + Position'Base (T);
+                        V_Col : constant KV_Index'Base :=
+                          DValue_Cache'First (2) + KV_Index'Base (Col + I);
+                        K_Row : constant Position'Base :=
+                          DKey_Cache'First (1) + Position'Base (T);
+                        K_Col : constant KV_Index'Base :=
+                          DKey_Cache'First (2) + KV_Index'Base (Col + I);
+                     begin
+                        DValue_Cache (V_Row, V_Col) :=
+                          DValue_Cache (V_Row, V_Col) + A * G;
+                        pragma Annotate
+                          (GNATprove, Intentional,
+                           "float overflow check might fail",
+                           "weight times gradient, accumulated: unbounded");
+                        DQ (DQ_I) := DQ (DQ_I) + DS * K;
+                        pragma Annotate
+                          (GNATprove, Intentional,
+                           "float overflow check might fail",
+                           "scores' gradients times keys, summed: unbounded");
+                        DKey_Cache (K_Row, K_Col) :=
+                          DKey_Cache (K_Row, K_Col) + DS * QI;
+                        pragma Annotate
+                          (GNATprove, Intentional,
+                           "float overflow check might fail",
+                           "score's gradient times query, accumulated:"
+                           & " unbounded");
+                     end;
+                  end loop;
+               end;
+            end loop;
+         end;
+      end loop;
+   end Attention_Backward;
 
 end Llamada.Generic_Kernels;

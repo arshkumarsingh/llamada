@@ -67,7 +67,12 @@ it, then stop for the user's review before starting the next.
   a kernel's checks with `--limit-lines` and one `--prover` at a time
   (the `max steps` line of `gnatprove.out` doesn't track it); where a
   conversion hides a float's range, state it once with `pragma Assert`
-  (as in `Cross_Entropy_Backward`). Run-time assertion
+  (as in `Cross_Entropy_Backward`). Keep a justified product out of view
+  of a `Math` function's contract: with `Sigmoid` in view, cvc5 ran
+  eleven minutes on one without finishing (`SwiGLU_Backward` now works
+  in two passes). The `.spark` files keep each prover's time per check.
+  Try a new kernel's lines alone (`--limit-lines`) before the full proof,
+  with a hang guard for that experiment only. Run-time assertion
   policy goes in `llamada.adc`: a pragma in `Llamada.Generic_Kernels`'
   package body, outside the generic bodies, reaches no instance (one
   first in each generic body does). Time one sampled development run
@@ -106,7 +111,11 @@ it, then stop for the user's review before starting the next.
   the oracle, not us. Each is fed from the weights, and mutated to fail
   before it is trusted, a dropped term in a sum included: such a bound
   can't see one term of a sum longer than about 4,096 (1/k < k u), so
-  give each kernel a case with a shorter sum. Ask before
+  give each kernel a case with a shorter sum. Inputs Python can't
+  reproduce bit for bit come from the C side or are built so it can:
+  RoPE's cosines and sines from `ref_dump rope_coefficients`; attention's
+  weights from float operations numpy repeats in the same order (no
+  `np.sum`, which adds pairwise). Ask before
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against the CPU path within a tolerance, never
   instead of it.
