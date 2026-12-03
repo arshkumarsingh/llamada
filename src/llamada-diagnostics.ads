@@ -53,6 +53,16 @@ package Llamada.Diagnostics is
    procedure Dump_Loss
      (Path : String; C : Llamada.Model.Config; Sequences : String);
 
+   --  Piece "backward", checked against PyTorch's autograd in float64 of
+   --  model.py's operations (tools/torch_ref.py), within per-element
+   --  bounds: each backward kernel on inputs taken from the weights,
+   --  through the Natural instances with arrays away from index 0 and
+   --  through the typed ones (every weight shape, the classifier's
+   --  included), the weights' gradients accumulated twice from a non-zero
+   --  start.  Values in decimal, 9 significant digits.  Loaded from Path,
+   --  whose header is C.
+   procedure Dump_Backward (Path : String; C : Llamada.Model.Config);
+
    --  Piece "generate": greedy and seeded sampled generation at the level
    --  of token ids, from an empty prompt and from prompts given as ids,
    --  plus argmax ties.  Through the typed engine, loaded from Path, whose

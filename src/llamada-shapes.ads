@@ -75,6 +75,21 @@ is
      (Logits : Vocab_Array; Target : Vocab_Index) return Real
      renames Vocab_Ops.Cross_Entropy;
 
+   --  Backward kernels, for training.
+   procedure Cross_Entropy_Backward
+     (DLogits : out Vocab_Array;
+      Logits  : Vocab_Array;
+      Target  : Vocab_Index;
+      Count   : Positive)
+     renames Vocab_Ops.Cross_Entropy_Backward;
+   procedure RMS_Norm_Backward
+     (DX      : out Dim_Array;
+      DWeight : in out Dim_Array;
+      DOut    : Dim_Array;
+      X       : Dim_Array;
+      Weight  : Dim_Array)
+     renames Dim_Ops.RMS_Norm_Backward;
+
    procedure Matmul is new Generic_Kernels.Matmul          --  Wq, Wo
      (Dim_Index, Dim_Index, Dim_Array, Dim_Array, Dim_Dim_Matrix);
    procedure Matmul is new Generic_Kernels.Matmul          --  Wk, Wv
@@ -85,6 +100,38 @@ is
      (Dim_Index, Hidden_Index, Dim_Array, Hidden_Array, Dim_Hidden_Matrix);
    procedure Matmul is new Generic_Kernels.Matmul          --  classifier
      (Vocab_Index, Dim_Index, Vocab_Array, Dim_Array, Vocab_Dim_Matrix);
+
+   --  Their backward kernels, for training: one of each per weight shape.
+   procedure Matmul_Backward_Input is new
+     Generic_Kernels.Matmul_Backward_Input
+       (Dim_Index, Dim_Index, Dim_Array, Dim_Array, Dim_Dim_Matrix);
+   procedure Matmul_Backward_Input is new
+     Generic_Kernels.Matmul_Backward_Input
+       (KV_Index, Dim_Index, KV_Array, Dim_Array, KV_Dim_Matrix);
+   procedure Matmul_Backward_Input is new
+     Generic_Kernels.Matmul_Backward_Input
+       (Hidden_Index, Dim_Index, Hidden_Array, Dim_Array, Hidden_Dim_Matrix);
+   procedure Matmul_Backward_Input is new
+     Generic_Kernels.Matmul_Backward_Input
+       (Dim_Index, Hidden_Index, Dim_Array, Hidden_Array, Dim_Hidden_Matrix);
+   procedure Matmul_Backward_Input is new
+     Generic_Kernels.Matmul_Backward_Input
+       (Vocab_Index, Dim_Index, Vocab_Array, Dim_Array, Vocab_Dim_Matrix);
+   procedure Matmul_Backward_Weights is new
+     Generic_Kernels.Matmul_Backward_Weights
+       (Dim_Index, Dim_Index, Dim_Array, Dim_Array, Dim_Dim_Matrix);
+   procedure Matmul_Backward_Weights is new
+     Generic_Kernels.Matmul_Backward_Weights
+       (KV_Index, Dim_Index, KV_Array, Dim_Array, KV_Dim_Matrix);
+   procedure Matmul_Backward_Weights is new
+     Generic_Kernels.Matmul_Backward_Weights
+       (Hidden_Index, Dim_Index, Hidden_Array, Dim_Array, Hidden_Dim_Matrix);
+   procedure Matmul_Backward_Weights is new
+     Generic_Kernels.Matmul_Backward_Weights
+       (Dim_Index, Hidden_Index, Dim_Array, Hidden_Array, Dim_Hidden_Matrix);
+   procedure Matmul_Backward_Weights is new
+     Generic_Kernels.Matmul_Backward_Weights
+       (Vocab_Index, Dim_Index, Vocab_Array, Dim_Array, Vocab_Dim_Matrix);
 
    procedure Rope is new Generic_Kernels.Rope
      (Q_Index => Dim_Index, Q_Vector => Dim_Array,

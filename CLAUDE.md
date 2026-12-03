@@ -59,7 +59,15 @@ it, then stop for the user's review before starting the next.
   small ghost lemma in `Long_Long_Integer`, not inline assertions. Pass
   `--RTS` (from `gcc -print-file-name=adainclude`), prove with `--steps`
   and all provers, never a time limit, and clear
-  `obj/<profile>/gnatprove` after renaming a unit. Run-time assertion
+  `obj/<profile>/gnatprove` after renaming a unit. A justified check
+  still goes to every prover, and z3 once took 80 minutes to fail one:
+  give a helper subprogram the bounds its callers know (`Rotate`'s
+  `Fcr`, `Fci`), so only really unbounded values are justified. Keep
+  every check provable by some prover well under the step limit: measure
+  a kernel's checks with `--limit-lines` and one `--prover` at a time
+  (the `max steps` line of `gnatprove.out` doesn't track it); where a
+  conversion hides a float's range, state it once with `pragma Assert`
+  (as in `Cross_Entropy_Backward`). Run-time assertion
   policy goes in `llamada.adc`: a pragma in `Llamada.Generic_Kernels`'
   package body, outside the generic bodies, reaches no instance (one
   first in each generic body does). Time one sampled development run
@@ -91,7 +99,14 @@ it, then stop for the user's review before starting the next.
   checked against llama2.c's `model.py` within a stated tolerance and
   against float64 finite differences, also the user's choice. Those
   pieces' bounds are fixed in `check.ps1`, with their reasoning, before
-  the first comparison; the OK line prints how close it came. Ask before
+  the first comparison; the OK line prints how close it came. A backward
+  kernel's elements are compared with PyTorch's float64 autograd within
+  gamma_k times a magnitude plus 2^-147, k and the magnitude derived
+  beside the kernel in `tools/torch_ref.py`; finite differences check
+  the oracle, not us. Each is fed from the weights, and mutated to fail
+  before it is trusted, a dropped term in a sum included: such a bound
+  can't see one term of a sum longer than about 4,096 (1/k < k u), so
+  give each kernel a case with a shorter sum. Ask before
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against the CPU path within a tolerance, never
   instead of it.

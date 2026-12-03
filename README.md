@@ -30,8 +30,9 @@ instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
 `shapes` check tries 13). The kernels are proved in SPARK: GNATprove
 proves every index, range, overflow, division and initialization check
 in them, for the engine's typed instances with any `Config` that
-`Read_Config` accepts (the `prove` check), with 104 float overflow checks
-justified rather than proved. And the speed experiment: Ada's run-time
+`Read_Config` accepts (the `prove` check), with 190 float overflow checks
+justified rather than proved (92 when milestone 5 ended; the training
+kernels since have added theirs). And the speed experiment: Ada's run-time
 checks cost about a third of the speed (the release build runs at 0.64
 of `run.c`'s), nearly all of it in the kernels, and with the checks of
 the proved kernels suppressed, the rest kept, `llamada` runs as fast as
@@ -43,7 +44,12 @@ whole sequence through the model layer by layer, keeping every activation
 the backward pass will need, and gives `run.c`'s logits bit for bit (the
 `sequence` check). Its loss is `model.py`'s cross-entropy, checked against
 llama2.c's own PyTorch model run on the same weights and tokens (the
-`loss` check). Next: the backward pass.
+`loss` check). The backward pass has begun with its kernels for the loss,
+RMS norm and matmul (input and weight gradients), each checked against
+PyTorch's autograd in float64 within a bound derived from its float32
+rounding (the `backward` check), and proved in SPARK with the rest. Next:
+the backward kernels for attention, SwiGLU and RoPE, then the whole
+backward pass against `model.py`'s.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -58,10 +64,11 @@ OK   weights  42 lines match run.c bit for bit
 OK   math     2821 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
 OK   shapes   the engine compiles; all 17 wrong statements are type errors on their own line
-OK   prove    858 checks: 754 proved, 104 float overflow checks justified
+OK   prove    1404 checks: 1214 proved, 190 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
 OK   loss     24594 lines within bounds of model.py: cross-entropy at 0.38 of its bound, logits within 2.9e-5, losses within 4.9e-5
+OK   backward 135809 gradient values within bounds of float64 autograd (worst at 0.80 of its bound); the oracle's own checks at 0.10 of theirs
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -69,10 +76,12 @@ OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
 ```
 
-The release build runs this in about eight minutes, six and a half of
-them `prove`; the development build (`-Og`, every check on) takes over
-twenty, since `encode`, `generate` and `text` run thousands of encodings
-and thousands of positions with every check on. On this laptop
+The release build runs this in about 24 minutes, nearly all of them
+`prove` (six and a half before the backward kernels, whose unbounded
+float checks every prover has to fail before they count as justified);
+the development build (`-Og`, every check on) takes longer still, since
+`encode`, `generate` and `text` run thousands of encodings and thousands
+of positions with every check on. On this laptop
 the development build's `forward` dump has taken anywhere from about
 16 s to 60 s, from the same compiled objects; the cause isn't known, so
 single timings mean little.
@@ -126,7 +135,10 @@ loaded in   24 ms
      (bit-identical to `run.c`, both builds)
    - [x] The loss: `model.py`'s cross-entropy, within bounds of `model.py`
      and of its exact value (both builds)
-   - [ ] The backward pass, AdamW; then the GPU
+   - [x] Backward kernels for the loss, RMS norm and matmul, within
+     derived bounds of float64 autograd (both builds), proved in SPARK
+   - [ ] The rest of the backward pass (attention, SwiGLU, RoPE, then
+     the whole of it against `model.py`), AdamW; then the GPU
 
 ## How it is checked
 
@@ -203,6 +215,24 @@ loaded in   24 ms
   position must be within 1e-3 of ours (which are `run.c`'s), so its
   loader is checked before its losses count; then its loss at every
   position, and their mean, within 2e-4. The story's mean loss is 1.4956.
+  The `backward` piece checks each backward kernel on its own, fed from
+  the weights: `Matmul_Backward_Input` (W'g, for all five weight shapes
+  and a `Natural` instance on offset bounds), `Matmul_Backward_Weights`
+  (two gradients accumulated into a copy of the weights; whole rows, the
+  first and last among them), `RMS_Norm_Backward` (two gradients through
+  one norm, accumulating its weight gradient; activations scaled down to
+  where the norm's epsilon matters) and `Cross_Entropy_Backward` (the
+  loss piece's scales, a tie, a single logit). The exact values come
+  from PyTorch's autograd in float64, through `model.py`'s operations, on
+  the same float32 inputs, so ours is compared with the true derivative
+  rather than with another float32 rounding of it. Each element must be
+  within γ_k × magnitude + 2^-147: Higham's first-order bound, with k
+  the rounding steps that element's float32 arithmetic takes (the length
+  of the sum for an input gradient, 3 for a weight accumulated twice, 4n
+  + 23 for RMS norm's dx; each derived beside its kernel in
+  `torch_ref.py`). The oracle is checked too: float64 central differences
+  at a few elements of every case must agree with its autograd, and
+  `model.py`'s own float32 `RMSNorm` with the float64 formula it uses.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -226,9 +256,9 @@ loaded in   24 ms
   accepts, and on `Llamada.Kernels`, the `Natural` instances. Every
   index, range, overflow, division-by-zero and initialization check must
   be proved. The float overflow checks of sums and products of
-  activations and weights, which nothing bounds, are justified in the
-  source instead, and their number (104) is pinned, so a new one has to
-  be added on purpose. The proofs rest on the contracts of `Llamada.Math`,
+  activations, weights and gradients, which nothing bounds, are justified
+  in the source instead, and their number (190) is pinned, so a new one
+  has to be added on purpose. The proofs rest on the contracts of `Llamada.Math`,
   which GNATprove trusts: `Sqrt` is non-negative, positive for a
   positive input and at least 1 for an input of at least 1; `Pow`, on
   RoPE's domain, is in [1, X]; `Cos` and `Sin` are in [-1, 1]; `Sigmoid`
@@ -327,7 +357,11 @@ loaded in   24 ms
   weight-length precondition (12), `Sqrt` without "positive in, positive
   out" (6 divisions by zero, in the typed and the `Natural` instances
   alike), and SwiGLU's justification removed (6 unproved, and 86
-  justified against the pinned 92). `Rope_Angle` as `pos / pow (...)`
+  justified against the pinned 92); and since the backward kernels, an
+  off-by-one row in `Matmul_Backward_Weights` (7 unproved: an index check
+  in all six instances, and an overflow in the `Natural` one) together
+  with the loss gradient divided by N - 1 (12: a division by zero and an
+  overflow in each instance). `Rope_Angle` as `pos / pow (...)`
   instead of `pos * (1 / pow (...))` failed 48 of the 68 `rope_angle`
   lines of `math`, each by an ulp or so. For `sequence`: the gate kept
   after SwiGLU instead of before failed exactly the 12 `hb` lines (6
@@ -344,7 +378,23 @@ loaded in   24 ms
   the first logits line, before any loss was compared; the mean taken
   over the whole context failed the short window's mean line; and `log`
   one ulp toward zero failed all 608 `log` lines of `math`. Without
-  Python on the PATH the piece fails, saying why.
+  Python on the PATH the piece fails, saying why. For `backward`,
+  counting every element rather than each line's first failure: the
+  weight gradient assigned instead of accumulated failed all 412 weight
+  lines, every element, by 668 to 5.6 million times its bound; the
+  input gradient without its last row failed 240 lines, 1,898 of the
+  1,920 elements of the five shorter sums (by 1.03 to 1,200 times), and
+  none of the classifier's. One term of 32,000 is about 1/k of the
+  magnitude, under γ_k ≈ k u whenever k is above about 4,096 (k² = 1/u),
+  so a first-order bound can't see one term dropped from a sum that long;
+  the five shorter cases run the same generic body. RMS norm's last term
+  left out of its sum D failed 101 of the 144 dx lines, 546 of their
+  1,152 elements, by at most 1.8 times in the first case, 7.3 on offset
+  bounds and 59 in the second, and none with activations near the norm's
+  epsilon: dx's bound (k = 4n + 23) is loose, as the unmutated arrays
+  come within only about 0.013 of it. The s³ term added instead of
+  subtracted failed 110 lines (up to 6,670 times), and the loss gradient
+  divided by one position more 9,454.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -431,7 +481,9 @@ How the script makes sure of what it measures:
   pragma once in the enclosing package body changed none of the counts
   (see "Things that bite"). Preconditions fail through another routine,
   so for them it counts "failed precondition" messages naming
-  `llamada-generic_kernels`: 57 in `proved_pre`, none in the others.
+  `llamada-generic_kernels`: 58 in `proved_pre` (one more since the
+  timed session, for `Rotate`'s bounds on Fcr and Fci, which have a
+  source line of their own), none in the others.
 - **Each build still gives `run.c`'s output:** `check.ps1 -Piece text
   -Llamada <build>` (its 48 command lines), the error paths (missing,
   truncated and malformed checkpoints) as in `checks`, and every timed
@@ -512,7 +564,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code |
-| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, and the `backward` piece's exact gradients and bounds |
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
@@ -707,7 +759,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   divide by zero or read uninitialized data, for every valid shape. It
   says nothing about whether they compute the right numbers; that is
   what the dumps' bit-for-bit comparisons with `run.c` are for. And it
-  leaves out the 104 justified float overflow checks, the bodies of
+  leaves out the 190 justified float overflow checks, the bodies of
   `Llamada.Math` (trusted through their contracts), and everything
   outside the kernels: the engine, sampling, the tokenizer and the
   command line are not SPARK.
@@ -720,10 +772,20 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   checks into 15. The `prove` piece clears the directory first.
 - **Step limits, not time limits.** With time limits, which checks get
   proved depends on how fast the machine is that minute, and this
-  laptop's speed varies about 4x. The `prove` piece allows 100,000 steps,
-  about 4 times what the hardest proved check needs (26,906). Two runs
-  from a clean directory gave identical results, in about 6.5 minutes
-  each.
+  laptop's speed varies about 4x. The `prove` piece allows 100,000
+  steps. The "max steps used for successful proof" line in
+  `gnatprove.out` read 26,906 when milestone 5 ended, and 76,788 in each
+  of three runs of the backward kernels' final source, in both
+  profiles. It is no
+  measure of the margin: the per-check records (the `.spark` files) show
+  several provers succeeding on one check with very different step
+  counts, and the line is neither the largest of them (Alt-Ergo spends
+  90,498 on an `Attention` check cvc5 proves in 18) nor the largest of
+  each check's smallest. Measured directly instead (`--limit-lines` and
+  one `--prover`): Alt-Ergo alone proves `Cross_Entropy_Backward`'s two
+  divisions and `RMS_Norm_Backward`'s division by n, the backward
+  kernels' slowest checks, in at most 38,637 steps. The whole proof
+  takes about 22 minutes.
 - **Nonlinear arithmetic needs lemmas.** That a query head's span ends
   inside Q (`H * Head_Size + Head_Size <= Q'Length`, given `H < N_Heads`
   and `N_Heads * Head_Size = Q'Length`) is easy for a solver alone and
@@ -746,6 +808,26 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   and only float overflow may be justified. So the kernel converts
   `Long_Float'Min (Sum, Long_Float (Real'Last))`, a minimum that never
   binds.
+- **A justified check still goes to every prover.** `pragma Annotate`
+  justifies a check only once the provers have failed it, and how long
+  failing takes isn't bounded by the step limit the way proving is.
+  Adding the backward kernels changed the context of an old goal that
+  can't be proved, `V1 * Fci` in RoPE's `Rotate` (its contract said
+  nothing of `Fci`, though every caller passes a sine), and z3 took about
+  80 minutes to give up on it: the whole proof took 94 minutes instead
+  of about 21. Giving `Rotate` the bounds its callers already know
+  (`Fcr` and `Fci` in [-1, 1], `Math.Cos`'s and `Math.Sin`'s
+  postconditions) made its four products true goals, proved in a few
+  thousand steps; only the sum and the difference stay justified.
+- **Conversions hide ranges from the provers.** In
+  `Cross_Entropy_Backward`, every check after `Real (Count)` or the
+  probability's conversion from float64 rederived the value's range
+  through the conversion, and only cvc5 proved `G / N`, in 85,485 of
+  the 100,000 steps allowed. Stating each range once, with `pragma
+  Assert` (the sum and N at least 1; the exponential, the float64
+  probability and P in [0, 1]; G in [-1, 1]), each proved in a few
+  thousand steps at most, let Alt-Ergo prove every check there, the
+  slowest in 38,637 steps.
 - **Logits too far apart to subtract.** With a logit at the largest
   float and the target at the most negative, `Cross_Entropy`'s logit minus
   the largest overflows: a release build returns an infinite loss, and a
@@ -771,7 +853,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   holds the generic bodies, so one `pragma Suppress (All_Checks)` at the
   top of it reached no instance: the `proved` build first came out with
   exactly `checks`' 301 check sites. `speed.ps1` puts one first in each
-  generic body (`Vector_Ops`, `Matmul`, `Rotate`, `Rope`, `Attention`),
+  generic body (`Vector_Ops`, `Matmul`, `Rotate`, `Rope`, `Attention`, the backward matmuls),
   and checks the counts every time. Under `-gnatp` some calls to
   `__gnat_rcheck_*` stay: explicit `raise` statements (`Ada.Numerics`'
   domain errors, in its instance in `Math`) and finalization's

@@ -18,16 +18,16 @@ procedure Llamada_Dump is
 
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
-     (Info, Weights, Math, Kernels, Forward, Sequence, Loss, Generate,
-      Sample, Decode, Encode);
+     (Info, Weights, Math, Kernels, Forward, Sequence, Loss, Backward,
+      Generate, Sample, Decode, Encode);
 
    procedure Usage is
    begin
       Put_Line
         (Standard_Error,
          "usage: llamada_dump"
-         & " <info|weights|math|kernels|forward|sequence|generate|sample"
-         & "|decode|encode>"
+         & " <info|weights|math|kernels|forward|sequence|backward|generate"
+         & "|sample|decode|encode>"
          & " <checkpoint.bin> [tokenizer.bin]"
          & ASCII.LF
          & "       llamada_dump loss <checkpoint.bin> <sequences.txt>");
@@ -69,6 +69,8 @@ begin
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);
+      when Backward =>
+         Llamada.Diagnostics.Dump_Backward (Argument (2), CP.Cfg);
       when Loss     =>
          if Argument_Count = 3 then
             Llamada.Diagnostics.Dump_Loss

@@ -22,7 +22,9 @@
 # The "loss" piece checks what run.c doesn't compute against llama2.c's own
 # PyTorch model (tools/torch_ref.py runs ref/llama2.c/model.py), within
 # bounds fixed here rather than bit for bit. Needs python with torch and
-# numpy (README: Setup).
+# numpy (README: Setup). The "backward" piece does the same for the
+# backward kernels, against PyTorch's autograd in float64, each element
+# within a bound of its float32 rounding error (see Test-Backward).
 #
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
@@ -39,8 +41,8 @@
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
-                 'forward', 'sequence', 'loss', 'generate', 'sample',
-                 'decode', 'encode', 'text')]
+                 'forward', 'sequence', 'loss', 'backward', 'generate',
+                 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
@@ -51,7 +53,8 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
-       'sequence', 'loss', 'generate', 'sample', 'decode', 'encode', 'text'
+       'sequence', 'loss', 'backward', 'generate', 'sample', 'decode',
+       'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -257,7 +260,7 @@ function Test-Shapes {
 # Float overflow checks justified in src/llamada-generic_kernels.adb, over
 # all the instances GNATprove analyses. A new justification changes it, so
 # it has to be made here on purpose.
-$proveJustified = 104
+$proveJustified = 190
 
 function Test-Prove {
     if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
@@ -274,7 +277,7 @@ function Test-Prove {
     # Stale result files (of units since renamed) count in the summary.
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     $command = "alr gnatprove -f -u llamada-kernel_proofs.adb -u llamada-kernels.ads" +
-               " ""--RTS=$rts"" --mode=silver -j0 --prover=all --steps=100000" +
+               " ""--RTS=$rts"" --mode=silver -j0 --prover=cvc5,altergo,z3 --steps=100000" +
                " --timeout=0 --checks-as-errors=on --report=fail --output=brief"
     cmd /c "$command > out\prove.log 2>&1"
     $code = $LASTEXITCODE
@@ -388,7 +391,105 @@ function Test-Loss {
     return @($bad, $n, $xentWorst, $logitsMax, $lossMax)
 }
 
+# The "backward" piece: for each element of each backward kernel's output,
+# torch_ref.py prints the exact value (PyTorch's autograd in float64, on
+# the same float32 inputs) and a magnitude, and per output array a count k
+# of the rounding steps its float32 arithmetic takes (derived beside each
+# kernel in torch_ref.py). Each element must satisfy
+#   |llamada - exact| <= gamma_k * magnitude + 2^-147,  gamma_k = k u / (1 - k u)
+# with u = 2^-24: Higham's first-order bound, plus a few subnormals for
+# what float32 rounds to zero and float64 keeps. Its finite differences
+# (float64, against autograd) and its check of model.py's float32 RMSNorm
+# against the float64 formula print a ratio that must be at most 1.
+function Test-Backward {
+    $none = @(1, 0, 0.0, 0.0)
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    New-Item -ItemType Directory -Force out | Out-Null
+    cmd /c "bin\llamada_dump.exe backward $Checkpoint > out\backward_ada.txt 2> out\backward_ada.err"
+    if ($LASTEXITCODE) { Get-Content out\backward_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py backward $Checkpoint > out\backward_py.txt 2> out\backward_py.err"
+    if ($LASTEXITCODE) { Get-Content out\backward_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    $ada = @(Get-Content out\backward_ada.txt)
+    $py = @(Get-Content out\backward_py.txt)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $u = [Math]::Pow(2, -24)
+    $floor = [Math]::Pow(2, -147)
+    $bad = 0; $compared = 0; $worst = 0.0; $oracleWorst = 0.0; $k = 0; $ai = 0
+    function Read-Number([string]$s) {
+        $v = 0.0
+        if (-not [double]::TryParse($s, [Globalization.NumberStyles]::Float, $inv, [ref]$v) -or
+            [double]::IsNaN($v) -or [double]::IsInfinity($v)) { return $null }
+        return $v
+    }
+    function Report([string]$why, [string]$p, [string]$a) {
+        if ($script:shown -lt $Show) {
+            Write-Host "  $why"
+            if ($p) { Write-Host "    exact   : $p" }
+            if ($a) { Write-Host "    llamada : $a" }
+        }
+        $script:shown++
+    }
+    $script:shown = 0
+    for ($i = 0; $i -lt $py.Count; $i++) {
+        $p = $py[$i]
+        $w = @($p -split ' ')
+        if ($w[0] -eq 'case') {
+            $a = if ($ai -lt $ada.Count) { $ada[$ai] } else { '' }
+            $ai++
+            if ($a -cne $p) { Report 'different case' $p $a; $bad++ }
+        } elseif ($w[0] -eq 'bound') {
+            $k = [int]$w[3]
+        } elseif ($w[0] -eq 'fd' -or $w[0] -eq 'check') {
+            $r = Read-Number $w[-1]
+            if ($null -eq $r -or $r -gt 1) { Report "oracle self-check failed: $p" $null $null; $bad++ }
+            else { $oracleWorst = [Math]::Max($oracleWorst, $r) }
+        } else {
+            $m = if ($i + 1 -lt $py.Count) { @($py[$i + 1] -split ' ') } else { @() }
+            $i++
+            $a = if ($ai -lt $ada.Count) { $ada[$ai] } else { '' }
+            $ai++
+            $wa = @($a -split ' ')
+            if ($wa[0] -cne $w[0] -or $m.Count -eq 0 -or $m[0] -cne $w[0].Replace('[', '|abs[') -or
+                $wa.Count -ne $w.Count -or $m.Count -ne $w.Count) {
+                Report 'different label or count' $p $a; $bad++; continue
+            }
+            $gamma = $k * $u / (1 - $k * $u)
+            for ($e = 1; $e -lt $w.Count; $e++) {
+                $exact = Read-Number $w[$e]; $mag = Read-Number $m[$e]; $ours = Read-Number $wa[$e]
+                if ($null -eq $exact -or $null -eq $mag -or $null -eq $ours) {
+                    Report 'not a finite number' $p $a; $bad++; break
+                }
+                $ratio = [Math]::Abs($ours - $exact) / ($gamma * $mag + $floor)
+                $worst = [Math]::Max($worst, $ratio)
+                $compared++
+                if ($ratio -gt 1) { Report ('{0} element {1}: {2:0.0} times its bound' -f $w[0], ($e - 1), $ratio) $p $a; $bad++; break }
+            }
+        }
+    }
+    if ($ai -ne $ada.Count) { Report "llamada printed $($ada.Count) lines, the oracle's cases $ai" $null $null; $bad++ }
+    return @($bad, $compared, $worst, $oracleWorst)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'backward') {
+        $bad, $n, $worst, $oracleWorst = Test-Backward
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} lines outside their bounds or different" -f $p, $bad)
+            $failed++
+        } else {
+            $message = "OK   {0,-8} {1} gradient values within bounds of float64 autograd (worst at {2:0.00}" +
+                       " of its bound); the oracle's own checks at {3:0.00} of theirs"
+            Write-Host ($message -f $p, $n, $worst, $oracleWorst)
+        }
+        continue
+    }
     if ($p -eq 'loss') {
         $bad, $n, $xentWorst, $logitsMax, $lossMax = Test-Loss
         if ($bad -and -not $n) {

@@ -105,6 +105,33 @@ package body Llamada.Diagnostics is
       return Trim (Buffer);
    end Dec;
 
+   --  "case <name> length <n>", then the values in decimal, eight to a
+   --  line, each line labelled with its first element's offset.
+   generic
+      type Index is range <>;
+      type Array_Type is array (Index range <>) of Real;
+   procedure Put_Case (Name : String; V : Array_Type);
+
+   procedure Put_Case (Name : String; V : Array_Type) is
+      use Ada.Strings.Unbounded;
+      Line : Unbounded_String;
+   begin
+      Put_Line ("case " & Name & " length " & Img (Natural (V'Length)));
+      for J in V'Range loop
+         declare
+            K : constant Natural := Natural (J - V'First);
+         begin
+            if K mod 8 = 0 then
+               Line := To_Unbounded_String (Name & "[" & Img (K) & "]");
+            end if;
+            Append (Line, " " & Dec (V (J)));
+            if K mod 8 = 7 or else J = V'Last then
+               Put_Line (To_String (Line));
+            end if;
+         end;
+      end loop;
+   end Put_Case;
+
    --  The same hash, continued over several arrays in turn.
    Fnv_Basis : constant Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
 
@@ -1387,6 +1414,282 @@ package body Llamada.Diagnostics is
 
       Read_Sequences;
    end Dump_Loss;
+
+   procedure Dump_Backward (Path : String; C : Config) is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      use Shape;
+
+      D  : constant Positive := C.Dim;
+      V  : constant Positive := C.Vocab_Size;
+      W  : Engine.Weights;
+      L0 : constant Layer_Index := Layer_Index'First;
+
+      procedure Put_Dim is new Put_Case (Dim_Index, Dim_Array);
+      procedure Put_Hidden is new Put_Case (Hidden_Index, Hidden_Array);
+      procedure Put_Vocab is new Put_Case (Vocab_Index, Vocab_Array);
+      procedure Put_Natural is new Put_Case (Natural, Vector);
+
+      --  The token embedding read as one flat array, as torch_ref.py's E.
+      function Flat (E : Natural) return Real is
+        (W.Token_Embedding (Vocab_Index (E / D), Dim_Index (E mod D)));
+
+      --  A (k) := Flat (Off + k) * Scale, Scale a power of two (exact).
+      generic
+         type Index is range <>;
+         type Array_Type is array (Index range <>) of Real;
+      procedure Fill (A : out Array_Type; Off : Natural; Scale : Real);
+
+      procedure Fill (A : out Array_Type; Off : Natural; Scale : Real) is
+      begin
+         for J in A'Range loop
+            A (J) := Flat (Off + Natural (J - A'First)) * Scale;
+         end loop;
+      end Fill;
+
+      procedure Fill_Dim is new Fill (Dim_Index, Dim_Array);
+      procedure Fill_Hidden is new Fill (Hidden_Index, Hidden_Array);
+      procedure Fill_KV is new Fill (KV_Index, KV_Array);
+      procedure Fill_Vocab is new Fill (Vocab_Index, Vocab_Array);
+      procedure Fill_Natural is new Fill (Natural, Vector);
+
+      Dim_Row    : constant Engine.Dim_Ref := new Dim_Vector;
+      Hidden_Row : constant Engine.Hidden_Ref := new Hidden_Vector;
+   begin
+      Engine.Load (Path, W);
+
+      --  Matmul_Backward_Input, DX = W' G: Wq through the Natural instance
+      --  with every array away from index 0, then every weight shape.
+      declare
+         Wn : constant Matrix_Access := new Matrix (3 .. 2 + D, 5 .. 4 + D);
+         G  : constant Vector_Access := new Vector (2 .. 1 + D);
+         DX : constant Vector_Access := new Vector (7 .. 6 + D);
+      begin
+         for I in 0 .. D - 1 loop
+            for J in 0 .. D - 1 loop
+               Wn (3 + I, 5 + J) :=
+                 W.Layers (L0).Wq (Dim_Index (I), Dim_Index (J));
+            end loop;
+         end loop;
+         Fill_Natural (G.all, 1000, 64.0);
+         Matmul_Backward_Input (DX.all, G.all, Wn.all);
+         Put_Natural ("mbi.nat", DX.all);
+      end;
+      declare
+         G  : constant Engine.Dim_Ref := new Dim_Vector;
+         GK : constant Engine.KV_Ref := new KV_Vector;
+         GH : constant Engine.Hidden_Ref := new Hidden_Vector;
+         GV : constant Engine.Vocab_Ref := new Vocab_Vector;
+      begin
+         Fill_Dim (G.all, 6000, 64.0);
+         Matmul_Backward_Input (Dim_Row.all, G.all, W.Layers (L0).Wq.all);
+         Put_Dim ("mbi.wq", Dim_Row.all);
+         Fill_KV (GK.all, 2000, 64.0);
+         Matmul_Backward_Input (Dim_Row.all, GK.all, W.Layers (L0).Wk.all);
+         Put_Dim ("mbi.wk", Dim_Row.all);
+         Fill_Hidden (GH.all, 3000, 64.0);
+         Matmul_Backward_Input (Dim_Row.all, GH.all, W.Layers (L0).W1.all);
+         Put_Dim ("mbi.w1", Dim_Row.all);
+         Fill_Dim (G.all, 4000, 64.0);
+         Matmul_Backward_Input (Hidden_Row.all, G.all, W.Layers (L0).W2.all);
+         Put_Hidden ("mbi.w2", Hidden_Row.all);
+         Fill_Vocab (GV.all, 5000, 64.0);
+         Matmul_Backward_Input (Dim_Row.all, GV.all, W.Classifier.all);
+         Put_Dim ("mbi.cls", Dim_Row.all);
+      end;
+
+      --  Matmul_Backward_Weights, called twice from a copy of the weights
+      --  (not from zero, so "+=" shows), for chosen rows.
+      declare
+         DW : constant Engine.Dim_Dim_Ref :=
+           new Dim_Dim_Matrix (Dim_Index, Dim_Index);
+         G1 : constant Engine.Dim_Ref := new Dim_Vector;
+         X1 : constant Engine.Dim_Ref := new Dim_Vector;
+         G2 : constant Engine.Dim_Ref := new Dim_Vector;
+         X2 : constant Engine.Dim_Ref := new Dim_Vector;
+      begin
+         DW.all := W.Layers (L0).Wq.all;
+         Fill_Dim (G1.all, 7000, 64.0);
+         Fill_Dim (X1.all, 8000, 16.0);
+         Fill_Dim (G2.all, 9000, 64.0);
+         Fill_Dim (X2.all, 10000, 16.0);
+         Matmul_Backward_Weights (DW.all, G1.all, X1.all);
+         Matmul_Backward_Weights (DW.all, G2.all, X2.all);
+         for R of Natural_List'(0, 1, D - 1) loop
+            for J in Dim_Index loop
+               Dim_Row (J) := DW (Dim_Index (R), J);
+            end loop;
+            Put_Dim ("mbw.wq.r" & Img (R), Dim_Row.all);
+         end loop;
+      end;
+      declare
+         DW : constant Engine.Dim_Hidden_Ref :=
+           new Dim_Hidden_Matrix (Dim_Index, Hidden_Index);
+         G1 : constant Engine.Dim_Ref := new Dim_Vector;
+         X1 : constant Engine.Hidden_Ref := new Hidden_Vector;
+         G2 : constant Engine.Dim_Ref := new Dim_Vector;
+         X2 : constant Engine.Hidden_Ref := new Hidden_Vector;
+      begin
+         DW.all := W.Layers (L0).W2.all;
+         Fill_Dim (G1.all, 11000, 64.0);
+         Fill_Hidden (X1.all, 13000, 16.0);
+         Fill_Dim (G2.all, 12000, 64.0);
+         Fill_Hidden (X2.all, 14000, 16.0);
+         Matmul_Backward_Weights (DW.all, G1.all, X1.all);
+         Matmul_Backward_Weights (DW.all, G2.all, X2.all);
+         for R of Natural_List'(0, D - 1) loop
+            for J in Hidden_Index loop
+               Hidden_Row (J) := DW (Dim_Index (R), J);
+            end loop;
+            Put_Hidden ("mbw.w2.r" & Img (R), Hidden_Row.all);
+         end loop;
+      end;
+      declare
+         DW : constant Engine.Vocab_Dim_Ref :=
+           new Vocab_Dim_Matrix (Vocab_Index, Dim_Index);
+         G1 : constant Engine.Vocab_Ref := new Vocab_Vector;
+         X1 : constant Engine.Dim_Ref := new Dim_Vector;
+         G2 : constant Engine.Vocab_Ref := new Vocab_Vector;
+         X2 : constant Engine.Dim_Ref := new Dim_Vector;
+      begin
+         DW.all := W.Classifier.all;
+         Fill_Vocab (G1.all, 20000, 64.0);
+         Fill_Dim (X1.all, 15000, 16.0);
+         Fill_Vocab (G2.all, 60000, 64.0);
+         Fill_Dim (X2.all, 16000, 16.0);
+         Matmul_Backward_Weights (DW.all, G1.all, X1.all);
+         Matmul_Backward_Weights (DW.all, G2.all, X2.all);
+         for R of Natural_List'(0, 1, V - 1) loop
+            for J in Dim_Index loop
+               Dim_Row (J) := DW (Vocab_Index (R), J);
+            end loop;
+            Put_Dim ("mbw.cls.r" & Img (R), Dim_Row.all);
+         end loop;
+      end;
+      declare
+         DW : constant Matrix_Access := new Matrix (2 .. 5, 3 .. 10);
+         G1 : constant Vector_Access := new Vector (1 .. 4);
+         X1 : constant Vector_Access := new Vector (4 .. 11);
+         G2 : constant Vector_Access := new Vector (1 .. 4);
+         X2 : constant Vector_Access := new Vector (4 .. 11);
+         R  : constant Vector_Access := new Vector (0 .. 7);
+      begin
+         for I in 0 .. 3 loop
+            for J in 0 .. 7 loop
+               DW (2 + I, 3 + J) :=
+                 W.Layers (L0).Wq (Dim_Index (I), Dim_Index (J));
+            end loop;
+         end loop;
+         Fill_Natural (G1.all, 17000, 64.0);
+         Fill_Natural (X1.all, 17100, 16.0);
+         Fill_Natural (G2.all, 17200, 64.0);
+         Fill_Natural (X2.all, 17300, 16.0);
+         Matmul_Backward_Weights (DW.all, G1.all, X1.all);
+         Matmul_Backward_Weights (DW.all, G2.all, X2.all);
+         for I in 0 .. 3 loop
+            for J in 0 .. 7 loop
+               R (J) := DW (2 + I, 3 + J);
+            end loop;
+            Put_Natural ("mbw.nat.r" & Img (I), R.all);
+         end loop;
+      end;
+
+      --  RMS_Norm_Backward: twice with one input (DWeight accumulates from
+      --  the FFN norm's weights), then a row small enough that epsilon
+      --  dominates, then the Natural instance away from index 0.
+      declare
+         X  : constant Engine.Dim_Ref := new Dim_Vector;
+         G  : constant Engine.Dim_Ref := new Dim_Vector;
+         DW : constant Engine.Dim_Ref := new Dim_Vector;
+      begin
+         Fill_Dim (X.all, 18000, 16.0);
+         DW.all := W.Layers (L0).RMS_FFN.all;
+         Fill_Dim (G.all, 18500, 64.0);
+         RMS_Norm_Backward
+           (Dim_Row.all, DW.all, G.all, X.all, W.Layers (L0).RMS_Att.all);
+         Put_Dim ("rmsb.dim.dx1", Dim_Row.all);
+         Fill_Dim (G.all, 19000, 64.0);
+         RMS_Norm_Backward
+           (Dim_Row.all, DW.all, G.all, X.all, W.Layers (L0).RMS_Att.all);
+         Put_Dim ("rmsb.dim.dx2", Dim_Row.all);
+         Put_Dim ("rmsb.dim.dw", DW.all);
+
+         Fill_Dim (X.all, 19500, 2.0 ** (-12));
+         for E of DW.all loop
+            E := 0.0;
+         end loop;
+         Fill_Dim (G.all, 20000, 64.0);
+         RMS_Norm_Backward
+           (Dim_Row.all, DW.all, G.all, X.all, W.Layers (L0).RMS_Att.all);
+         Put_Dim ("rmsb.small.dx", Dim_Row.all);
+         Put_Dim ("rmsb.small.dw", DW.all);
+      end;
+      declare
+         X  : constant Vector_Access := new Vector (3 .. 2 + D);
+         G  : constant Vector_Access := new Vector (5 .. 4 + D);
+         Wt : constant Vector_Access := new Vector (2 .. 1 + D);
+         DX : constant Vector_Access := new Vector (7 .. 6 + D);
+         DW : constant Vector_Access := new Vector (1 .. D);
+      begin
+         Fill_Natural (X.all, 21000, 16.0);
+         Fill_Natural (G.all, 21500, 64.0);
+         for J in 0 .. D - 1 loop
+            Wt (2 + J) := W.Layers (L0).RMS_FFN (Dim_Index (J));
+            DW (1 + J) := W.Layers (L0).RMS_Att (Dim_Index (J));
+         end loop;
+         RMS_Norm_Backward (DX.all, DW.all, G.all, X.all, Wt.all);
+         Put_Natural ("rmsb.nat.dx", DX.all);
+         Put_Natural ("rmsb.nat.dw", DW.all);
+      end;
+
+      --  Cross_Entropy_Backward, for means over 256 and 37 positions:
+      --  embedding rows scaled from flat to sharply peaked (the target at
+      --  the first index, the last, and the largest value, where p - 1
+      --  cancels), a tie, then the Natural instance.
+      declare
+         Z    : constant Engine.Vocab_Ref := new Vocab_Vector;
+         DZ   : constant Engine.Vocab_Ref := new Vocab_Vector;
+         High : Vocab_Index := Vocab_Index'First;
+      begin
+         Fill_Vocab (Z.all, 0, 1.0);
+         Cross_Entropy_Backward (DZ.all, Z.all, Vocab_Index'First, 256);
+         Put_Vocab ("ceb.x1.first", DZ.all);
+         Fill_Vocab (Z.all, 0, 256.0);
+         Cross_Entropy_Backward (DZ.all, Z.all, Vocab_Index'Last, 37);
+         Put_Vocab ("ceb.x256.last", DZ.all);
+         Fill_Vocab (Z.all, V, 4096.0);
+         for J in Vocab_Index loop
+            if Z (J) > Z (High) then
+               High := J;
+            end if;
+         end loop;
+         Cross_Entropy_Backward (DZ.all, Z.all, High, 256);
+         Put_Vocab ("ceb.x4096.argmax", DZ.all);
+         for E of Z.all loop
+            E := 0.0;
+         end loop;
+         Z (3) := 50.0;
+         Z (9) := 50.0;
+         Cross_Entropy_Backward (DZ.all, Z.all, 3, 37);
+         Put_Vocab ("ceb.tie", DZ.all);
+      end;
+      declare
+         Z     : constant Vector_Access := new Vector (4 .. 3 + D);
+         DZ    : constant Vector_Access := new Vector (6 .. 5 + D);
+         One   : constant Vector_Access := new Vector (2 .. 2);
+         D_One : constant Vector_Access := new Vector (9 .. 9);
+      begin
+         for J in 0 .. D - 1 loop
+            Z (4 + J) := 256.0
+              * W.Layers (L0).W1 (Hidden_Index'First, Dim_Index (J));
+         end loop;
+         Cross_Entropy_Backward (DZ.all, Z.all, 4 + 3, 1);
+         Put_Natural ("ceb.nat", DZ.all);
+         One (2) := 3.5;
+         Cross_Entropy_Backward (D_One.all, One.all, 2, 1);
+         Put_Natural ("ceb.single", D_One.all);
+      end;
+   end Dump_Backward;
 
    procedure Dump_Generate (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);

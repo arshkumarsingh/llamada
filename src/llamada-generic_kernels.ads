@@ -72,6 +72,45 @@ is
         with Pre => Logits'Length in 1 .. Max_Length
                     and then Target in Logits'Range;
 
+      --  Backward kernels: the gradient of the loss with respect to a
+      --  kernel's inputs, given its gradient with respect to the kernel's
+      --  output.  Not in run.c; checked against model.py's operations
+      --  ("backward" in scripts/check.ps1).
+
+      --  The gradient of Cross_Entropy (Logits, Target) / Count with
+      --  respect to Logits, as model.py's F.cross_entropy gives it for the
+      --  mean over Count positions:
+      --    DLogits := (softmax (Logits) - one_hot (Target)) / Count
+      --  The softmax as Cross_Entropy computes it: exp (x - max) in float,
+      --  divided by the sum, which is accumulated in Long_Float.
+      procedure Cross_Entropy_Backward
+        (DLogits : out Vector_Type;
+         Logits  : Vector_Type;
+         Target  : Index;
+         Count   : Positive)
+        with Pre => Logits'Length in 1 .. Max_Length
+                    and then DLogits'Length = Logits'Length
+                    and then Target in Logits'Range;
+
+      --  Backward of RMS_Norm (O, X, Weight): given DOut, the gradient
+      --  with respect to O, set DX to the gradient with respect to X, and
+      --  add the gradient with respect to Weight into DWeight.  With s the
+      --  inverse RMS of X as RMS_Norm computes it, n = X'Length and
+      --  D = sum over k of (DOut (k) * Weight (k)) * X (k):
+      --    DWeight (j) += DOut (j) * (s * X (j))
+      --    DX (j)      := s * (Weight (j) * DOut (j)) - X (j) * (s**3 * D / n)
+      procedure RMS_Norm_Backward
+        (DX      : out Vector_Type;
+         DWeight : in out Vector_Type;
+         DOut    : Vector_Type;
+         X       : Vector_Type;
+         Weight  : Vector_Type)
+        with Pre => X'Length in 1 .. Max_Length
+                    and then DX'Length = X'Length
+                    and then DWeight'Length = X'Length
+                    and then DOut'Length = X'Length
+                    and then Weight'Length = X'Length;
+
    end Vector_Ops;
 
    --  run.c's matmul: Xout := W * X, where W (D, N) maps N inputs to D
@@ -88,6 +127,37 @@ is
                  and then X'Length <= Max_Length
                  and then W'Length (1) = Xout'Length
                  and then W'Length (2) = X'Length;
+
+   --  Backward of Matmul (Xout, X, W) for its input: DX := W' * DXout,
+   --  DX (j) being the sum over i of W (i, j) * DXout (i), its terms in the
+   --  order of i (row by row through W, as W is stored).
+   generic
+      type Out_Index is range <>;
+      type In_Index is range <>;
+      type Out_Vector is array (Out_Index range <>) of Real;
+      type In_Vector is array (In_Index range <>) of Real;
+      type Weights is array (Out_Index range <>, In_Index range <>) of Real;
+   procedure Matmul_Backward_Input
+     (DX : out In_Vector; DXout : Out_Vector; W : Weights)
+     with Pre => DXout'Length <= Max_Length
+                 and then DX'Length <= Max_Length
+                 and then W'Length (1) = DXout'Length
+                 and then W'Length (2) = DX'Length;
+
+   --  And for its weights: DW (i, j) += DXout (i) * X (j).  Called once per
+   --  position, it adds the positions' terms in their order.
+   generic
+      type Out_Index is range <>;
+      type In_Index is range <>;
+      type Out_Vector is array (Out_Index range <>) of Real;
+      type In_Vector is array (In_Index range <>) of Real;
+      type Weights is array (Out_Index range <>, In_Index range <>) of Real;
+   procedure Matmul_Backward_Weights
+     (DW : in out Weights; DXout : Out_Vector; X : In_Vector)
+     with Pre => DXout'Length <= Max_Length
+                 and then X'Length <= Max_Length
+                 and then DW'Length (1) = DXout'Length
+                 and then DW'Length (2) = X'Length;
 
    --  Rotary position embedding, as forward () in run.c does it inline:
    --  each pair (I, I + 1) of Q and K turns by the angle

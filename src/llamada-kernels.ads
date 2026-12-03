@@ -20,9 +20,22 @@ is
      renames Natural_Ops.SwiGLU;
    function Cross_Entropy (Logits : Vector; Target : Natural) return Real
      renames Natural_Ops.Cross_Entropy;
+   procedure Cross_Entropy_Backward
+     (DLogits : out Vector; Logits : Vector; Target : Natural;
+      Count   : Positive)
+     renames Natural_Ops.Cross_Entropy_Backward;
+   procedure RMS_Norm_Backward
+     (DX : out Vector; DWeight : in out Vector; DOut, X, Weight : Vector)
+     renames Natural_Ops.RMS_Norm_Backward;
 
    procedure Matmul is new Generic_Kernels.Matmul
      (Natural, Natural, Vector, Vector, Matrix);
+   procedure Matmul_Backward_Input is new
+     Generic_Kernels.Matmul_Backward_Input
+       (Natural, Natural, Vector, Vector, Matrix);
+   procedure Matmul_Backward_Weights is new
+     Generic_Kernels.Matmul_Backward_Weights
+       (Natural, Natural, Vector, Vector, Matrix);
 
    procedure Rope is new Generic_Kernels.Rope
      (Natural, Vector, Natural, Vector);

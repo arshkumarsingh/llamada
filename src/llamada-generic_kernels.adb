@@ -181,6 +181,117 @@ is
          end;
       end Cross_Entropy;
 
+      procedure Cross_Entropy_Backward
+        (DLogits : out Vector_Type;
+         Logits  : Vector_Type;
+         Target  : Index;
+         Count   : Positive)
+      is
+         Max_Val : Real := Logits (Logits'First);
+         Sum     : Long_Float := 0.0;
+         N       : constant Real := Real (Count);
+         --  As in Cross_Entropy: the sum is at least 1 (proof only).
+         Max_At  : Index'Base := Logits'First with Ghost;
+      begin
+         for I in Logits'Range loop
+            if Logits (I) > Max_Val then
+               Max_Val := Logits (I);
+               Max_At := I;
+            end if;
+            pragma Loop_Invariant (Max_At in Logits'First .. I);
+            pragma Loop_Invariant (Logits (Max_At) = Max_Val);
+            pragma Loop_Invariant
+              (for all J in Logits'First .. I => Logits (J) <= Max_Val);
+         end loop;
+
+         for I in Logits'Range loop
+            Sum :=
+              Sum + Long_Float (Math.Exp_Of_Difference (Logits (I), Max_Val));
+            pragma Loop_Invariant (Sum >= 0.0);
+            pragma Loop_Invariant (if I >= Max_At then Sum >= 1.0);
+         end loop;
+
+         --  The assertions below state each range once, for the provers:
+         --  without them, every check after a conversion (Real (Count),
+         --  Real (Q)) rederived it, and only cvc5 proved G / N, in 85,485
+         --  of the 100,000 steps; with them, Alt-Ergo, at most 38,637.
+         pragma Assert (Sum >= 1.0);
+         pragma Assert (N >= 1.0);
+
+         for J in DLogits'Range loop
+            declare
+               I : constant Index'Base := Logits'First + (J - DLogits'First);
+               --  The same exponential as in the sum; over a sum of at
+               --  least 1, so the probability is in 0 .. 1.
+               E : constant Real :=
+                 Math.Exp_Of_Difference (Logits (I), Max_Val);
+               pragma Assert (E in 0.0 .. 1.0);
+               Q : constant Long_Float :=
+                 Long_Float'Min (Long_Float (E) / Sum, 1.0);
+               pragma Assert (Q in 0.0 .. 1.0);
+               P : constant Real := Real (Q);
+               pragma Assert (P in 0.0 .. 1.0);
+               G : constant Real := (if I = Target then P - 1.0 else P);
+               pragma Assert (G in -1.0 .. 1.0);
+            begin
+               DLogits (J) := G / N;
+            end;
+         end loop;
+      end Cross_Entropy_Backward;
+
+      procedure RMS_Norm_Backward
+        (DX      : out Vector_Type;
+         DWeight : in out Vector_Type;
+         DOut    : Vector_Type;
+         X       : Vector_Type;
+         Weight  : Vector_Type)
+      is
+         Scale : constant Real := Inverse_RMS (X);
+         N     : constant Real := Real (X'Length);
+         D     : Real := 0.0;
+      begin
+         for K in X'Range loop
+            D := D
+              + DOut (DOut'First + (K - X'First))
+                * Weight (Weight'First + (K - X'First)) * X (K);
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "gradient times weight times activation, summed: unbounded");
+         end loop;
+
+         declare
+            Coef : constant Real := Scale * Scale * Scale * D / N;
+            pragma Annotate
+              (GNATprove, Intentional, "float overflow check might fail",
+               "the cube of a scale of at most about 316 times an"
+               & " unbounded sum");
+         begin
+            for J in DX'Range loop
+               declare
+                  K  : constant Index'Base := X'First + (J - DX'First);
+                  G  : constant Real := DOut (DOut'First + (K - X'First));
+                  W  : constant Real := Weight (Weight'First + (K - X'First));
+                  SX : constant Real := Scale * X (K);
+                  pragma Annotate
+                    (GNATprove, Intentional, "float overflow check might fail",
+                     "scale times activation: unbounded, as in RMS_Norm");
+                  WI : constant Index'Base := DWeight'First + (K - X'First);
+               begin
+                  DWeight (WI) := DWeight (WI) + G * SX;
+                  pragma Annotate
+                    (GNATprove, Intentional, "float overflow check might fail",
+                     "gradient times scaled activation, accumulated:"
+                     & " unbounded");
+                  DX (J) := Scale * (W * G) - X (K) * Coef;
+                  pragma Annotate
+                    (GNATprove, Intentional, "float overflow check might fail",
+                     "products of unbounded gradients, weights and"
+                     & " activations");
+               end;
+            end loop;
+         end;
+      end RMS_Norm_Backward;
+
    end Vector_Ops;
 
    procedure Matmul (Xout : out Out_Vector; X : In_Vector; W : Weights) is
@@ -208,9 +319,55 @@ is
       end loop;
    end Matmul;
 
+   procedure Matmul_Backward_Input
+     (DX : out In_Vector; DXout : Out_Vector; W : Weights)
+   is
+   begin
+      DX := (others => 0.0);
+      for I in DXout'Range loop
+         declare
+            Row : constant Out_Index'Base := W'First (1) + (I - DXout'First);
+            G   : constant Real := DXout (I);
+         begin
+            for J in DX'Range loop
+               DX (J) := DX (J) + W (Row, W'First (2) + (J - DX'First)) * G;
+               pragma Annotate
+                 (GNATprove, Intentional, "float overflow check might fail",
+                  "weights times gradients, summed: unbounded");
+            end loop;
+         end;
+      end loop;
+   end Matmul_Backward_Input;
+
+   procedure Matmul_Backward_Weights
+     (DW : in out Weights; DXout : Out_Vector; X : In_Vector)
+   is
+   begin
+      for I in DXout'Range loop
+         declare
+            Row : constant Out_Index'Base := DW'First (1) + (I - DXout'First);
+            G   : constant Real := DXout (I);
+         begin
+            for J in X'Range loop
+               declare
+                  Col : constant In_Index'Base := DW'First (2) + (J - X'First);
+               begin
+                  DW (Row, Col) := DW (Row, Col) + G * X (J);
+                  pragma Annotate
+                    (GNATprove, Intentional, "float overflow check might fail",
+                     "gradient times activation, accumulated: unbounded");
+               end;
+            end loop;
+         end;
+      end loop;
+   end Matmul_Backward_Weights;
+
    --  Turn the pair (V (I), V (I + 1)) by the angle whose cosine and sine
    --  are Fcr and Fci: complex multiplication by Fcr + i Fci.  Generic,
-   --  since Rope turns pairs of two vector types, Q's and K's.
+   --  since Rope turns pairs of two vector types, Q's and K's.  The bounds
+   --  on Fcr and Fci (Math.Cos's and Math.Sin's) prove the four products;
+   --  without them each was a false goal that z3 took over an hour to
+   --  give up on.
    generic
       type Index is range <>;
       type Vector_Type is array (Index range <>) of Real;
@@ -218,7 +375,8 @@ is
      (V        : in out Vector_Type;
       I        : Index'Base;
       Fcr, Fci : Real)
-     with Pre => I >= V'First and then I < V'Last;
+     with Pre => I >= V'First and then I < V'Last
+                 and then Fcr in -1.0 .. 1.0 and then Fci in -1.0 .. 1.0;
 
    procedure Rotate
      (V        : in out Vector_Type;
@@ -231,11 +389,11 @@ is
       V (I)     := V0 * Fcr - V1 * Fci;
       pragma Annotate
         (GNATprove, Intentional, "float overflow check might fail",
-         "rotation of a pair of activations: unbounded, as in run.c");
+         "difference of two bounded products: unbounded, as in run.c");
       V (I + 1) := V0 * Fci + V1 * Fcr;
       pragma Annotate
         (GNATprove, Intentional, "float overflow check might fail",
-         "rotation of a pair of activations: unbounded, as in run.c");
+         "sum of two bounded products: unbounded, as in run.c");
    end Rotate;
 
    procedure Rope
