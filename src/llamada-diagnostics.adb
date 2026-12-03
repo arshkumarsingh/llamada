@@ -1,4 +1,5 @@
 with Ada.Characters.Handling;
+with Ada.Streams.Stream_IO;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
@@ -1208,6 +1209,78 @@ package body Llamada.Diagnostics is
       Run (2, Integer'Min (37, C.Seq_Len), 104_729);
    end Dump_Sequence;
 
+   type Id_Array is array (Positive range <>) of Natural;
+
+   --  Run each sequence of the file Sequences in turn: "seq <n>" and its
+   --  ids, over as many lines as it takes, lines starting with # being
+   --  comments.  Ids must be below Vocab, at most Max to a sequence.
+   generic
+      with procedure Run (Seq : Positive; Ids : Id_Array);
+   procedure For_Each_Sequence (Sequences : String; Vocab, Max : Positive);
+
+   procedure For_Each_Sequence (Sequences : String; Vocab, Max : Positive) is
+      File  : File_Type;
+      Ids   : Id_Array (1 .. Max);
+      Count : Natural := 0;
+      Seq   : Natural := 0;
+      After_Seq : Boolean := False;
+
+      procedure Flush is
+      begin
+         if Seq > 0 then
+            if Count < 2 then
+               raise Format_Error with
+                 Sequences & ": sequence" & Img (Seq) & " is too short";
+            end if;
+            Run (Seq, Ids (1 .. Count));
+         end if;
+      end Flush;
+
+      procedure Word (S : String) is
+      begin
+         if S = "seq" then
+            Flush;
+            After_Seq := True;
+         elsif After_Seq then
+            Seq := Positive'Value (S);
+            Count := 0;
+            After_Seq := False;
+         elsif Seq = 0 or else Count = Ids'Last
+           or else Natural'Value (S) >= Vocab
+         then
+            raise Format_Error with
+              Sequences & ": bad token or sequence at """ & S & """";
+         else
+            Count := Count + 1;
+            Ids (Count) := Natural'Value (S);
+         end if;
+      end Word;
+   begin
+      Open (File, In_File, Sequences);
+      while not End_Of_File (File) loop
+         declare
+            Line  : constant String := Get_Line (File);
+            First : Natural := 0;
+         begin
+            if Line'Length = 0 or else Line (Line'First) /= '#' then
+               for K in Line'Range loop
+                  if Line (K) /= ' ' and then First = 0 then
+                     First := K;
+                  end if;
+                  if First /= 0
+                    and then (K = Line'Last or else Line (K + 1) = ' ')
+                  then
+                     Word (Line (First .. K));
+                     First := 0;
+                  end if;
+               end loop;
+            end if;
+         end;
+      end loop;
+      Close (File);
+      Flush;
+   end For_Each_Sequence;
+
    procedure Dump_Loss
      (Path : String; C : Config; Sequences : String)
    is
@@ -1215,8 +1288,6 @@ package body Llamada.Diagnostics is
       package Engine is new Llamada.Engine (Shape);
       package Train is new Llamada.Training (Engine);
       use Shape;
-
-      type Id_Array is array (Positive range <>) of Natural;
 
       V   : constant Positive := C.Vocab_Size;
       W   : Engine.Weights;
@@ -1271,70 +1342,7 @@ package body Llamada.Diagnostics is
          Put_Line ("loss mean " & Dec (Mean));
       end Run;
 
-      --  The file: "seq <n>" and its ids, over as many lines as it takes;
-      --  lines starting with # are comments.
-      procedure Read_Sequences is
-         File  : File_Type;
-         Ids   : Id_Array (1 .. C.Seq_Len + 1);
-         Count : Natural := 0;
-         Seq   : Natural := 0;
-         After_Seq : Boolean := False;
-
-         procedure Flush is
-         begin
-            if Seq > 0 then
-               if Count < 2 then
-                  raise Format_Error with
-                    Sequences & ": sequence" & Img (Seq) & " is too short";
-               end if;
-               Run (Seq, Ids (1 .. Count));
-            end if;
-         end Flush;
-
-         procedure Word (S : String) is
-         begin
-            if S = "seq" then
-               Flush;
-               After_Seq := True;
-            elsif After_Seq then
-               Seq := Positive'Value (S);
-               Count := 0;
-               After_Seq := False;
-            elsif Seq = 0 or else Count = Ids'Last
-              or else Natural'Value (S) >= V
-            then
-               raise Format_Error with
-                 Sequences & ": bad token or sequence at """ & S & """";
-            else
-               Count := Count + 1;
-               Ids (Count) := Natural'Value (S);
-            end if;
-         end Word;
-      begin
-         Open (File, In_File, Sequences);
-         while not End_Of_File (File) loop
-            declare
-               Line  : constant String := Get_Line (File);
-               First : Natural := 0;
-            begin
-               if Line'Length = 0 or else Line (Line'First) /= '#' then
-                  for K in Line'Range loop
-                     if Line (K) /= ' ' and then First = 0 then
-                        First := K;
-                     end if;
-                     if First /= 0
-                       and then (K = Line'Last or else Line (K + 1) = ' ')
-                     then
-                        Word (Line (First .. K));
-                        First := 0;
-                     end if;
-                  end loop;
-               end if;
-            end;
-         end loop;
-         Close (File);
-         Flush;
-      end Read_Sequences;
+      procedure Read_Sequences is new For_Each_Sequence (Run);
    begin
       Engine.Load (Path, W);
       Train.Allocate (A);
@@ -1412,8 +1420,102 @@ package body Llamada.Diagnostics is
             & Dec (Cross_Entropy (Big.all, 5 + 3)));
       end;
 
-      Read_Sequences;
+      Read_Sequences (Sequences, V, C.Seq_Len + 1);
    end Dump_Loss;
+
+   procedure Dump_Gradients
+     (Path : String; C : Config; Sequences, Prefix : String)
+   is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      package Train is new Llamada.Training (Engine);
+      use Shape;
+      use type Engine.Vocab_Dim_Ref;
+
+      W : Engine.Weights;
+      G : Engine.Weights;
+      A : Train.Activations;
+      B : Train.Backward_State;
+
+      procedure Put_Vocab is new Put_Case (Vocab_Index, Vocab_Array);
+
+      --  Every gradient, as float32 in memory order, in the checkpoint's
+      --  order (run.c's memory_map_weights), without its header or the
+      --  RoPE tables.
+      procedure Write (File_Name : String) is
+         package SIO renames Ada.Streams.Stream_IO;
+         F : SIO.File_Type;
+         S : SIO.Stream_Access;
+      begin
+         SIO.Create (F, SIO.Out_File, File_Name);
+         S := SIO.Stream (F);
+         Vocab_Dim_Matrix'Write (S, G.Token_Embedding.all);
+         for LG of G.Layers.all loop
+            Dim_Array'Write (S, LG.RMS_Att.all);
+         end loop;
+         for LG of G.Layers.all loop
+            Dim_Dim_Matrix'Write (S, LG.Wq.all);
+         end loop;
+         for LG of G.Layers.all loop
+            KV_Dim_Matrix'Write (S, LG.Wk.all);
+         end loop;
+         for LG of G.Layers.all loop
+            KV_Dim_Matrix'Write (S, LG.Wv.all);
+         end loop;
+         for LG of G.Layers.all loop
+            Dim_Dim_Matrix'Write (S, LG.Wo.all);
+         end loop;
+         for LG of G.Layers.all loop
+            Dim_Array'Write (S, LG.RMS_FFN.all);
+         end loop;
+         for LG of G.Layers.all loop
+            Hidden_Dim_Matrix'Write (S, LG.W1.all);
+         end loop;
+         for LG of G.Layers.all loop
+            Dim_Hidden_Matrix'Write (S, LG.W2.all);
+         end loop;
+         for LG of G.Layers.all loop
+            Hidden_Dim_Matrix'Write (S, LG.W3.all);
+         end loop;
+         Dim_Array'Write (S, G.RMS_Final.all);
+         if G.Classifier /= G.Token_Embedding then
+            Vocab_Dim_Matrix'Write (S, G.Classifier.all);
+         end if;
+         SIO.Close (F);
+      end Write;
+
+      --  Sequence Seq: inputs Ids (1 .. N), targets Ids (2 .. N + 1).
+      procedure Run (Seq : Positive; Ids : Id_Array) is
+         N       : constant Positive := Ids'Length - 1;
+         Last    : constant Position := Position (N - 1);
+         Inputs  : Train.Token_Sequence (Position'First .. Last);
+         Targets : Train.Token_Sequence (Position'First .. Last);
+         Losses  : Train.Position_Values (Position'First .. Last);
+         Mean    : Real;
+         Name    : constant String := "s" & Img (Seq);
+      begin
+         for T in Inputs'Range loop
+            Inputs (T) := Vocab_Index (Ids (Ids'First + Natural (T)));
+            Targets (T) := Vocab_Index (Ids (Ids'First + Natural (T) + 1));
+         end loop;
+         Train.Forward (W, A, Inputs);
+         Train.Loss (A, Targets, Losses, Mean);
+         Train.Backward (W, A, Inputs, Targets, G, B);
+         Put_Line ("seq " & Img (Seq) & " length " & Img (N)
+                   & " loss " & Dec (Mean));
+         Put_Vocab ("logits." & Name & ".p0", A.Logits (Position'First));
+         Put_Vocab ("logits." & Name & ".p" & Img (N - 1), A.Logits (Last));
+         Write (Prefix & ".seq" & Img (Seq) & ".bin");
+      end Run;
+
+      procedure Read_Sequences is new For_Each_Sequence (Run);
+   begin
+      Engine.Load (Path, W);
+      Train.Allocate (A);
+      Train.Allocate (B);
+      Train.Allocate_Gradients (W, G);
+      Read_Sequences (Sequences, C.Vocab_Size, C.Seq_Len + 1);
+   end Dump_Gradients;
 
    procedure Dump_Backward (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);

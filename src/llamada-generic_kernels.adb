@@ -1,3 +1,4 @@
+with Interfaces.C;
 with Llamada.Math;
 
 package body Llamada.Generic_Kernels
@@ -377,19 +378,30 @@ is
    procedure Matmul_Backward_Input
      (DX : out In_Vector; DXout : Out_Vector; W : Weights)
    is
+      --  Each product of two floats is exact in Long_Float and at most
+      --  Real'Last squared, about 1.2e77, so Max_Length of them sum to
+      --  under 2e84: the clamp at 1e300 never binds.  It lets the provers
+      --  bound the sum without counting its terms.
+      Limit : constant Long_Float := 1.0E300;
    begin
-      DX := (others => 0.0);
-      for I in DXout'Range loop
+      for J in DX'Range loop
          declare
-            Row : constant Out_Index'Base := W'First (1) + (I - DXout'First);
-            G   : constant Real := DXout (I);
+            Col : constant In_Index'Base := W'First (2) + (J - DX'First);
+            Sum : Long_Float := 0.0;
          begin
-            for J in DX'Range loop
-               DX (J) := DX (J) + W (Row, W'First (2) + (J - DX'First)) * G;
-               pragma Annotate
-                 (GNATprove, Intentional, "float overflow check might fail",
-                  "weights times gradients, summed: unbounded");
+            for I in DXout'Range loop
+               Sum := Long_Float'Max
+                 (-Limit,
+                  Long_Float'Min
+                    (Limit,
+                     Sum
+                     + Long_Float (W (W'First (1) + (I - DXout'First), Col))
+                       * Long_Float (DXout (I))));
+               pragma Loop_Invariant (abs Sum <= Limit);
             end loop;
+            --  Rounded once, as C's (float) rounds a double, but to the
+            --  largest float where C gives an infinity (Math.To_Real).
+            DX (J) := Math.To_Real (Interfaces.C.double (Sum));
          end;
       end loop;
    end Matmul_Backward_Input;

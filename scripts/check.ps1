@@ -41,10 +41,12 @@
 # Build first: `alr build` and `.\scripts\build-ref.ps1`.
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
-                 'forward', 'sequence', 'loss', 'backward', 'generate',
-                 'sample', 'decode', 'encode', 'text')]
+                 'forward', 'sequence', 'loss', 'backward', 'gradients',
+                 'generate', 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
+    # the token sequences "loss" and "gradients" run
+    [string]$Sequences = 'tests\loss\sequences.txt',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
     [string]$Llamada = 'bin\llamada.exe',   # the program "text" runs
     [int]$Show = 10   # mismatching lines to print per piece
@@ -53,8 +55,8 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
-       'sequence', 'loss', 'backward', 'generate', 'sample', 'decode',
-       'encode', 'text'
+       'sequence', 'loss', 'backward', 'gradients', 'generate', 'sample',
+       'decode', 'encode', 'text'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -167,7 +169,7 @@ function Test-Text {
 
 # Wrong statements for the "shapes" piece, each swapped into a copy of the
 # engine's real source: Forward in src/llamada-engine.adb, its caller in
-# src/llamada-generation.adb, and the sequence Forward in
+# src/llamada-generation.adb, and the sequence Forward and Backward in
 # src/llamada-training.adb. All are generic bodies, compiled with no
 # dimension known, so only the index types can reject these.
 $shapeCases = @(
@@ -187,7 +189,11 @@ $shapeCases = @(
     @('training', 'stored gate from W2', 'Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W1.all);', 'Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W2.all);'),
     @('training', 'FFN norm over hidden rows', 'RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);', 'RMS_Norm (LA.Xb_FFN (T), LA.Hb2 (T), LW.RMS_FFN.all);'),
     @('training', 'a query row into the key cache', 'Keys (T, J) := K (J);', 'Keys (T, J) := LA.Q (T) (J);'),
-    @('training', 'logits from logits rows', 'Matmul (A.Logits (T), A.X_Norm (T), W.Classifier.all);', 'Matmul (A.Logits (T), A.Logits (T), W.Classifier.all);')
+    @('training', 'logits from logits rows', 'Matmul (A.Logits (T), A.X_Norm (T), W.Classifier.all);', 'Matmul (A.Logits (T), A.Logits (T), W.Classifier.all);'),
+    @('training', "W2's gradient into W1's", 'Matmul_Backward_Weights (LG.W2.all, DX (T), LA.H (T));', 'Matmul_Backward_Weights (LG.W1.all, DX (T), LA.H (T));'),
+    @('training', "the gate's gradient back through W2", 'Matmul_Backward_Input (D1, B.DHb.all, LW.W1.all);', 'Matmul_Backward_Input (D1, B.DHb.all, LW.W2.all);'),
+    @('training', "RoPE's backward with the query and key gradients swapped", 'Rope_Backward (B.DQ (T), B.DK.all, Natural (T), Head_Size);', 'Rope_Backward (B.DK.all, B.DQ (T), Natural (T), Head_Size);'),
+    @('training', "attention's backward into a key gradient", '(B.DQ (T), B.DKeys.all, B.DValues.all, B.DAtt.all, D1,', '(B.DK.all, B.DKeys.all, B.DValues.all, B.DAtt.all, D1,')
 )
 $shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb'
                    training = 'llamada-training.adb' }
@@ -260,7 +266,7 @@ function Test-Shapes {
 # Float overflow checks justified in src/llamada-generic_kernels.adb, over
 # all the instances GNATprove analyses. A new justification changes it, so
 # it has to be made here on purpose.
-$proveJustified = 240
+$proveJustified = 228
 
 function Test-Prove {
     if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
@@ -325,10 +331,9 @@ function Test-Loss {
         return $none
     }
     New-Item -ItemType Directory -Force out | Out-Null
-    $sequences = 'tests\loss\sequences.txt'
-    cmd /c "bin\llamada_dump.exe loss $Checkpoint $sequences > out\loss_ada.txt 2> out\loss_ada.err"
+    cmd /c "bin\llamada_dump.exe loss $Checkpoint $Sequences > out\loss_ada.txt 2> out\loss_ada.err"
     if ($LASTEXITCODE) { Get-Content out\loss_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python tools\torch_ref.py loss $Checkpoint $sequences > out\loss_py.txt 2> out\loss_py.err"
+    cmd /c "python tools\torch_ref.py loss $Checkpoint $Sequences > out\loss_py.txt 2> out\loss_py.err"
     if ($LASTEXITCODE) { Get-Content out\loss_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
     $ada = @(Get-Content out\loss_ada.txt)
     $py = @(Get-Content out\loss_py.txt)
@@ -477,7 +482,96 @@ function Test-Backward {
     return @($bad, $compared, $worst, $oracleWorst)
 }
 
+# The "gradients" piece: Training.Backward's gradient of every weight, the
+# sequences of $Sequences added into one set, after each sequence against
+# model.py's autograd in float64 (tools/torch_ref.py), made to compute
+# llamada's forward: run.c's RoPE cosines and sines and its 1e-5f, and no
+# float32 casts. Tolerances, per tensor and layer, fixed before the first
+# comparison: relative L2 error at most 1e-4, and the largest element's
+# error at most 1e-3 of the largest exact element. float32's u is 6e-8; a
+# gradient element sums over up to 256 positions and 768 hidden units,
+# through a dozen kernels a layer, six layers deep; errors that grow like
+# the square root of the terms come to about 1e-5, so 1e-4 leaves a
+# margin, and a position left out (1/256 = 4e-3) is 40 times over it.
+# PyTorch's own float32 gradients must meet the same tolerances (a check
+# on the oracle). Also: llamada's logits (run.c's) at each sequence's
+# first and last position within 1e-4 of the exact run's, its mean loss
+# within 1e-5; the changes to model.py must change its logits (else they
+# didn't take); and finite differences of the exact run at each tensor's
+# largest gradient must agree with it (torch_ref.py's bound).
+$gradTol = @{ L2 = 1e-4; Max = 1e-3; Logits = 1e-4; Loss = 1e-5 }
+
+function Test-Gradients {
+    $none = @(1, 0, 0.0, 0.0, 0.0, 0.0)
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    New-Item -ItemType Directory -Force out\grad | Out-Null
+    Remove-Item out\grad\g.seq*.bin -ErrorAction SilentlyContinue
+    cmd /c "bin\llamada_dump.exe gradients $Checkpoint $Sequences out\grad\g > out\grad\ada.txt 2> out\grad\ada.err"
+    if ($LASTEXITCODE) { Get-Content out\grad\ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
+    if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py gradients $Checkpoint $Sequences out\rope_coefficients.txt out\grad\ada.txt out\grad\g > out\grad\py.txt 2> out\grad\py.err"
+    if ($LASTEXITCODE) { Get-Content out\grad\py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $bad = 0; $n = 0; $worst = 0.0; $oracle = 0.0; $logits = 0.0; $loss = 0.0; $shown = 0
+    function Note([string]$why) {
+        if ($script:shown -lt $Show) { Write-Host "  $why" }
+        $script:shown++
+    }
+    $script:shown = 0
+    foreach ($line in Get-Content out\grad\py.txt) {
+        $w = @($line -split ' ')
+        switch ($w[0]) {
+            'grad' {
+                $n++
+                $r = [Math]::Max([double]::Parse($w[4], $inv) / $gradTol.L2, [double]::Parse($w[6], $inv) / $gradTol.Max)
+                $o = [Math]::Max([double]::Parse($w[8], $inv) / $gradTol.L2, [double]::Parse($w[10], $inv) / $gradTol.Max)
+                $worst = [Math]::Max($worst, $r); $oracle = [Math]::Max($oracle, $o)
+                if ($r -gt 1) { Note ("sequence {0} {1}: L2 {2}, largest {3}" -f $w[1], $w[2], $w[4], $w[6]); $bad++ }
+                if ($o -gt 1) { Note ("oracle: model.py's float32, sequence {0} {1}: L2 {2}, largest {3}" -f $w[1], $w[2], $w[8], $w[10]); $bad++ }
+            }
+            'logits' {
+                $p = [double]::Parse($w[3], $inv); $c = [double]::Parse($w[5], $inv)
+                $logits = [Math]::Max($logits, $p)
+                if ($p -gt $gradTol.Logits) { Note "sequence $($w[1]): logits $p from the exact run's"; $bad++ }
+                if (-not ($c -gt 0)) { Note "oracle: the changes to model.py changed nothing (sequence $($w[1]))"; $bad++ }
+            }
+            'loss' {
+                $d = [Math]::Abs([double]::Parse($w[3], $inv) - [double]::Parse($w[5], $inv))
+                $loss = [Math]::Max($loss, $d)
+                if ($d -gt $gradTol.Loss) { Note "sequence $($w[1]): mean loss $d from the exact run's"; $bad++ }
+            }
+            'fd' {
+                $r = [double]::Parse($w[-1], $inv)
+                $oracle = [Math]::Max($oracle, $r)
+                if (-not ($r -le 1)) { Note "oracle: finite differences, $line"; $bad++ }
+            }
+        }
+    }
+    if ($n -eq 0) { Note 'no gradients compared'; $bad++ }
+    return @($bad, $n, $worst, $oracle, $logits, $loss)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'gradients') {
+        $bad, $n, $worst, $oracle, $logits, $loss = Test-Gradients
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} comparisons outside their tolerance" -f $p, $bad)
+            $failed++
+        } else {
+            $message = "OK   {0} {1} gradient tensors within tolerance of float64 autograd (worst at {2:0.00} of it);" +
+                       " the oracle's own checks at {3:0.00} of theirs; logits within {4:0.0e+0}, mean losses within {5:0.0e+0}"
+            Write-Host ($message -f $p, $n, $worst, $oracle, $logits, $loss)
+        }
+        continue
+    }
     if ($p -eq 'backward') {
         $bad, $n, $worst, $oracleWorst = Test-Backward
         if ($bad -and -not $n) {

@@ -30,7 +30,7 @@ instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
 `shapes` check tries 13). The kernels are proved in SPARK: GNATprove
 proves every index, range, overflow, division and initialization check
 in them, for the engine's typed instances with any `Config` that
-`Read_Config` accepts (the `prove` check), with 240 float overflow checks
+`Read_Config` accepts (the `prove` check), with 228 float overflow checks
 justified rather than proved (92 when milestone 5 ended; the training
 kernels since have added theirs). And the speed experiment: Ada's run-time
 checks cost about a third of the speed (the release build runs at 0.64
@@ -48,8 +48,11 @@ llama2.c's own PyTorch model run on the same weights and tokens (the
 RMS norm, matmul (input and weight gradients), SwiGLU, RoPE and
 attention, each checked against PyTorch's autograd in float64 within a
 bound derived from its float32 rounding (the `backward` check), and
-proved in SPARK with the rest. Next: the whole backward pass, against
-`model.py`'s gradients, then the optimizer.
+proved in SPARK with the rest. `Llamada.Training.Backward` puts them
+together: the gradient of the mean loss with respect to every weight,
+within 3e-6 of `model.py`'s float64 autograd for every tensor of every
+layer (the `gradients` check), ten times closer than PyTorch's own
+float32. Next: the optimizer.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -63,12 +66,13 @@ achieved tok/s: ...
 OK   weights  42 lines match run.c bit for bit
 OK   math     2821 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
-OK   shapes   the engine compiles; all 17 wrong statements are type errors on their own line
-OK   prove    1902 checks: 1662 proved, 240 float overflow checks justified
+OK   shapes   the engine compiles; all 21 wrong statements are type errors on their own line
+OK   prove    1908 checks: 1680 proved, 228 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
 OK   loss     24594 lines within bounds of model.py: cross-entropy at 0.38 of its bound, logits within 2.9e-5, losses within 4.9e-5
 OK   backward 146307 gradient values within bounds of float64 autograd (worst at 0.82 of its bound); the oracle's own checks at 0.50 of theirs
+OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst at 0.03 of it); the oracle's own checks at 0.29 of theirs; logits within 3.1e-5, mean losses within 8.4e-7
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -138,7 +142,9 @@ loaded in   24 ms
    - [x] Backward kernels for the loss, RMS norm and matmul, within
      derived bounds of float64 autograd (both builds), proved in SPARK
    - [x] Backward kernels for SwiGLU, RoPE and attention, the same way
-   - [ ] The whole backward pass against `model.py`, AdamW; then the GPU
+   - [x] The whole backward pass: every weight's gradient within 1e-4 of
+     `model.py`'s float64 autograd, per tensor and layer (both builds)
+   - [ ] AdamW; then the GPU
 
 ## How it is checked
 
@@ -227,10 +233,10 @@ loaded in   24 ms
   the same float32 inputs, so ours is compared with the true derivative
   rather than with another float32 rounding of it. Each element must be
   within γ_k × magnitude + 2^-147: Higham's first-order bound, with k
-  the rounding steps that element's float32 arithmetic takes (the length
-  of the sum for an input gradient, 3 for a weight accumulated twice, 4n
-  + 23 for RMS norm's dx; each derived beside its kernel in
-  `torch_ref.py`). The oracle is checked too: float64 central differences
+  the rounding steps that element's float32 arithmetic takes (2 for an
+  input gradient, summed in float64 and rounded once; 3 for a weight
+  accumulated twice; 4n + 23 for RMS norm's dx; each derived beside its
+  kernel in `torch_ref.py`). The oracle is checked too: float64 central differences
   at a few elements of every case must agree with its autograd, and
   `model.py`'s own float32 `RMSNorm` with the float64 formula it uses.
   `SwiGLU_Backward` runs on gates from the embedding at two scales and on
@@ -254,6 +260,23 @@ loaded in   24 ms
   weight is 1 and the query's gradient is exactly 0), and a `Natural`
   case has two query heads to each key/value head, with a row past the
   position that must stay as it was.
+- **The whole backward pass, against `model.py`.** The `gradients` piece
+  runs `Training`'s forward, loss and backward passes over each sequence
+  of `tests/loss/sequences.txt` in turn, adding into one set of gradients
+  as PyTorch's `.grad` does without `zero_grad`, and writes every
+  gradient, float32 in the checkpoint's order, after each sequence.
+  `torch_ref.py` runs `model.py` on the same weights and tokens three
+  ways. In float64, made to compute llamada's forward (`run.c`'s RoPE
+  cosines and sines and its `1e-5f`, and its two casts to float32 taken
+  out), it gives the exact gradients; in float32, PyTorch's own; and in
+  float64 as it is, a check that the changes took. Every tensor of every
+  layer, after every sequence, must be within 1e-4 of the exact one in
+  relative L2 norm, and its largest element's error within 1e-3 of its
+  largest element: both fixed before the first comparison. PyTorch's
+  float32 must meet them too, and float64 finite differences at each
+  tensor's largest gradient must agree with the exact run's autograd.
+  llamada's logits (`run.c`'s) must be within 1e-4 of the exact run's,
+  and its mean losses within 1e-5.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -263,10 +286,12 @@ loaded in   24 ms
   on K, SwiGLU on a `Dim` vector, FFN-sized RMS norm weights, Q into the
   key cache, the FFN's hidden state into the residual, the embedding row
   looked up by position, a cache row indexed by token, and `Forward`
-  called with token and position swapped), and four in the training
-  forward pass (`W2` as the gate, the FFN norm over hidden rows, a query
-  row into the key cache, logits rows as the classifier's input), each
-  of which must fail with
+  called with token and position swapped), four in the training forward
+  pass (`W2` as the gate, the FFN norm over hidden rows, a query row into
+  the key cache, logits rows as the classifier's input), and four in its
+  backward pass (W2's gradient into W1's, the gate's gradient back
+  through W2, RoPE's backward with the query and key gradients swapped,
+  attention's backward into a key gradient), each of which must fail with
   a type error on its own line and nowhere else. These are generic
   bodies, compiled with no dimension known, so only the types can reject
   them.
@@ -278,7 +303,7 @@ loaded in   24 ms
   index, range, overflow, division-by-zero and initialization check must
   be proved. The float overflow checks of sums and products of
   activations, weights and gradients, which nothing bounds, are justified
-  in the source instead, and their number (240) is pinned, so a new one
+  in the source instead, and their number (228) is pinned, so a new one
   has to be added on purpose. The proofs rest on the contracts of `Llamada.Math`,
   which GNATprove trusts: `Sqrt` is non-negative, positive for a
   positive input and at least 1 for an input of at least 1; `Pow`, on
@@ -410,7 +435,9 @@ loaded in   24 ms
   none of the classifier's. One term of 32,000 is about 1/k of the
   magnitude, under γ_k ≈ k u whenever k is above about 4,096 (k² = 1/u),
   so a first-order bound can't see one term dropped from a sum that long;
-  the five shorter cases run the same generic body. RMS norm's last term
+  the five shorter cases run the same generic body. Since that kernel
+  sums in float64 and rounds once (k = 2), the same mutation fails 276
+  lines, 287 of the classifier's 288 elements among them. RMS norm's last term
   left out of its sum D failed 101 of the 144 dx lines, 546 of their
   1,152 elements, by at most 1.8 times in the first case, 7.3 on offset
   bounds and 59 in the second, and none with activations near the norm's
@@ -431,7 +458,16 @@ loaded in   24 ms
   key/value head; the scores' gradient not divided by r failed 425
   lines; and accumulating one position past Pos failed 143, the
   untouched row of the grouped case's value gradient by up to 10^13
-  times its bound, from the weights' 1000s.
+  times its bound, from the weights' 1000s. For `gradients`, on the
+  37-position sequence, each through mistakes the types can't catch:
+  Wk's gradient added into Wv's, W1's into W3's, and the FFN norm's into
+  the attention norm's (12 of 56 tensors failed each, by up to 2.4 in
+  relative L2); W2's gradient taken from the gate before SwiGLU (6); the
+  FFN norm's backward on x instead of x_mid (52); the FFN block's
+  residual add dropped (51); the keys' and values' gradients cleared
+  before each position (49); RoPE's backward one position late (49);
+  and the embedding rows never added (the embedding, at 0.61, which the
+  classifier's share of that tied tensor didn't hide).
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -601,7 +637,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code, and `rope_coefficients`: `run.c`'s RoPE cosines and sines for the `backward` piece's oracle |
-| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, and the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`) |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), and the `gradients` piece's comparison of every weight's gradient |
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
@@ -796,7 +832,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   divide by zero or read uninitialized data, for every valid shape. It
   says nothing about whether they compute the right numbers; that is
   what the dumps' bit-for-bit comparisons with `run.c` are for. And it
-  leaves out the 240 justified float overflow checks, the bodies of
+  leaves out the 228 justified float overflow checks, the bodies of
   `Llamada.Math` (trusted through their contracts), and everything
   outside the kernels: the engine, sampling, the tokenizer and the
   command line are not SPARK.
@@ -823,7 +859,8 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   of the first backward kernels, in at most 38,637 steps; of the later
   ones, the slowest proved check is `Attention_Backward`'s division by
   r, 23,781 steps for cvc5. The whole proof takes about half an hour
-  (28.6 minutes, timed once, with other builds sharing the processor).
+  (23 and 29 minutes in the last two runs, each with other work sharing
+  the processor).
 - **Nonlinear arithmetic needs lemmas.** That a query head's span ends
   inside Q (`H * Head_Size + Head_Size <= Q'Length`, given `H < N_Heads`
   and `N_Heads * Head_Size = Q'Length`) is easy for a solver alone and
@@ -890,6 +927,26 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   sines from `ref_dump`. And `model.py`'s `apply_rotary_emb` casts its
   input to float32 first, so its lines are run in float64 without the
   cast to check the oracle's formula.
+- **A float sum that cancels loses what it cancels.** The first full
+  backward pass missed its tolerance by up to 3.8x (relative L2 3.8e-4
+  where PyTorch's float32 was at 3e-5), with the error spread evenly over
+  every tensor and layer. The cause was one sum: the classifier's input
+  gradient, W' times the loss's gradient, adds 32,000 terms that nearly
+  cancel (p - one-hot sums to zero over the vocabulary). Added one float
+  at a time it lost 2.1e-4, against PyTorch's blocked matrix product's
+  1.0e-5, and every gradient downstream inherited it. Summing the 256
+  positions of a weight gradient one at a time, by contrast, lost only
+  2.7e-7: those terms don't cancel. `Matmul_Backward_Input` now sums in
+  `Long_Float` and rounds once, and the gradients came within 2.7e-6 of
+  exact, ten times closer than PyTorch's float32. My 1e-4 had assumed
+  errors growing like a square root, and no cancellation; the tolerance
+  stayed (the user's choice), and the kernel changed.
+- **A clamp that never binds can replace a counting invariant.** Proving
+  that the float64 sum can't overflow by bounding it by count times the
+  largest product left cvc5 working for five minutes on the invariant's
+  rounding. Clamping each partial sum to ±1e300 (2^24 products of floats
+  stay under 2e84, so it never binds) makes the invariant |Sum| <= 1e300,
+  and the whole kernel proved in 17 seconds.
 - **Logits too far apart to subtract.** With a logit at the largest
   float and the target at the most negative, `Cross_Entropy`'s logit minus
   the largest overflows: a release build returns an infinite loss, and a

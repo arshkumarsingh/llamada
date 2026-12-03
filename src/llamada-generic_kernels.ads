@@ -149,7 +149,10 @@ is
 
    --  Backward of Matmul (Xout, X, W) for its input: DX := W' * DXout,
    --  DX (j) being the sum over i of W (i, j) * DXout (i), its terms in the
-   --  order of i (row by row through W, as W is stored).
+   --  order of i, summed in Long_Float and rounded once.  The terms often
+   --  nearly cancel (the loss's gradient sums to zero over the
+   --  vocabulary), and summed in float, the classifier's 32,000 of them
+   --  lost 2e-4 of the result, which reached every weight's gradient.
    generic
       type Out_Index is range <>;
       type In_Index is range <>;

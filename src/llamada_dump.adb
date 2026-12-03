@@ -19,7 +19,7 @@ procedure Llamada_Dump is
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
      (Info, Weights, Math, Kernels, Forward, Sequence, Loss, Backward,
-      Generate, Sample, Decode, Encode);
+      Gradients, Generate, Sample, Decode, Encode);
 
    procedure Usage is
    begin
@@ -30,7 +30,10 @@ procedure Llamada_Dump is
          & "|sample|decode|encode>"
          & " <checkpoint.bin> [tokenizer.bin]"
          & ASCII.LF
-         & "       llamada_dump loss <checkpoint.bin> <sequences.txt>");
+         & "       llamada_dump loss <checkpoint.bin> <sequences.txt>"
+         & ASCII.LF
+         & "       llamada_dump gradients <checkpoint.bin> <sequences.txt>"
+         & " <output prefix>");
       Set_Exit_Status (Failure);
    end Usage;
 
@@ -42,7 +45,7 @@ procedure Llamada_Dump is
    CP    : Llamada.Model.Checkpoint;
    Start : Ada.Real_Time.Time;
 begin
-   if Argument_Count not in 2 .. 3 then
+   if Argument_Count not in 2 .. 4 then
       Usage;
       return;
    end if;
@@ -75,6 +78,13 @@ begin
          if Argument_Count = 3 then
             Llamada.Diagnostics.Dump_Loss
               (Argument (2), CP.Cfg, Argument (3));
+         else
+            Usage;
+         end if;
+      when Gradients =>
+         if Argument_Count = 4 then
+            Llamada.Diagnostics.Dump_Gradients
+              (Argument (2), CP.Cfg, Argument (3), Argument (4));
          else
             Usage;
          end if;

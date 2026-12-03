@@ -1,8 +1,8 @@
 with Llamada.Engine;
 
 --  Training on one model's typed engine.  So far, the forward pass over a
---  whole sequence that keeps every activation the backward pass will need,
---  and the loss.
+--  whole sequence that keeps every activation the backward pass needs,
+--  the loss, and the backward pass.
 --
 --  Forward computes, for each position, what Engine.Forward (run.c's
 --  forward ()) computes for that position's token, with the same
@@ -100,5 +100,52 @@ package Llamada.Training is
                  and then Losses'First = Targets'First
                  and then Losses'Last = Targets'Last
                  and then A.Logits /= null;
+
+   --  Gradients have the weights' shapes, so they are an E.Weights:
+   --  Allocate_Gradients makes a zero-filled one for W, whose Classifier
+   --  is its own Token_Embedding when W's is (model.py's tied weights),
+   --  so the classifier's gradient adds into the embedding's.
+   procedure Allocate_Gradients (W : E.Weights; G : out E.Weights)
+     with Pre => W.Layers /= null;
+
+   --  Backward's scratch: one layer's gradients at every position.
+   type Backward_State is record
+      DX      : Dim_Rows_Ref;   --  the residual stream's, into a layer
+      DX_Mid  : Dim_Rows_Ref;   --  and after its attention block
+      DQ      : Dim_Rows_Ref;   --  the queries', rotated, then not
+      DKeys   : E.Cache_Ref;    --  the cached keys' and values', added
+      DValues : E.Cache_Ref;    --  over every position that reads them
+      DAtt    : E.Att_Ref;      --  Attention_Backward's scratch
+      DLogits : E.Vocab_Ref;    --  one position's vectors
+      D1, D2  : E.Dim_Ref;
+      DK, DV  : E.KV_Ref;
+      DH      : E.Hidden_Ref;
+      DHb     : E.Hidden_Ref;
+      DHb2    : E.Hidden_Ref;
+   end record;
+
+   procedure Allocate (B : out Backward_State);
+
+   --  Add into G the gradient, with respect to every weight in W, of the
+   --  mean of Loss over Targets'Range, after Forward's last run on
+   --  Tokens left A: model.py's loss.backward ().  A second call adds
+   --  another sequence's on top, as PyTorch's .grad does without
+   --  zero_grad.  scripts/check.ps1, piece "gradients", checks it against
+   --  model.py in float64.
+   procedure Backward
+     (W       : E.Weights;
+      A       : Activations;
+      Tokens  : Token_Sequence;
+      Targets : Token_Sequence;
+      G       : E.Weights;
+      B       : in out Backward_State)
+     with Pre => Tokens'Length > 0
+                 and then Tokens'First = Position'First
+                 and then Targets'First = Tokens'First
+                 and then Targets'Last = Tokens'Last
+                 and then W.Layers /= null
+                 and then G.Layers /= null
+                 and then A.Layers /= null
+                 and then B.DX /= null;
 
 end Llamada.Training;

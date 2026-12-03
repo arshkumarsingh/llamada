@@ -115,7 +115,14 @@ it, then stop for the user's review before starting the next.
   reproduce bit for bit come from the C side or are built so it can:
   RoPE's cosines and sines from `ref_dump rope_coefficients`; attention's
   weights from float operations numpy repeats in the same order (no
-  `np.sum`, which adds pairwise). Ask before
+  `np.sum`, which adds pairwise). The `gradients` piece holds the whole
+  backward pass to 1e-4 relative L2 per tensor and layer against
+  `model.py` in float64, patched to compute llamada's forward (`run.c`'s
+  RoPE cosines and sines and `1e-5f`, no float32 casts). A sum whose
+  terms cancel loses accuracy in float (the classifier's input gradient
+  lost 2e-4); where it isn't `run.c`'s, sum it in `Long_Float`, as
+  `Matmul_Backward_Input` does. A tolerance that fails goes to the user
+  with the numbers, not retuned. Ask before
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against the CPU path within a tolerance, never
   instead of it.

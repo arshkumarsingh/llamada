@@ -285,13 +285,15 @@ def backward(checkpoint, coefficients):
         (a power of two, exact in float32): as llamada_dump builds them."""
         return flat[off:off + n] * np.float32(scale)
 
-    # Matmul_Backward_Input: DX = W' g, each element a sum of D products,
-    # rounded in order: gamma_D times the sum of |W (i, j) g (i)|.
+    # Matmul_Backward_Input: DX = W' g, each element a sum of n products,
+    # each exact in Long_Float, summed there (n 2**-53 relative to the sum
+    # of |W (i, j) g (i)|, below 2**-37 for n up to 2**16) and rounded once
+    # to float (u): within gamma_2 of that sum of magnitudes.
     def mbi(name, W, g):
         W64, g64 = t64(W), t64(g)
         x = torch.zeros(W.shape[1], dtype=torch.float64, requires_grad=True)
         (F.linear(x, W64) * g64).sum().backward()
-        put_array(name, W.shape[0], x.grad.numpy(), np.abs(W64.numpy()).T @ np.abs(g64.numpy()))
+        put_array(name, 2, x.grad.numpy(), np.abs(W64.numpy()).T @ np.abs(g64.numpy()))
         fd_check(name, lambda v: float(g64.numpy() @ (W64.numpy() @ v)), np.zeros(W.shape[1]),
                  x.grad.numpy(), [0, W.shape[1] // 2, W.shape[1] - 1])
 
@@ -627,12 +629,175 @@ def backward(checkpoint, coefficients):
              [(5, 801_200, 100), (0, 802_200, 100)], (0, 5, 6, 11))
 
 
+# --------------------------------------------------------------- gradients
+
+def grad_tensors(model, n_layers, shared):
+    """The model's parameters' gradients, float64 numpy, in the checkpoint's
+    order, split per layer: (name, array) pairs."""
+    out = [("emb", model.tok_embeddings.weight.grad)]
+    for name, get in (("rms_att", lambda l: l.attention_norm), ("wq", lambda l: l.attention.wq),
+                      ("wk", lambda l: l.attention.wk), ("wv", lambda l: l.attention.wv),
+                      ("wo", lambda l: l.attention.wo), ("rms_ffn", lambda l: l.ffn_norm),
+                      ("w1", lambda l: l.feed_forward.w1), ("w2", lambda l: l.feed_forward.w2),
+                      ("w3", lambda l: l.feed_forward.w3)):
+        for i, layer in enumerate(model.layers):
+            out.append((f"{name}.l{i}", get(layer).weight.grad))
+    out.append(("rms_final", model.norm.weight.grad))
+    if not shared:
+        out.append(("cls", model.output.weight.grad))
+    return [(n, g.detach().double().numpy()) for n, g in out]
+
+
+def read_gradients(path, model, shared):
+    """llamada_dump's gradient file: float32, the checkpoint's order; split
+    as grad_tensors splits the model's."""
+    flat = np.fromfile(path, dtype="<f4").astype(np.float64)
+    shapes = [("emb", tuple(model.tok_embeddings.weight.shape))]
+    for name, shape in (("rms_att", (model.params.dim,)),
+                        ("wq", tuple(model.layers[0].attention.wq.weight.shape)),
+                        ("wk", tuple(model.layers[0].attention.wk.weight.shape)),
+                        ("wv", tuple(model.layers[0].attention.wv.weight.shape)),
+                        ("wo", tuple(model.layers[0].attention.wo.weight.shape)),
+                        ("rms_ffn", (model.params.dim,)),
+                        ("w1", tuple(model.layers[0].feed_forward.w1.weight.shape)),
+                        ("w2", tuple(model.layers[0].feed_forward.w2.weight.shape)),
+                        ("w3", tuple(model.layers[0].feed_forward.w3.weight.shape))):
+        shapes += [(f"{name}.l{i}", shape) for i in range(len(model.layers))]
+    shapes.append(("rms_final", (model.params.dim,)))
+    if not shared:
+        shapes.append(("cls", tuple(model.output.weight.shape)))
+    out, at = [], 0
+    for name, shape in shapes:
+        n = int(np.prod(shape))
+        out.append((name, flat[at:at + n].reshape(shape)))
+        at += n
+    if at != len(flat):
+        sys.exit(f"{path}: {len(flat)} floats, the model has {at}")
+    return out
+
+
+class Patched:
+    """model.py with the two float32 casts of its float64 run taken out
+    (apply_rotary_emb's xq.float (), RMSNorm's x.float ()), so a float64
+    model computes in float64 throughout; inside a with block only."""
+
+    def __enter__(self):
+        import model as m
+        self.m, self.rotary, self.norm = m, m.apply_rotary_emb, m.RMSNorm.forward
+        m.apply_rotary_emb = lambda xq, xk, c, s: (rotary64(xq, c, s), rotary64(xk, c, s))
+        m.RMSNorm.forward = lambda self, x: self._norm(x) * self.weight
+        return self
+
+    def __exit__(self, *exc):
+        self.m.apply_rotary_emb, self.m.RMSNorm.forward = self.rotary, self.norm
+
+
+def gradients(checkpoint, sequences, coefficients, ours_text, prefix):
+    """What `llamada_dump gradients` computes, from model.py: its float64
+    run, made to compute llamada's forward (run.c's RoPE cosines and sines
+    and 1e-5f, the two float32 casts taken out), gives the exact values;
+    its float32 run, with the same coefficients, PyTorch's own float32
+    result; its float64 run as it is shows what the changes change. Each
+    sequence adds into the same gradients, as llamada's do. Prints the
+    errors; scripts/check.ps1 holds the tolerances."""
+    import copy
+    model32, w = load(checkpoint)
+    shared = model32.output.weight is model32.tok_embeddings.weight
+    unpatched64 = copy.deepcopy(model32).double()
+    rope = read_rope(coefficients)
+    hs, seq_len = model32.params.dim // model32.params.n_heads, model32.params.max_seq_len
+    with torch.no_grad():
+        model32.freqs_cos.copy_(torch.tensor(np.stack([rope[(hs, p)][0] for p in range(seq_len)])))
+        model32.freqs_sin.copy_(torch.tensor(np.stack([rope[(hs, p)][1] for p in range(seq_len)])))
+    for module in model32.modules():
+        if type(module).__name__ == "RMSNorm":
+            module.eps = float(np.float32(1e-5))
+    model64 = copy.deepcopy(model32).double()
+    for m in (model32, model64, unpatched64):
+        m.zero_grad(set_to_none=False)
+
+    # llamada's logits and mean losses, from its output
+    ours_logits, ours_loss = {}, {}
+    with open(ours_text) as f:
+        for line in f:
+            words = line.split()
+            if words[0] == "seq":
+                ours_loss[int(words[1])] = float(words[5])
+            elif words[0].startswith("logits."):
+                key = words[0].split("[")[0]
+                ours_logits.setdefault(key, []).extend(float(v) for v in words[1:])
+
+    def relerr(ours, exact):
+        scale_2, scale_max = np.linalg.norm(exact), np.max(np.abs(exact))
+        return (np.linalg.norm(ours - exact) / scale_2 if scale_2 else 0.0,
+                np.max(np.abs(ours - exact)) / scale_max if scale_max else 0.0)
+
+    last = None
+    for n, ids in read_sequences(sequences):
+        x = torch.tensor(ids[:-1]).unsqueeze(0)
+        y = torch.tensor(ids[1:]).unsqueeze(0)
+        length = len(ids) - 1
+        with Patched():
+            logits64 = model64(x, y)[0].detach().numpy()
+            model64.last_loss.backward()
+        model32(x, y)
+        model32.last_loss.backward()
+        un = unpatched64(x, y)[0].detach().numpy()
+        unpatched64.last_loss.backward()
+        worst_p = effect = 0.0
+        for t in (0, length - 1):
+            ours = np.array(ours_logits[f"logits.s{n}.p{t}"])
+            worst_p = max(worst_p, float(np.max(np.abs(ours - logits64[t]))))
+            effect = max(effect, float(np.max(np.abs(logits64[t] - un[t]))))
+        # patched: llamada's float32 logits against the exact run's;
+        # changes: what the changes to model.py change, which must be > 0
+        print(f"logits {n} patched {worst_p!r} changes {effect!r}")
+        print(f"loss {n} ours {ours_loss[n]!r} exact {float(model64.last_loss.detach())!r}")
+        ours = read_gradients(f"{prefix}.seq{n}.bin", model32, shared)
+        exact = grad_tensors(model64, len(model64.layers), shared)
+        pt32 = grad_tensors(model32, len(model32.layers), shared)
+        for (name, o), (_, e), (_, p) in zip(ours, exact, pt32):
+            l2, mx = relerr(o, e)
+            p_l2, p_mx = relerr(p, e)
+            print(f"grad {n} {name} l2 {float(l2)!r} max {float(mx)!r} "
+                  f"model32_l2 {float(p_l2)!r} model32_max {float(p_mx)!r}")
+        last = (x, y)
+
+    # finite differences of the float64 run, for the last sequence alone,
+    # at each tensor's largest gradient: |fd - grad| <= 1e-5 |grad| + 1e-8,
+    # fixed before the first run
+    x, y = last
+    model64.zero_grad(set_to_none=False)
+    with Patched():
+        model64(x, y)
+        model64.last_loss.backward()
+        params = dict(model64.named_parameters())
+        for name, p in params.items():
+            g = p.grad.detach().numpy()
+            k = int(np.argmax(np.abs(g)))
+            old = float(p.data.view(-1)[k])
+            h = 1e-6 * max(1.0, abs(old))
+            with torch.no_grad():
+                p.data.view(-1)[k] = old + h
+                model64(x, y)
+                up = float(model64.last_loss)
+                p.data.view(-1)[k] = old - h
+                model64(x, y)
+                down = float(model64.last_loss)
+                p.data.view(-1)[k] = old
+            fd = (up - down) / (2 * h)
+            gk = float(g.reshape(-1)[k])
+            print(f"fd {name} {k} worst {abs(fd - gk) / (1e-5 * abs(gk) + 1e-8)!r}")
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     if len(sys.argv) == 4 and sys.argv[1] == "loss":
         loss(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == "backward":
         backward(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 7 and sys.argv[1] == "gradients":
+        gradients(*sys.argv[2:])
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"
                  "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>")

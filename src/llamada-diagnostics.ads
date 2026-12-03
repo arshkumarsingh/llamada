@@ -63,6 +63,17 @@ package Llamada.Diagnostics is
    --  whose header is C.
    procedure Dump_Backward (Path : String; C : Llamada.Model.Config);
 
+   --  Piece "gradients", checked against model.py in float64 within
+   --  per-tensor tolerances (tools/torch_ref.py): for each sequence in the
+   --  file Sequences in turn, Training's forward pass, loss and backward
+   --  pass, every sequence adding into one set of gradients; after each,
+   --  the mean loss and the logits at the first and last position (in
+   --  decimal), and every gradient so far written to Prefix.seq<n>.bin
+   --  (float32, in the checkpoint's order).  Loaded from Path, whose
+   --  header is C.
+   procedure Dump_Gradients
+     (Path : String; C : Llamada.Model.Config; Sequences, Prefix : String);
+
    --  Piece "generate": greedy and seeded sampled generation at the level
    --  of token ids, from an empty prompt and from prompts given as ids,
    --  plus argmax ties.  Through the typed engine, loaded from Path, whose
