@@ -1384,11 +1384,68 @@ static void dump_encode(Transformer *t) {
     free_tokenizer(&tok);
 }
 
+/* ------------------------------------------------------------ pretokenize */
+
+/* tinystories.py's process_shard (lines 134-145), with run.c's real
+ * encode() where it has sentencepiece: each story of a stories file from
+ * tools/tinystories_ref.py (UTF-8, each ended by a NUL) encoded with BOS
+ * and without EOS, and the ids written one after another as little-endian
+ * uint16, as numpy's tobytes() writes np.uint16. */
+static int pretokenize(const char *checkpoint, const char *tokenizer_file,
+                       const char *stories, const char *shard) {
+    Transformer t;
+    build_transformer(&t, (char *)checkpoint);
+    Tokenizer tok;
+    build_tokenizer(&tok, (char *)tokenizer_file, t.config.vocab_size);
+
+    FILE *in = fopen(stories, "rb");
+    if (!in) { fprintf(stderr, "ref_dump: cannot open %s\n", stories); return 1; }
+    fseek(in, 0, SEEK_END);
+    long size = ftell(in);
+    rewind(in);
+    char *text = malloc(size + 1);
+    if (fread(text, 1, size, in) != (size_t)size) {
+        fprintf(stderr, "ref_dump: cannot read %s\n", stories);
+        return 1;
+    }
+    fclose(in);
+    text[size] = '\0';
+    if (size > 0 && text[size - 1] != '\0') {
+        fprintf(stderr, "ref_dump: %s: the last story has no NUL\n", stories);
+        return 1;
+    }
+
+    FILE *out = fopen(shard, "wb");
+    if (!out) { fprintf(stderr, "ref_dump: cannot create %s\n", shard); return 1; }
+    long n_stories = 0, n_ids = 0;
+    for (char *s = text; s < text + size; s += strlen(s) + 1) {
+        int *tokens = malloc((strlen(s) + 3) * sizeof(int));  /* as generate() */
+        int n;
+        encode(&tok, s, 1, 0, tokens, &n);
+        for (int i = 0; i < n; i++) {
+            unsigned char b[2] = {tokens[i] & 0xFF, (tokens[i] >> 8) & 0xFF};
+            fwrite(b, 1, 2, out);
+        }
+        free(tokens);
+        n_stories++;
+        n_ids += n;
+    }
+    fclose(out);
+    fprintf(stderr, "%ld stories, %ld ids\n", n_stories, n_ids);
+    free(text);
+    free_tokenizer(&tok);
+    free_transformer(&t);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char *argv[]) {
     const char *usage = "usage: ref_dump <weights|math|kernels|forward|sequence|generate|sample|decode|encode"
-                        "|rope_coefficients> <checkpoint.bin> [tokenizer.bin]\n";
+                        "|rope_coefficients> <checkpoint.bin> [tokenizer.bin]\n"
+                        "       ref_dump pretokenize <checkpoint.bin> <tokenizer.bin> <stories> <shard.bin>\n";
+    if (argc == 6 && strcmp(argv[1], "pretokenize") == 0)
+        return pretokenize(argv[2], argv[3], argv[4], argv[5]);
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "%s", usage);
         return 1;

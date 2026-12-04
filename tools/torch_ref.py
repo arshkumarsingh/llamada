@@ -29,6 +29,12 @@ sines, which Python can't compute bit for bit:
                              values use (its float32 RMSNorm, its RoPE
                              lines and cosines): each ratio at most 1
 
+    python tools/torch_ref.py validation <checkpoint.bin> <shard.bin> <windows.txt>
+
+prints what `llamada_train eval` prints, but the standard error: model.py's
+loss on each window of a pretokenized shard, as train.py's estimate_loss
+computes it, then their mean.
+
 Needs torch and numpy. One thread, eval mode, float32 (float64 for the
 backward pass's exact values).
 """
@@ -937,6 +943,35 @@ def optimizer(checkpoint, ours_text, d):
         start = {w: {n: a.astype(np.float64) for n, a in ours[w].items()} for w in ("p", "m", "v")}
 
 
+# -------------------------------------------------------------- validation
+
+
+def validation(checkpoint, shard, windows_file):
+    """train.py's estimate_loss on the windows `llamada_train eval` reads:
+    each window as tinystories.py's PretokDataset cuts it (lines 210-222:
+    the shard as np.uint16, x = chunk[:-1], y = chunk[1:]) and model.py's
+    loss on it, raw_model.last_loss, one window to a batch; then their
+    mean."""
+    model, _ = load(checkpoint)
+    with open(windows_file, encoding="ascii") as f:
+        lines = f.read().split("\n")
+    max_seq_len = int(lines[0].split()[1])
+    starts = [int(s) for s in lines[1:] if s]
+    m = np.memmap(shard, dtype=np.uint16, mode="r")
+    losses = []
+    with torch.no_grad():
+        for k, start in enumerate(starts, 1):
+            end = start + max_seq_len + 1
+            chunk = torch.from_numpy((m[start:end]).astype(np.int64))
+            x = chunk[:-1]
+            y = chunk[1:]
+            model(x.unsqueeze(0), y.unsqueeze(0))
+            losses.append(float(model.last_loss))
+            print(f"window {k} start {start} loss {losses[-1]:.8E}")
+    mean = math.fsum(losses) / len(losses)
+    print(f"mean {mean:.8E} windows {len(losses)}")
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     if len(sys.argv) == 4 and sys.argv[1] == "loss":
@@ -947,6 +982,9 @@ if __name__ == "__main__":
         gradients(*sys.argv[2:])
     elif len(sys.argv) == 5 and sys.argv[1] == "optimizer":
         optimizer(*sys.argv[2:])
+    elif len(sys.argv) == 5 and sys.argv[1] == "validation":
+        validation(*sys.argv[2:])
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"
-                 "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>")
+                 "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>\n"
+                 "       python tools/torch_ref.py validation <checkpoint.bin> <shard.bin> <windows.txt>")

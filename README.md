@@ -55,8 +55,14 @@ layer (the `gradients` check), ten times closer than PyTorch's own
 float32. And `train.py`'s optimizer step, its learning-rate schedule,
 gradient clipping and AdamW, comes within per-element bounds of
 `torch.optim.AdamW` and `clip_grad_norm_` in float64 (the `optimizer`
-check). Next: training on real data, which needs TinyStories (not
-downloaded yet).
+check). And the data: `llamada_train` pretokenizes TinyStories'
+validation shard with `run.c`'s encoder, matching `run.c`'s `encode()`
+byte for byte (the `stories` check, on 312 stories; once, on all
+100,000), and gives stories15M a validation loss of 1.0718 (standard
+error 0.0022) over the 12,800 windows `train.py` evaluates, against the
+1.072 published with it. Its window losses are within 2e-4 of
+`model.py`'s (the `validation` check, on 8 windows; once, on the first
+batch of 128 of those 12,800). Next: training steps on TinyStories.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -78,6 +84,8 @@ OK   loss     24594 lines within bounds of model.py: cross-entropy at 0.38 of it
 OK   backward 146307 gradient values within bounds of float64 autograd (worst at 0.82 of its bound); the oracle's own checks at 0.50 of theirs
 OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst at 0.03 of it); the oracle's own checks at 0.29 of theirs; logits within 3.1e-5, mean losses within 8.4e-7
 OK   optimizer 470 learning rates, norms and tensors within bounds of torch in float64 (worst at 0.76 of its bound); torch's own float32 AdamW at 0.73
+OK   stories  312 stories, 65065 ids match run.c's encode() byte for byte, with 1 and 8 tasks
+OK   validation 8 window losses and their mean within 1.2e-5 of model.py's; one task gives the same bits as eight
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -151,6 +159,9 @@ loaded in   24 ms
      `model.py`'s float64 autograd, per tensor and layer (both builds)
    - [x] The optimizer step: `train.py`'s schedule, clipping and AdamW,
      within per-element bounds of torch in float64 (both builds)
+   - [x] TinyStories' validation shard, pretokenized with `run.c`'s
+     encoder (byte for byte), and `train.py`'s validation loss on it:
+     stories15M at 1.0718, standard error 0.0022 (published: 1.072)
    - [ ] Training runs on TinyStories; then the GPU
 
 ## How it is checked
@@ -305,6 +316,25 @@ loaded in   24 ms
   in double a row at a time, must be within 1e-12 of torch's. The piece
   passes on stories15M and on its untied copy, whose classifier is
   stepped and counted in the norm apart from the embedding.
+- **The training data, against run.c.** The `stories` piece encodes 312
+  stories of TinyStories' validation shard with `run.c`'s own `encode()`
+  (`ref_dump pretokenize`) and with `llamada_train pretokenize`, with one
+  task and with eight, and the three shards must hold the same bytes. The
+  stories: the first 300, then the first story with each character the
+  shard holds beyond printable ASCII and newline (curly quotes, dashes, a
+  tab, é, ñ, an ellipsis, a no-break space), the two that are empty once
+  stripped, the longest (4,251 bytes) and the last. Once, the whole
+  shard: 100,000 stories, 20,658,981 ids, the same bytes from both.
+- **The evaluation, against model.py.** The `validation` piece
+  pretokenizes those stories, lists the first 8 windows `train.py`'s
+  validation batches would read from them (`tinystories_ref.py`, with
+  Python's own `random`), and runs `llamada_train eval` on them with
+  eight tasks, and `torch_ref.py validation`, which cuts each window as
+  `tinystories.py` does and takes `model.py`'s loss. Each window's loss
+  and their mean must be within 2e-4 of `model.py`'s, the `loss` piece's
+  bound, fixed before the first comparison. Meanwhile the first two
+  windows run again with one task, the second on the activations the
+  first left, and must give the same lines bit for bit.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -505,7 +535,16 @@ loaded in   24 ms
   24 instead of 1), ε inside the denominator's scaling (52, from where
   the second moment is tiny), the step count off by one (43), and decay
   on the attention norm's weights or none on Wq (6 each, at step 2 only:
-  at step 1 the learning rate is 0, and decay multiplies by 1).
+  at step 1 the learning rate is 0, and decay multiplies by 1). For
+  `stories`: BOS left out, and the high byte written first (both shards
+  differ from id 0); every other story skipped by `Parallel_For` (the
+  writer then meets a story never encoded: an access check, so the piece
+  fails without a comparison). For `validation`: targets not shifted (the
+  first two windows by 13 and 10), all tasks on one set of activations (every window,
+  and the single-task comparison), the mean over one window more (by
+  0.13), and every window read one id late, the weakest: x and y move
+  together, 255 of 256 positions stay, and the first window moved only
+  4.0e-4, twice the bound (the others up to 4.9e-3).
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -624,7 +663,59 @@ fetches it on the first build, a 533 MB download. `ref/llama2.c` is a
 submodule pinned to the `run.c` that the port is checked against. The
 `loss` check runs llama2.c's `model.py`, so it needs Python with torch
 and numpy (developed with Python 3.14.10, torch 2.15.0 for the CPU, numpy
-2.5.5); without them it fails, it doesn't skip.
+2.5.5); without them it fails, it doesn't skip. The `stories` and
+`validation` checks read TinyStories' validation shard (see "Training
+data"), and fail without it too.
+
+## Training data
+
+`train.py` trains on TinyStories as `tinystories.py` downloads and
+pretokenizes it: one archive of 50 JSON shards of about 140 MB each,
+shard `data00` (100,000 stories) the validation split and the other 49
+the training split.
+llamada reads the same archive, kept outside OneDrive, with only the
+shards in use unpacked (all 50 take about 7 GB):
+
+```powershell
+curl.exe -L --create-dirs -o C:\llamada-data\TinyStories_all_data.tar.gz https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStories_all_data.tar.gz
+mkdir C:\llamada-data\TinyStories_all_data
+tar -xzf C:\llamada-data\TinyStories_all_data.tar.gz -C C:\llamada-data\TinyStories_all_data ./data00.json
+$d = 'C:\llamada-data\TinyStories_all_data'
+python -I tools\tinystories_ref.py stories $d\data00.json $d\data00.stories
+bin\llamada_train pretokenize models\stories15M.bin ref\llama2.c\tokenizer.bin $d\data00.stories $d\data00.bin
+python -I tools\tinystories_ref.py windows $d\data00.bin 12800 $d\val_windows.txt
+alr build --release   # eval: a development build takes about a minute a window
+bin\llamada_train eval models\stories15M.bin $d\data00.bin $d\val_windows.txt
+```
+
+The archive is 1,608,001,638 bytes, SHA-256 `26cf7605aca15bc4ea6fa637256400d9d01317b28ed296172b2d1dd160cd7699`
+(Hugging Face's own hash for it). What needs Python's own functions is
+lifted from `tinystories.py` into `tools/tinystories_ref.py`, which uses
+only the standard library, so it runs with `python -I`: taking the
+stories out of the JSON (`json.load`, each story `strip()`ped), and
+listing the windows `train.py`'s validation batches read (Python's
+`random`, seeded with 42 as `train.py` seeds it; 12,800 windows are its
+`eval_iters` of 100 batches of 128). `llamada_train` does the rest:
+`pretokenize` encodes each story, BOS first, into a shard of uint16 ids
+as `tinystories.py` writes them, and `eval` gives each window's loss and
+their mean, as `train.py`'s `estimate_loss` does. Both run in Ada tasks,
+one per processor unless `-j` says otherwise, with the same output
+whatever the number.
+
+On stories15M, `eval` gives 1.0718 for those 12,800 windows (standard
+error 0.0022; the mean of the 100 batches of 128 is the same), against
+the 1.072 published for stories15M. On the first batch, `model.py`'s
+window losses (`torch_ref.py validation`) are within 1.1e-5 of these. It took about an hour and a half
+with 24 tasks, in a release build. The windows vary from 0.54 to 2.86.
+
+`tinystories.py` encodes with sentencepiece (`tokenizer.model`);
+llamada encodes with `run.c`'s `encode()` (`tokenizer.bin`), the user's
+choice over installing sentencepiece. `encode()` follows
+sentencepiece's merges but isn't guaranteed to give the same ids, so
+llamada's shard can differ from `tinystories.py`'s in places, and its
+validation loss isn't exactly `train.py`'s data's. Nor was 1.072 computed
+as llamada computes: `train.py` evaluated under bfloat16 autocast on a
+GPU. The two agree well within the standard error all the same.
 
 ## Build and run
 
@@ -667,6 +758,9 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-kernel_proofs.ad[sb]` | Never called: instantiates `Shapes` for any valid `Config`, so GNATprove proves the typed kernels |
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights` and their loader, `Run_State`, `Forward` |
 | `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, `Backward`, and `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
+| `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
+| `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss, in tasks |
+| `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids, generic over an engine |
@@ -675,8 +769,10 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
-| `tools/ref_dump.c` | The same dumps from `run.c`'s own code, and `rope_coefficients`: `run.c`'s RoPE cosines and sines for the `backward` piece's oracle |
-| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), and the `gradients` piece's comparison of every weight's gradient |
+| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize` and `eval` (`bin/llamada_train`) |
+| `tools/ref_dump.c` | The same dumps from `run.c`'s own code; `rope_coefficients`: `run.c`'s RoPE cosines and sines for the `backward` piece's oracle; and `pretokenize`, stories encoded by `run.c`'s `encode()` |
+| `tools/tinystories_ref.py` | What needs Python's own functions, lifted from `tinystories.py`: the stories out of a shard's JSON, and the windows `train.py`'s batches read |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, and the `validation` piece's window losses |
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
@@ -1053,6 +1149,29 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   as `head_size * n_kv_heads`, equal to `run.c`'s `dim * n_kv_heads /
   n_heads` whenever `n_heads` divides `dim` (which `Decode` requires), and
   unable to overflow.
+- **`encode()` is slow on whole stories.** Each merge scans every
+  adjacent pair and looks the merged piece up, so a story costs about the
+  square of its length: `run.c`'s `encode()` takes about 60 ms a story,
+  100 minutes for one shard on one thread. llamada's `Encode` is the same
+  algorithm (it must give the same ids), so `pretokenize` runs it in
+  tasks: the validation shard took 503 s with 32 tasks in a development
+  build.
+- **An exception ends an Ada task silently.** A task that raises just
+  stops, and whoever waits for it never hears why. `Parallel_For` catches
+  the first exception in any task, hands out no more items, and raises it
+  again in the caller once every task has ended.
+- **`python -I` hides torch.** `-I` (run on downloaded data, so nothing
+  from the current directory is imported) also leaves out the user
+  site-packages, where torch and numpy are installed. So
+  `tinystories_ref.py`, which reads the JSON, uses only the standard
+  library, and `torch_ref.py` reads only files llamada wrote.
+- **More tasks help less and less.** 64 windows took 32 s with 16
+  tasks, 27 s with 24 and 25 s with 32 (release build, one run each).
+  The likely limit is memory, not arithmetic: each position's logits
+  read the whole 37 MB classifier, 256 times a window, and no cache
+  holds it; that is untested. In a development build a window takes
+  about a minute, so the `validation` piece runs eight windows at once
+  and its single-task comparison alongside.
 
 ## Credits
 

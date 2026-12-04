@@ -133,6 +133,21 @@ it, then stop for the user's review before starting the next.
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against the CPU path within a tolerance, never
   instead of it.
+- TinyStories lives in `C:\llamada-data` (outside OneDrive; only the
+  shards in use unpacked, `data00.json` being train.py's validation
+  split). `tools/tinystories_ref.py` lifts what needs Python's own
+  functions from `tinystories.py` (`json.load`, `str.strip`, the windows
+  `random.Random (42)` picks), stdlib only, so run it with `python -I`;
+  `llamada_train` does the rest. Stories are encoded with `run.c`'s
+  `encode()`, not sentencepiece (the user's choice), checked byte for
+  byte against `ref_dump pretokenize` (piece `stories`); the evaluation
+  against `model.py` (piece `validation`).
+- Tasks go through `Llamada.Parallel_For`: each item's result in its own
+  place, combined in item order afterwards, each task with its own
+  scratch (its own `Activations`), the weights shared read-only, so the
+  output doesn't depend on `-j`. A check compares one task with several,
+  bit for bit. An exception in a task is raised again by `Parallel_For`;
+  a bare task would lose it.
 - Code must pass Alire's development-profile style checks (lines up to 79
   columns, 3-space indent, `--  ` comments, no explicit `in` mode).
 - For token-for-token identity with `run.c`: same loop order, same

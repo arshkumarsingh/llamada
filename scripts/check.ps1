@@ -26,6 +26,12 @@
 # backward kernels, against PyTorch's autograd in float64, each element
 # within a bound of its float32 rounding error (see Test-Backward).
 #
+# The "stories" piece checks llamada_train's pretokenizer against run.c's
+# own encode(), byte for byte, on stories from TinyStories' validation
+# shard; "validation" checks llamada_train's evaluation, train.py's
+# estimate_loss, against model.py on windows of them. Both need the shard
+# (-Data; README: Training data).
+#
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
 # Llamada.Kernels (the Natural instances), and on Llamada.Optimizer's
@@ -43,12 +49,15 @@
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
                  'forward', 'sequence', 'loss', 'backward', 'gradients',
-                 'optimizer', 'generate', 'sample', 'decode', 'encode', 'text')]
+                 'optimizer', 'stories', 'validation', 'generate', 'sample',
+                 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     # the token sequences "loss" and "gradients" run
     [string]$Sequences = 'tests\loss\sequences.txt',
     [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
+    # where TinyStories' shards are unpacked (README: Training data)
+    [string]$Data = 'C:\llamada-data\TinyStories_all_data',
     [string]$Llamada = 'bin\llamada.exe',   # the program "text" runs
     [int]$Show = 10   # mismatching lines to print per piece
 )
@@ -56,8 +65,8 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
-       'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'generate',
-       'sample', 'decode', 'encode', 'text'
+       'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'stories',
+       'validation', 'generate', 'sample', 'decode', 'encode', 'text'
 # The training pieces' files (60 MB a tensor set) go outside OneDrive.
 $scratchDir = Join-Path $env:TEMP 'llamada-check'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
@@ -625,7 +634,187 @@ function Test-Optimizer {
     return @($bad, $n, $worst, $oracle)
 }
 
+# The "stories" and "validation" pieces read TinyStories' validation shard,
+# data00.json in -Data (README: Training data), through
+# tools/tinystories_ref.py, which takes the stories out of the JSON as
+# tinystories.py does. The stories they encode: the first 300; the first
+# with each character other than printable ASCII and newline that the
+# shard holds (curly quotes and apostrophes, in the first 300, then the
+# opening single quote, an en dash, a tab, e acute, an em dash, an
+# ellipsis, a no-break space, n tilde); the two stories that are empty
+# once stripped; the longest; the last.
+$storyPick = '0-299,355,936,1111,1133,7786,17258,22731,26324,44150,52743,85709,99999'
+
+function Get-CheckStories {
+    $json = Join-Path $Data 'data00.json'
+    if (-not (Test-Path $json)) {
+        Write-Host "  $json is missing (README: Training data)"
+        return $null
+    }
+    New-Item -ItemType Directory -Force $scratchDir, out | Out-Null
+    $stories = Join-Path $scratchDir 'check.stories'
+    cmd /c "python -I tools\tinystories_ref.py stories ""$json"" ""$stories"" $storyPick > nul 2> out\stories_py.err"
+    if ($LASTEXITCODE) { Get-Content out\stories_py.err | ForEach-Object { Write-Host "  $_" }; return $null }
+    return $stories
+}
+
+# The "stories" piece: the stories above encoded by run.c's own encode()
+# (ref_dump pretokenize) and by llamada_train pretokenize, with one task
+# and with eight; the three shards must hold the same bytes.
+function Test-Stories {
+    $none = @(1, 0, 0)
+    $stories = Get-CheckStories
+    if (-not $stories) { return $none }
+    $cFile = Join-Path $scratchDir 'stories_c.bin'
+    cmd /c "bin\ref_dump.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$cFile"" > nul 2> out\stories_c.err"
+    if ($LASTEXITCODE) { Get-Content out\stories_c.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    $cBytes = [IO.File]::ReadAllBytes($cFile)
+    $bad = 0; $count = 0; $ids = 0
+    foreach ($j in 1, 8) {
+        $aFile = Join-Path $scratchDir "stories_ada_j$j.bin"
+        cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$aFile"" -j $j > out\stories_ada.txt 2> out\stories_ada.err"
+        if ($LASTEXITCODE) { Get-Content out\stories_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+        if ((Get-Content out\stories_ada.txt) -match '^(\d+) stories, (\d+) ids$') {
+            $count = [int]$Matches[1]; $ids = [int]$Matches[2]
+        }
+        $aBytes = [IO.File]::ReadAllBytes($aFile)
+        if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$cBytes, [byte[]]$aBytes)) {
+            $bad++
+            $k = 0
+            while ($k -lt $cBytes.Count -and $k -lt $aBytes.Count -and $cBytes[$k] -eq $aBytes[$k]) { $k++ }
+            $at = [Math]::Floor($k / 2)
+            $story = 0
+            for ($i = 0; $i -le [Math]::Min($at, [Math]::Floor($cBytes.Count / 2) - 1); $i++) {
+                if ($cBytes[2 * $i] -eq 1 -and $cBytes[2 * $i + 1] -eq 0) { $story++ }
+            }
+            Write-Host ("  -j {0}: {1} ids, run.c {2}; they differ from id {3}, in story {4} of {5} (counting BOS)" -f
+                        $j, ($aBytes.Count / 2), ($cBytes.Count / 2), $at, $story, $count)
+        }
+    }
+    return @($bad, $count, $ids)
+}
+
+# The "validation" piece: llamada_train eval against model.py (torch_ref.py
+# validation) on the first 8 windows train.py's validation batches would
+# read from the stories above, pretokenized, with eight tasks; and at the
+# same time the first 2 with one task, the second on the activations the
+# first left, which must give the same lines, bit for bit. (A window takes
+# about a minute in a development build.)
+# Its bound, fixed before the first comparison: each window's loss, and
+# their mean, within 2e-4 of model.py's, the "loss" piece's bound for a
+# sequence's mean loss, for the same reason: the same functions with sums
+# in another order, float32 noise of order 1e-5, while the targets one
+# position off, or a mean over one position more, moves a loss of 1.5 by
+# more than 5e-3.
+$validationBound = 2e-4
+
+function Test-Validation {
+    $none = @(1, 0, 0.0)
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    $stories = Get-CheckStories
+    if (-not $stories) { return $none }
+    $shard = Join-Path $scratchDir 'validation.bin'
+    $windows = Join-Path $scratchDir 'validation_windows.txt'
+    $first = Join-Path $scratchDir 'validation_windows2.txt'
+    cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\validation_ada.err"
+    if ($LASTEXITCODE) { Get-Content out\validation_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python -I tools\tinystories_ref.py windows ""$shard"" 8 ""$windows"" > nul 2> out\validation_py.err"
+    if ($LASTEXITCODE) { Get-Content out\validation_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    [IO.File]::WriteAllText($first, ((@(Get-Content $windows) | Select-Object -First 3) -join "`n") + "`n")
+    $single = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
+        -ArgumentList "eval $Checkpoint ""$shard"" ""$first"" -j 1" `
+        -RedirectStandardOutput out\validation_ada1.txt -RedirectStandardError out\validation_ada1.err
+    $null = $single.Handle   # so that ExitCode is kept
+    cmd /c "bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$windows"" -j 8 > out\validation_ada.txt 2> out\validation_ada.err"
+    $code = $LASTEXITCODE
+    $single.WaitForExit()
+    if ($code) { Get-Content out\validation_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    if ($single.ExitCode) { Get-Content out\validation_ada1.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py validation $Checkpoint ""$shard"" ""$windows"" > out\validation_py.txt 2> out\validation_py.err"
+    if ($LASTEXITCODE) { Get-Content out\validation_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    $ada = @(Get-Content out\validation_ada.txt)
+    $py = @(Get-Content out\validation_py.txt)
+    $one = @(Get-Content out\validation_ada1.txt)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $bad = 0; $n = 0; $worst = 0.0
+    $lines = [Math]::Max($ada.Count, $py.Count)
+    for ($i = 0; $i -lt $lines; $i++) {
+        $a = if ($i -lt $ada.Count) { $ada[$i] } else { '' }
+        $p = if ($i -lt $py.Count) { $py[$i] } else { '' }
+        $wa = @($a -split ' '); $wp = @($p -split ' ')
+        # "window <k> start <s> loss <v>", or "mean <v> windows <n> ..."
+        $at = if ($wa[0] -eq 'window') { 5 } else { 1 }
+        $why = $null
+        $same = if ($at -eq 5) { ($wa[0..4] -join ' ') -ceq ($wp[0..4] -join ' ') }
+                else { $wa[0] -eq 'mean' -and $wp[0] -eq 'mean' -and $wa[3] -eq $wp[3] }
+        $x = 0.0; $y = 0.0
+        if ($wa.Count -le $at -or $wp.Count -le $at -or -not $same) {
+            $why = 'different label'
+        } elseif (-not [double]::TryParse($wa[$at], [Globalization.NumberStyles]::Float, $inv, [ref]$x) -or
+                  -not [double]::TryParse($wp[$at], [Globalization.NumberStyles]::Float, $inv, [ref]$y) -or
+                  [double]::IsNaN($x) -or [double]::IsInfinity($x)) {
+            $why = 'not a finite number'
+        } else {
+            $d = [Math]::Abs($x - $y)
+            $worst = [Math]::Max($worst, $d)
+            if ($d -gt $validationBound) { $why = ('differs by {0:0.0e+0}' -f $d) }
+            if ($at -eq 5) { $n++ }
+        }
+        if ($why) {
+            if ($bad -lt $Show) {
+                Write-Host "  line $($i + 1): $why"
+                Write-Host "    model.py : $p"
+                Write-Host "    llamada  : $a"
+            }
+            $bad++
+        }
+    }
+    for ($i = 0; $i -lt 2; $i++) {
+        if ($i -ge $one.Count -or $one[$i] -cne $ada[$i]) {
+            if ($bad -lt $Show) {
+                Write-Host "  window $($i + 1), one task : $(if ($i -lt $one.Count) { $one[$i] })"
+                Write-Host "  window $($i + 1), eight    : $($ada[$i])"
+            }
+            $bad++
+        }
+    }
+    return @($bad, $n, $worst)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'validation') {
+        $bad, $n, $worst = Test-Validation
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} lines outside the bound or different" -f $p, $bad)
+            $failed++
+        } else {
+            $message = "OK   {0} {1} window losses and their mean within {2:0.0e+0} of model.py's;" +
+                       " one task gives the same bits as eight"
+            Write-Host ($message -f $p, $n, $worst)
+        }
+        continue
+    }
+    if ($p -eq 'stories') {
+        $bad, $count, $ids = Test-Stories
+        if ($bad -and -not $count) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} of 2 shards differ from run.c's" -f $p, $bad)
+            $failed++
+        } else {
+            Write-Host ("OK   {0,-8} {1} stories, {2} ids match run.c's encode() byte for byte, with 1 and 8 tasks" -f
+                        $p, $count, $ids)
+        }
+        continue
+    }
     if ($p -eq 'optimizer') {
         $bad, $n, $worst, $oracle = Test-Optimizer
         if ($bad -and -not $n) {

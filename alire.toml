@@ -1,7 +1,7 @@
 name = "llamada"
 description = "Llama-style transformer inference in Ada, ported from llama2.c"
 version = "0.1.0-dev"
-executables = ["llamada", "llamada_dump"]
+executables = ["llamada", "llamada_dump", "llamada_train"]
 
 # Alire's development profile leaves contracts unchecked by default. Check
 # them (-gnata) so the kernels' shape preconditions actually fire; release
