@@ -1,8 +1,10 @@
 with Llamada.Engine;
+with Llamada.Optimizer;
 
---  Training on one model's typed engine.  So far, the forward pass over a
---  whole sequence that keeps every activation the backward pass needs,
---  the loss, and the backward pass.
+--  Training on one model's typed engine: the forward pass over a whole
+--  sequence that keeps every activation the backward pass needs, the
+--  loss, the backward pass, and train.py's optimizer step (the learning
+--  rate schedule, gradient clipping and AdamW).
 --
 --  Forward computes, for each position, what Engine.Forward (run.c's
 --  forward ()) computes for that position's token, with the same
@@ -147,5 +149,64 @@ package Llamada.Training is
                  and then G.Layers /= null
                  and then A.Layers /= null
                  and then B.DX /= null;
+
+   --  train.py's learning-rate schedule, get_lr: linear warmup from 0,
+   --  then cosine decay to Min_LR at LR_Decay_Iters, Min_LR after.
+   type Schedule is record
+      Learning_Rate  : Long_Float := 5.0E-4;
+      Warmup_Iters   : Natural := 1000;
+      LR_Decay_Iters : Natural := 100_000;
+      Min_LR         : Long_Float := 0.0;
+   end record;
+
+   function Learning_Rate (S : Schedule; Iter : Natural) return Long_Float
+     with Pre => S.LR_Decay_Iters > S.Warmup_Iters;
+
+   --  torch.nn.utils.clip_grad_norm_ (parameters, Max_Norm), as train.py
+   --  calls it before each step: the 2-norm of every gradient together
+   --  (each tensor once), summed in Long_Float, and every gradient
+   --  multiplied by min (1, Max_Norm / (Norm + 1e-6)), rounded to float.
+   procedure Clip_Gradients
+     (G : E.Weights; Max_Norm : Long_Float; Norm : out Long_Float)
+     with Pre => G.Layers /= null and then Max_Norm > 0.0;
+
+   --  train.py's AdamW settings, with torch.optim.AdamW's default eps.
+   type AdamW_Settings is record
+      Beta1        : Long_Float := 0.9;
+      Beta2        : Long_Float := 0.95;
+      Eps          : Long_Float := 1.0E-8;
+      Weight_Decay : Long_Float := 0.1;
+   end record;
+
+   --  The optimizer's state: each parameter's first and second moments
+   --  (shaped as gradients are, the tied tensor once) and the steps taken.
+   type Optimizer_State is record
+      M, V : E.Weights;
+      Step : Natural := 0;
+   end record;
+
+   procedure Allocate (W : E.Weights; S : out Optimizer_State)
+     with Pre => W.Layers /= null;
+
+   --  One step's constants for one weight decay, from Python's doubles
+   --  as torch.optim.AdamW computes them, each rounded to float.
+   function Constants
+     (Settings     : AdamW_Settings;
+      LR           : Long_Float;
+      Weight_Decay : Long_Float;
+      Step         : Positive) return Optimizer.Step_Constants;
+
+   --  optimizer.step (): one AdamW step of every parameter at learning
+   --  rate LR, each tensor once, the matrices with Settings.Weight_Decay
+   --  and the norms' weights with none, as model.py's
+   --  configure_optimizers groups them (by dimension).
+   procedure Step
+     (W        : E.Weights;
+      G        : E.Weights;
+      S        : in out Optimizer_State;
+      LR       : Long_Float;
+      Settings : AdamW_Settings)
+     with Pre => W.Layers /= null and then G.Layers /= null
+                 and then S.M.Layers /= null;
 
 end Llamada.Training;

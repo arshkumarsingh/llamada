@@ -28,10 +28,11 @@
 #
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
-# Llamada.Kernels (the Natural instances). Every check must be proved,
-# except float overflow checks justified in the source, whose number is
-# pinned below. A step limit, not a time limit, so the result does not
-# depend on the machine's speed. Needs alr; takes a few minutes.
+# Llamada.Kernels (the Natural instances), and on Llamada.Optimizer's
+# AdamW update. Every check must be proved, except float overflow checks
+# justified in the source, whose number is pinned below. A step limit,
+# not a time limit, so the result does not depend on the machine's speed.
+# Needs alr; takes about half an hour.
 #
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
@@ -42,7 +43,7 @@
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
                  'forward', 'sequence', 'loss', 'backward', 'gradients',
-                 'generate', 'sample', 'decode', 'encode', 'text')]
+                 'optimizer', 'generate', 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     # the token sequences "loss" and "gradients" run
@@ -55,8 +56,10 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
-       'sequence', 'loss', 'backward', 'gradients', 'generate', 'sample',
-       'decode', 'encode', 'text'
+       'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'generate',
+       'sample', 'decode', 'encode', 'text'
+# The training pieces' files (60 MB a tensor set) go outside OneDrive.
+$scratchDir = Join-Path $env:TEMP 'llamada-check'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
 $failed = 0
 
@@ -264,9 +267,10 @@ function Test-Shapes {
 }
 
 # Float overflow checks justified in src/llamada-generic_kernels.adb, over
-# all the instances GNATprove analyses. A new justification changes it, so
-# it has to be made here on purpose.
-$proveJustified = 228
+# all the instances GNATprove analyses, and in src/llamada-optimizer.adb
+# (5, proved once). A new justification changes it, so it has to be made
+# here on purpose.
+$proveJustified = 233
 
 function Test-Prove {
     if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
@@ -282,7 +286,7 @@ function Test-Prove {
     $dir = "obj\$profile\gnatprove"
     # Stale result files (of units since renamed) count in the summary.
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-    $command = "alr gnatprove -f -u llamada-kernel_proofs.adb -u llamada-kernels.ads" +
+    $command = "alr gnatprove -f -u llamada-kernel_proofs.adb -u llamada-kernels.ads -u llamada-optimizer.adb" +
                " ""--RTS=$rts"" --mode=silver -j0 --prover=cvc5,altergo,z3 --steps=100000" +
                " --timeout=0 --checks-as-errors=on --report=fail --output=brief"
     cmd /c "$command > out\prove.log 2>&1"
@@ -509,12 +513,14 @@ function Test-Gradients {
         return $none
     }
     New-Item -ItemType Directory -Force out\grad | Out-Null
-    Remove-Item out\grad\g.seq*.bin -ErrorAction SilentlyContinue
-    cmd /c "bin\llamada_dump.exe gradients $Checkpoint $Sequences out\grad\g > out\grad\ada.txt 2> out\grad\ada.err"
+    $dir = Join-Path $scratchDir 'grad'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Remove-Item (Join-Path $dir 'g.seq*.bin') -ErrorAction SilentlyContinue
+    cmd /c "bin\llamada_dump.exe gradients $Checkpoint $Sequences ""$dir\g"" > out\grad\ada.txt 2> out\grad\ada.err"
     if ($LASTEXITCODE) { Get-Content out\grad\ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
     cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
     if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python tools\torch_ref.py gradients $Checkpoint $Sequences out\rope_coefficients.txt out\grad\ada.txt out\grad\g > out\grad\py.txt 2> out\grad\py.err"
+    cmd /c "python tools\torch_ref.py gradients $Checkpoint $Sequences out\rope_coefficients.txt out\grad\ada.txt ""$dir\g"" > out\grad\py.txt 2> out\grad\py.err"
     if ($LASTEXITCODE) { Get-Content out\grad\py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $bad = 0; $n = 0; $worst = 0.0; $oracle = 0.0; $logits = 0.0; $loss = 0.0; $shown = 0
@@ -556,7 +562,85 @@ function Test-Gradients {
     return @($bad, $n, $worst, $oracle, $logits, $loss)
 }
 
+# The "optimizer" piece: train.py's optimizer step. llamada_dump writes, to
+# a scratch folder, the gradient of every sequence of $Sequences together
+# before and after clipping at 1.0, then the parameters and both moments
+# after an AdamW step at iteration 0 (learning rate 0: only the moments
+# move); then the last sequence's gradient, clipped at 1000 (not reached),
+# and a step at iteration 1500. tools/torch_ref.py runs clip_grad_norm_ and
+# torch.optim.AdamW, as model.py's configure_optimizers builds it, in
+# float64 on llamada's own inputs (step 2 from llamada's step-1 state) and
+# compares every element within per-element bounds derived in
+# torch_ref.py (gamma_k times a magnitude, as in "backward"; worst ratio
+# printed per tensor), torch's own float32 AdamW within the same bounds.
+# Fixed here, before the first comparison: every ratio at most 1; the
+# norms within 1e-12 of torch's in relative terms; train.py's learning
+# rate (its get_lr, lifted) within 4 ulps.
+function Test-Optimizer {
+    $none = @(1, 0, 0.0, 0.0)
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    $dir = Join-Path $scratchDir 'optimizer'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Remove-Item (Join-Path $dir '*.bin') -ErrorAction SilentlyContinue
+    cmd /c "bin\llamada_dump.exe optimizer $Checkpoint $Sequences ""$dir"" > out\optimizer_ada.txt 2> out\optimizer_ada.err"
+    if ($LASTEXITCODE) { Get-Content out\optimizer_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py optimizer $Checkpoint out\optimizer_ada.txt ""$dir"" > out\optimizer_py.txt 2> out\optimizer_py.err"
+    if ($LASTEXITCODE) { Get-Content out\optimizer_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $bad = 0; $n = 0; $worst = 0.0; $oracle = 0.0
+    $script:shown = 0
+    function Note([string]$why) {
+        if ($script:shown -lt $Show) { Write-Host "  $why" }
+        $script:shown++
+    }
+    foreach ($line in Get-Content out\optimizer_py.txt) {
+        $w = @($line -split ' ')
+        switch ($w[0]) {
+            'lr' {
+                $ours = [double]::Parse($w[4], $inv); $theirs = [double]::Parse($w[6], $inv)
+                if ([Math]::Abs($ours - $theirs) -gt 4 * [Math]::Pow(2, -52) * [Math]::Abs($theirs)) { Note "learning rate: $line"; $bad++ }
+                $n++
+            }
+            'clip' {
+                $ours = [double]::Parse($w[3], $inv); $exact = [double]::Parse($w[5], $inv)
+                if ([Math]::Abs($ours - $exact) -gt 1e-12 * $exact) { Note "clipping norm: $line"; $bad++ }
+            }
+            { $_ -in 'adamw', 'bound' } {
+                $r = [double]::Parse($w[-3], $inv)
+                $n++; $worst = [Math]::Max($worst, $r)
+                if (-not ($r -le 1)) { Note $line; $bad++ }
+            }
+            'torch32' {
+                $r = [double]::Parse($w[-3], $inv)
+                $oracle = [Math]::Max($oracle, $r)
+                if (-not ($r -le 1)) { Note "oracle: $line"; $bad++ }
+            }
+        }
+    }
+    if ($n -eq 0) { Note 'nothing compared'; $bad++ }
+    return @($bad, $n, $worst, $oracle)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'optimizer') {
+        $bad, $n, $worst, $oracle = Test-Optimizer
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} comparisons outside their bounds" -f $p, $bad)
+            $failed++
+        } else {
+            $message = "OK   {0} {1} learning rates, norms and tensors within bounds of torch in float64" +
+                       " (worst at {2:0.00} of its bound); torch's own float32 AdamW at {3:0.00}"
+            Write-Host ($message -f $p, $n, $worst, $oracle)
+        }
+        continue
+    }
     if ($p -eq 'gradients') {
         $bad, $n, $worst, $oracle, $logits, $loss = Test-Gradients
         if ($bad -and -not $n) {

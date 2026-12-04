@@ -1,3 +1,5 @@
+with Llamada.Math;
+
 package body Llamada.Training is
 
    --  Allocated without an initial value, so nothing is built on the
@@ -424,5 +426,263 @@ package body Llamada.Training is
          end loop;
       end loop;
    end Backward;
+
+   --  train.py's get_lr, its operations in its order, in double.
+   function Learning_Rate (S : Schedule; Iter : Natural) return Long_Float is
+      Pi : constant Long_Float := 3.14159265358979323846;  --  math.pi
+   begin
+      if Iter < S.Warmup_Iters then
+         return S.Learning_Rate * Long_Float (Iter)
+           / Long_Float (S.Warmup_Iters);
+      elsif Iter > S.LR_Decay_Iters then
+         return S.Min_LR;
+      else
+         declare
+            Ratio : constant Long_Float :=
+              Long_Float (Iter - S.Warmup_Iters)
+              / Long_Float (S.LR_Decay_Iters - S.Warmup_Iters);
+            Coeff : constant Long_Float :=
+              0.5 * (1.0 + Math.Long_Cos (Pi * Ratio));
+         begin
+            return S.Min_LR + Coeff * (S.Learning_Rate - S.Min_LR);
+         end;
+      end if;
+   end Learning_Rate;
+
+   --  The sum of a tensor's squares, in double: each row's, then the
+   --  rows', so no running sum gathers more than a row's or a tensor's
+   --  terms.  Summed in one run, an untied model's 24.4 million squares
+   --  came out 9e-12 from torch's.
+   generic
+      type Row is (<>);
+      type Col is (<>);
+      type Matrix is array (Row range <>, Col range <>) of Real;
+   function Matrix_Squares (M : Matrix) return Long_Float;
+
+   function Matrix_Squares (M : Matrix) return Long_Float is
+      Total : Long_Float := 0.0;
+   begin
+      for R in M'Range (1) loop
+         declare
+            Row_Sum : Long_Float := 0.0;
+         begin
+            for C in M'Range (2) loop
+               Row_Sum :=
+                 Row_Sum + Long_Float (M (R, C)) * Long_Float (M (R, C));
+            end loop;
+            Total := Total + Row_Sum;
+         end;
+      end loop;
+      return Total;
+   end Matrix_Squares;
+
+   function Squares is new Matrix_Squares
+     (Dim_Index, Dim_Index, Dim_Dim_Matrix);
+   function Squares is new Matrix_Squares
+     (KV_Index, Dim_Index, KV_Dim_Matrix);
+   function Squares is new Matrix_Squares
+     (Hidden_Index, Dim_Index, Hidden_Dim_Matrix);
+   function Squares is new Matrix_Squares
+     (Dim_Index, Hidden_Index, Dim_Hidden_Matrix);
+   function Squares is new Matrix_Squares
+     (Vocab_Index, Dim_Index, Vocab_Dim_Matrix);
+
+   function Squares (V : Dim_Array) return Long_Float is
+      Total : Long_Float := 0.0;
+   begin
+      for X of V loop
+         Total := Total + Long_Float (X) * Long_Float (X);
+      end loop;
+      return Total;
+   end Squares;
+
+   procedure Clip_Gradients
+     (G : E.Weights; Max_Norm : Long_Float; Norm : out Long_Float)
+   is
+      use type E.Vocab_Dim_Ref;
+      Sum   : Long_Float := Squares (G.Token_Embedding.all);
+      Coeff : Real;
+   begin
+      for LG of G.Layers.all loop
+         Sum := Sum + Squares (LG.RMS_Att.all);
+         Sum := Sum + Squares (LG.Wq.all);
+         Sum := Sum + Squares (LG.Wk.all);
+         Sum := Sum + Squares (LG.Wv.all);
+         Sum := Sum + Squares (LG.Wo.all);
+         Sum := Sum + Squares (LG.RMS_FFN.all);
+         Sum := Sum + Squares (LG.W1.all);
+         Sum := Sum + Squares (LG.W2.all);
+         Sum := Sum + Squares (LG.W3.all);
+      end loop;
+      Sum := Sum + Squares (G.RMS_Final.all);
+      if G.Classifier /= G.Token_Embedding then
+         Sum := Sum + Squares (G.Classifier.all);
+      end if;
+      Norm := Math.Long_Sqrt (Sum);
+      Coeff := Real (Long_Float'Min (1.0, Max_Norm / (Norm + 1.0E-6)));
+
+      for V of G.Token_Embedding.all loop
+         V := V * Coeff;
+      end loop;
+      for LG of G.Layers.all loop
+         for V of LG.RMS_Att.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.Wq.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.Wk.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.Wv.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.Wo.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.RMS_FFN.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.W1.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.W2.all loop
+            V := V * Coeff;
+         end loop;
+         for V of LG.W3.all loop
+            V := V * Coeff;
+         end loop;
+      end loop;
+      for V of G.RMS_Final.all loop
+         V := V * Coeff;
+      end loop;
+      if G.Classifier /= G.Token_Embedding then
+         for V of G.Classifier.all loop
+            V := V * Coeff;
+         end loop;
+      end if;
+   end Clip_Gradients;
+
+   procedure Allocate (W : E.Weights; S : out Optimizer_State) is
+   begin
+      Allocate_Gradients (W, S.M);
+      Allocate_Gradients (W, S.V);
+      S.Step := 0;
+   end Allocate;
+
+   function Constants
+     (Settings     : AdamW_Settings;
+      LR           : Long_Float;
+      Weight_Decay : Long_Float;
+      Step         : Positive) return Optimizer.Step_Constants
+   is
+      T     : constant Long_Float := Long_Float (Step);
+      Bias1 : constant Long_Float := 1.0 - Math.Long_Pow (Settings.Beta1, T);
+      Bias2 : constant Long_Float := 1.0 - Math.Long_Pow (Settings.Beta2, T);
+   begin
+      return
+        (Decay      => Real (1.0 - LR * Weight_Decay),
+         Lerp       => Real (1.0 - Settings.Beta1),
+         Beta2      => Real (Settings.Beta2),
+         Lerp2      => Real (1.0 - Settings.Beta2),
+         Bias2_Sqrt => Real (Math.Long_Pow (Bias2, 0.5)),
+         Eps        => Real (Settings.Eps),
+         Neg_Step   => Real (-(LR / Bias1)));
+   end Constants;
+
+   --  Optimizer.Update on every element of one tensor.
+   generic
+      type Row is (<>);
+      type Col is (<>);
+      type Matrix is array (Row range <>, Col range <>) of Real;
+   procedure Update_Matrix
+     (P, M, V : in out Matrix; G : Matrix; K : Optimizer.Step_Constants);
+
+   procedure Update_Matrix
+     (P, M, V : in out Matrix; G : Matrix; K : Optimizer.Step_Constants) is
+   begin
+      for R in P'Range (1) loop
+         for C in P'Range (2) loop
+            Optimizer.Update (P (R, C), M (R, C), V (R, C), G (R, C), K);
+         end loop;
+      end loop;
+   end Update_Matrix;
+
+   procedure Update_Dim_Dim is new Update_Matrix
+     (Dim_Index, Dim_Index, Dim_Dim_Matrix);
+   procedure Update_KV_Dim is new Update_Matrix
+     (KV_Index, Dim_Index, KV_Dim_Matrix);
+   procedure Update_Hidden_Dim is new Update_Matrix
+     (Hidden_Index, Dim_Index, Hidden_Dim_Matrix);
+   procedure Update_Dim_Hidden is new Update_Matrix
+     (Dim_Index, Hidden_Index, Dim_Hidden_Matrix);
+   procedure Update_Vocab_Dim is new Update_Matrix
+     (Vocab_Index, Dim_Index, Vocab_Dim_Matrix);
+
+   procedure Update_Dim
+     (P, M, V : in out Dim_Array; G : Dim_Array;
+      K       : Optimizer.Step_Constants) is
+   begin
+      for J in P'Range loop
+         Optimizer.Update (P (J), M (J), V (J), G (J), K);
+      end loop;
+   end Update_Dim;
+
+   procedure Step
+     (W        : E.Weights;
+      G        : E.Weights;
+      S        : in out Optimizer_State;
+      LR       : Long_Float;
+      Settings : AdamW_Settings)
+   is
+      use type E.Vocab_Dim_Ref;
+      Decayed : Optimizer.Step_Constants;
+      Plain   : Optimizer.Step_Constants;
+   begin
+      S.Step := S.Step + 1;
+      Decayed := Constants (Settings, LR, Settings.Weight_Decay, S.Step);
+      Plain := Constants (Settings, LR, 0.0, S.Step);
+
+      Update_Vocab_Dim
+        (W.Token_Embedding.all, S.M.Token_Embedding.all,
+         S.V.Token_Embedding.all, G.Token_Embedding.all, Decayed);
+      for L in Layer_Index loop
+         declare
+            LW : E.Layer_Weights renames W.Layers (L);
+            LG : E.Layer_Weights renames G.Layers (L);
+            LM : E.Layer_Weights renames S.M.Layers (L);
+            LV : E.Layer_Weights renames S.V.Layers (L);
+         begin
+            Update_Dim
+              (LW.RMS_Att.all, LM.RMS_Att.all, LV.RMS_Att.all,
+               LG.RMS_Att.all, Plain);
+            Update_Dim_Dim
+              (LW.Wq.all, LM.Wq.all, LV.Wq.all, LG.Wq.all, Decayed);
+            Update_KV_Dim
+              (LW.Wk.all, LM.Wk.all, LV.Wk.all, LG.Wk.all, Decayed);
+            Update_KV_Dim
+              (LW.Wv.all, LM.Wv.all, LV.Wv.all, LG.Wv.all, Decayed);
+            Update_Dim_Dim
+              (LW.Wo.all, LM.Wo.all, LV.Wo.all, LG.Wo.all, Decayed);
+            Update_Dim
+              (LW.RMS_FFN.all, LM.RMS_FFN.all, LV.RMS_FFN.all,
+               LG.RMS_FFN.all, Plain);
+            Update_Hidden_Dim
+              (LW.W1.all, LM.W1.all, LV.W1.all, LG.W1.all, Decayed);
+            Update_Dim_Hidden
+              (LW.W2.all, LM.W2.all, LV.W2.all, LG.W2.all, Decayed);
+            Update_Hidden_Dim
+              (LW.W3.all, LM.W3.all, LV.W3.all, LG.W3.all, Decayed);
+         end;
+      end loop;
+      Update_Dim
+        (W.RMS_Final.all, S.M.RMS_Final.all, S.V.RMS_Final.all,
+         G.RMS_Final.all, Plain);
+      if W.Classifier /= W.Token_Embedding then
+         Update_Vocab_Dim
+           (W.Classifier.all, S.M.Classifier.all, S.V.Classifier.all,
+            G.Classifier.all, Decayed);
+      end if;
+   end Step;
 
 end Llamada.Training;

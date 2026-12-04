@@ -57,6 +57,22 @@ is
       elsif X <= -Float_Overflow then -Real'Last
       else Real (X));
 
+   function C_Pow (X, Y : Long_Float) return Long_Float
+     with Import, Convention => C, External_Name => "pow";
+
+   function Long_Pow (X, Y : Long_Float) return Long_Float is (C_Pow (X, Y));
+
+   function C_Long_Cos (X : Long_Float) return Long_Float
+     with Import, Convention => C, External_Name => "cos";
+
+   function Long_Cos (X : Long_Float) return Long_Float is (C_Long_Cos (X));
+
+   function C_Long_Sqrt (X : Long_Float) return Long_Float
+     with Import, Convention => C, External_Name => "sqrt";
+
+   function Long_Sqrt (X : Long_Float) return Long_Float is
+     (C_Long_Sqrt (X));
+
    function C_Atof (S : Interfaces.C.char_array) return Interfaces.C.double
      with Import, Convention => C, External_Name => "atof";
 

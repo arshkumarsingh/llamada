@@ -19,7 +19,7 @@ procedure Llamada_Dump is
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
      (Info, Weights, Math, Kernels, Forward, Sequence, Loss, Backward,
-      Gradients, Generate, Sample, Decode, Encode);
+      Gradients, Optimizer, Generate, Sample, Decode, Encode);
 
    procedure Usage is
    begin
@@ -33,7 +33,10 @@ procedure Llamada_Dump is
          & "       llamada_dump loss <checkpoint.bin> <sequences.txt>"
          & ASCII.LF
          & "       llamada_dump gradients <checkpoint.bin> <sequences.txt>"
-         & " <output prefix>");
+         & " <output prefix>"
+         & ASCII.LF
+         & "       llamada_dump optimizer <checkpoint.bin> <sequences.txt>"
+         & " <output directory>");
       Set_Exit_Status (Failure);
    end Usage;
 
@@ -84,6 +87,13 @@ begin
       when Gradients =>
          if Argument_Count = 4 then
             Llamada.Diagnostics.Dump_Gradients
+              (Argument (2), CP.Cfg, Argument (3), Argument (4));
+         else
+            Usage;
+         end if;
+      when Optimizer =>
+         if Argument_Count = 4 then
+            Llamada.Diagnostics.Dump_Optimizer
               (Argument (2), CP.Cfg, Argument (3), Argument (4));
          else
             Usage;

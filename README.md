@@ -30,7 +30,7 @@ instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
 `shapes` check tries 13). The kernels are proved in SPARK: GNATprove
 proves every index, range, overflow, division and initialization check
 in them, for the engine's typed instances with any `Config` that
-`Read_Config` accepts (the `prove` check), with 228 float overflow checks
+`Read_Config` accepts (the `prove` check), with 233 float overflow checks
 justified rather than proved (92 when milestone 5 ended; the training
 kernels since have added theirs). And the speed experiment: Ada's run-time
 checks cost about a third of the speed (the release build runs at 0.64
@@ -52,7 +52,11 @@ proved in SPARK with the rest. `Llamada.Training.Backward` puts them
 together: the gradient of the mean loss with respect to every weight,
 within 3e-6 of `model.py`'s float64 autograd for every tensor of every
 layer (the `gradients` check), ten times closer than PyTorch's own
-float32. Next: the optimizer.
+float32. And `train.py`'s optimizer step, its learning-rate schedule,
+gradient clipping and AdamW, comes within per-element bounds of
+`torch.optim.AdamW` and `clip_grad_norm_` in float64 (the `optimizer`
+check). Next: training on real data, which needs TinyStories (not
+downloaded yet).
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -64,15 +68,16 @@ achieved tok/s: ...
 ```text
 > .\scripts\check.ps1
 OK   weights  42 lines match run.c bit for bit
-OK   math     2821 lines match run.c bit for bit
+OK   math     3469 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
 OK   shapes   the engine compiles; all 21 wrong statements are type errors on their own line
-OK   prove    1908 checks: 1680 proved, 228 float overflow checks justified
+OK   prove    1928 checks: 1695 proved, 233 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
 OK   loss     24594 lines within bounds of model.py: cross-entropy at 0.38 of its bound, logits within 2.9e-5, losses within 4.9e-5
 OK   backward 146307 gradient values within bounds of float64 autograd (worst at 0.82 of its bound); the oracle's own checks at 0.50 of theirs
 OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst at 0.03 of it); the oracle's own checks at 0.29 of theirs; logits within 3.1e-5, mean losses within 8.4e-7
+OK   optimizer 470 learning rates, norms and tensors within bounds of torch in float64 (worst at 0.76 of its bound); torch's own float32 AdamW at 0.73
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -144,7 +149,9 @@ loaded in   24 ms
    - [x] Backward kernels for SwiGLU, RoPE and attention, the same way
    - [x] The whole backward pass: every weight's gradient within 1e-4 of
      `model.py`'s float64 autograd, per tensor and layer (both builds)
-   - [ ] AdamW; then the GPU
+   - [x] The optimizer step: `train.py`'s schedule, clipping and AdamW,
+     within per-element bounds of torch in float64 (both builds)
+   - [ ] Training runs on TinyStories; then the GPU
 
 ## How it is checked
 
@@ -277,6 +284,27 @@ loaded in   24 ms
   tensor's largest gradient must agree with the exact run's autograd.
   llamada's logits (`run.c`'s) must be within 1e-4 of the exact run's,
   and its mean losses within 1e-5.
+- **The optimizer step, against torch.** The `optimizer` piece runs
+  `train.py`'s step: its learning-rate schedule (at both ends of the
+  warmup and of the decay, past it, and with a non-zero `min_lr`, each
+  within 4 ulps of `train.py`'s own `get_lr`), clipping at norm 1.0 (the
+  three sequences' gradient, norm 269) and an AdamW step at iteration 0,
+  where the learning rate is 0 and only the moments move; then another
+  gradient clipped at 1000, which it doesn't reach, and a step at
+  iteration 1500. Every gradient before and after clipping, and the
+  parameters and both moments after each step, are written out, and
+  `torch_ref.py` takes the exact values from torch itself in float64:
+  `clip_grad_norm_`, and `torch.optim.AdamW` as `model.py`'s
+  `configure_optimizers` builds it, so `model.py` decides what decays.
+  Each step starts from llamada's own state, so a failure names its step.
+  Every element must be within γ_k times a magnitude, with k counted
+  along each value's path (4 for the moments, 2 for a clipped gradient;
+  for a parameter, 3 over its decayed self and 14 over the update, kept
+  apart so the update's error can't hide behind the parameter). torch's
+  own float32 AdamW must meet the same bounds. The clipping norms, summed
+  in double a row at a time, must be within 1e-12 of torch's. The piece
+  passes on stories15M and on its untied copy, whose classifier is
+  stepped and counted in the norm apart from the embedding.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -299,14 +327,16 @@ loaded in   24 ms
   step limit rather than a time limit, so the result doesn't depend on
   the machine's speed) on `Llamada.Kernel_Proofs`, which instantiates
   `Shapes`, and so every typed kernel, for any `Config` that `Model.Valid`
-  accepts, and on `Llamada.Kernels`, the `Natural` instances. Every
+  accepts, and on `Llamada.Kernels`, the `Natural` instances, and on
+  `Llamada.Optimizer`'s AdamW update. Every
   index, range, overflow, division-by-zero and initialization check must
   be proved. The float overflow checks of sums and products of
   activations, weights and gradients, which nothing bounds, are justified
-  in the source instead, and their number (228) is pinned, so a new one
+  in the source instead, and their number (233) is pinned, so a new one
   has to be added on purpose. The proofs rest on the contracts of `Llamada.Math`,
   which GNATprove trusts: `Sqrt` is non-negative, positive for a
-  positive input and at least 1 for an input of at least 1; `Pow`, on
+  positive input, at least 1 for an input of at least 1, and at most
+  2e19 (the largest float's root is about 1.84e19); `Pow`, on
   RoPE's domain, is in [1, X]; `Cos` and `Sin` are in [-1, 1]; `Sigmoid`
   is in [0, 1]; `Exp_Of_Difference (X, Y)` is in [0, 1] for X <= Y and
   exactly 1 for X = Y; `Rope_Angle` is in [0, Pos]; `Log` is at least 0
@@ -467,7 +497,15 @@ loaded in   24 ms
   residual add dropped (51); the keys' and values' gradients cleared
   before each position (49); RoPE's backward one position late (49);
   and the embedding rows never added (the embedding, at 0.61, which the
-  classifier's share of that tied tensor didn't hide).
+  classifier's share of that tied tensor didn't hide). For `optimizer`,
+  on the same sequence: M and V swapped (172 of 448 tensor comparisons),
+  β1 used for 1 − β1 (168), the step counted twice a step and step 1's
+  second bias correction kept (56 each), clipping without its
+  `min (1, ...)` (56: step 2's gradient, clipped at 1000, multiplied by
+  24 instead of 1), ε inside the denominator's scaling (52, from where
+  the second moment is tiny), the step count off by one (43), and decay
+  on the attention norm's weights or none on Wq (6 each, at step 2 only:
+  at step 1 the learning rate is 0, and decay multiplies by 1).
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -622,12 +660,13 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix`, `Token_Array`, `BOS`, `EOS` |
 | `src/llamada-model.ad[sb]` | `Config`, `Read_Config`, the tensor sequence (`Read_Tensors`) both loaders share, the untyped `Load` |
 | `src/llamada-math.ad[sb]` | The one place math functions come from; their contracts are what the kernel proofs trust |
-| `src/llamada-generic_kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU`, generic over index types |
+| `src/llamada-generic_kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU`, the loss and every backward kernel, generic over index types |
+| `src/llamada-optimizer.ad[sb]` | AdamW's update of one element, as `torch.optim.AdamW` makes it, proved once in SPARK |
 | `src/llamada-kernels.ads` | The kernels over `Natural` (untyped `Vector`, `Matrix`) |
 | `src/llamada-shapes.ads` | One index type per dimension of a model, typed arrays, typed kernels |
 | `src/llamada-kernel_proofs.ad[sb]` | Never called: instantiates `Shapes` for any valid `Config`, so GNATprove proves the typed kernels |
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights` and their loader, `Run_State`, `Forward` |
-| `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`) |
+| `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, `Backward`, and `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
 | `src/llamada-generation.ad[sb]` | The generation loop, on token ids, generic over an engine |
@@ -832,7 +871,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   divide by zero or read uninitialized data, for every valid shape. It
   says nothing about whether they compute the right numbers; that is
   what the dumps' bit-for-bit comparisons with `run.c` are for. And it
-  leaves out the 228 justified float overflow checks, the bodies of
+  leaves out the 233 justified float overflow checks, the bodies of
   `Llamada.Math` (trusted through their contracts), and everything
   outside the kernels: the engine, sampling, the tokenizer and the
   command line are not SPARK.
@@ -859,8 +898,8 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   of the first backward kernels, in at most 38,637 steps; of the later
   ones, the slowest proved check is `Attention_Backward`'s division by
   r, 23,781 steps for cvc5. The whole proof takes about half an hour
-  (23 and 29 minutes in the last two runs, each with other work sharing
-  the processor).
+  (23 to 30 minutes in recent runs, each with other work sharing the
+  processor).
 - **Nonlinear arithmetic needs lemmas.** That a query head's span ends
   inside Q (`H * Head_Size + Head_Size <= Q'Length`, given `H < N_Heads`
   and `N_Heads * Head_Size = Q'Length`) is easy for a solver alone and
@@ -947,6 +986,33 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   rounding. Clamping each partial sum to ±1e300 (2^24 products of floats
   stay under 2e84, so it never binds) makes the invariant |Sum| <= 1e300,
   and the whole kernel proved in 17 seconds.
+- **The optimizer is an update of one element, not a kernel.** AdamW
+  goes over every tensor of every shape, and a kernel generic over each
+  (five matrix shapes, the vector, the `Natural` instances) would have
+  its unbounded checks proved once per instance, each a goal the provers
+  take minutes to fail. `Llamada.Optimizer.Update` works on one element
+  and is proved once, in two minutes, with five checks justified;
+  `Llamada.Training` loops over the tensors. One check proved that
+  looked as if it wouldn't: the first moment's `M + (1 - beta1) (G - M)`,
+  given its difference, stays between M and G. Another needed a contract:
+  `sqrt (V) / Bias2_Sqrt` is finite only because a float's square root
+  is at most about 1.84e19, so `Math.Sqrt` now says so (`<= 2.0e19`,
+  checked on every call in development builds). The unit is in the
+  prove command: with its `V >= 0.0` precondition taken out, `Sqrt`'s
+  own precondition and the update's postcondition fail.
+- **The optimizer's scalars are doubles.** `train.py` and torch compute
+  the learning rate, the bias corrections and the step size in Python
+  doubles and round each to float where it meets a tensor; so does
+  llamada, through `pow`, `cos` and `sqrt` in double (`Math.Long_Pow`,
+  `Long_Cos`, `Long_Sqrt`, C's own, compared in `math`). The learning
+  rates came out identical to `train.py`'s.
+- **A double sum drifts too, given enough terms.** Clipping's norm,
+  summed one double addition at a time, came within 1.3e-13 of torch's
+  for stories15M, but within only 9.2e-12 for its untied copy, whose
+  classifier adds 9.2 million more squares: past the 1e-12 fixed for it.
+  Summing each row, then the rows, then the tensors brought both within
+  1.3e-14 (the user's choice over a looser bound), and no clipped
+  gradient changed beyond its float32 rounding either way.
 - **Logits too far apart to subtract.** With a logit at the largest
   float and the target at the most negative, `Cross_Entropy`'s logit minus
   the largest overflows: a release build returns an infinite loss, and a

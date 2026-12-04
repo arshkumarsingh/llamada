@@ -585,6 +585,60 @@ package body Llamada.Diagnostics is
          end loop;
          Put_Vector ("log", R.all);
       end;
+
+      --  Math.Long_Pow and Long_Cos, in double, for the optimizer: beta **
+      --  step for four betas and ten steps, then (1 - 0.95 ** step) ** 0.5
+      --  for the same steps; cos (pi * ratio) for ratios k / 4096 in
+      --  [0, 1], as train.py's schedule takes it.
+      declare
+         type Long_Array is array (Natural range <>) of Long_Float;
+         type Long_Array_Access is access Long_Array;
+         function Bits64 is new Ada.Unchecked_Conversion
+           (Long_Float, Unsigned_64);
+
+         procedure Put_Long (Label : String; V : Long_Array) is
+         begin
+            for Start in 0 .. (V'Length - 1) / 8 loop
+               Put (Label & "[" & Img (Start * 8) & "]");
+               for K in Start * 8 .. Natural'Min (Start * 8 + 8, V'Length) - 1
+               loop
+                  Put (" " & Hex (Bits64 (V (V'First + K))));
+               end loop;
+               New_Line;
+            end loop;
+         end Put_Long;
+
+         Betas : constant array (1 .. 4) of Long_Float :=
+           (0.9, 0.95, 0.99, 0.999);
+         Steps : constant array (1 .. 10) of Long_Float :=
+           (1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0);
+         D     : constant Long_Array_Access := new Long_Array (0 .. 4096);
+         N     : Natural := 0;
+      begin
+         for B of Betas loop
+            for S of Steps loop
+               D (N) := Llamada.Math.Long_Pow (B, S);
+               N := N + 1;
+            end loop;
+         end loop;
+         for S of Steps loop
+            D (N) := Llamada.Math.Long_Pow
+              (1.0 - Llamada.Math.Long_Pow (0.95, S), 0.5);
+            N := N + 1;
+         end loop;
+         Put_Long ("long_pow", D (0 .. N - 1));
+         for K in 0 .. 4096 loop
+            D (K) := Llamada.Math.Long_Cos
+              (3.14159265358979323846 * (Long_Float (K) / 4096.0));
+         end loop;
+         Put_Long ("long_cos", D.all);
+         --  sqrt in double, for clipping's norm, on k ** 3 / 7.
+         for K in 0 .. 1023 loop
+            D (K) := Llamada.Math.Long_Sqrt
+              (Long_Float (K) * Long_Float (K) * Long_Float (K) / 7.0);
+         end loop;
+         Put_Long ("long_sqrt", D (0 .. 1023));
+      end;
    end Dump_Math;
 
    --  The kernels through Llamada.Shapes' typed instances for Cfg, at the
@@ -1423,6 +1477,57 @@ package body Llamada.Diagnostics is
       Read_Sequences (Sequences, V, C.Seq_Len + 1);
    end Dump_Loss;
 
+   --  Every tensor of X as float32 in memory order, in the checkpoint's
+   --  order (run.c's memory_map_weights), without its header or the RoPE
+   --  tables: the files of the "gradients" and "optimizer" pieces.
+   generic
+      with package E is new Llamada.Engine (<>);
+   procedure Write_Weights (File_Name : String; X : E.Weights);
+
+   procedure Write_Weights (File_Name : String; X : E.Weights) is
+      use E.S;
+      use type E.Vocab_Dim_Ref;
+      package SIO renames Ada.Streams.Stream_IO;
+      F : SIO.File_Type;
+      S : SIO.Stream_Access;
+   begin
+      SIO.Create (F, SIO.Out_File, File_Name);
+      S := SIO.Stream (F);
+      Vocab_Dim_Matrix'Write (S, X.Token_Embedding.all);
+      for LG of X.Layers.all loop
+         Dim_Array'Write (S, LG.RMS_Att.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Dim_Matrix'Write (S, LG.Wq.all);
+      end loop;
+      for LG of X.Layers.all loop
+         KV_Dim_Matrix'Write (S, LG.Wk.all);
+      end loop;
+      for LG of X.Layers.all loop
+         KV_Dim_Matrix'Write (S, LG.Wv.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Dim_Matrix'Write (S, LG.Wo.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Array'Write (S, LG.RMS_FFN.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Hidden_Dim_Matrix'Write (S, LG.W1.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Hidden_Matrix'Write (S, LG.W2.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Hidden_Dim_Matrix'Write (S, LG.W3.all);
+      end loop;
+      Dim_Array'Write (S, X.RMS_Final.all);
+      if X.Classifier /= X.Token_Embedding then
+         Vocab_Dim_Matrix'Write (S, X.Classifier.all);
+      end if;
+      SIO.Close (F);
+   end Write_Weights;
+
    procedure Dump_Gradients
      (Path : String; C : Config; Sequences, Prefix : String)
    is
@@ -1430,7 +1535,6 @@ package body Llamada.Diagnostics is
       package Engine is new Llamada.Engine (Shape);
       package Train is new Llamada.Training (Engine);
       use Shape;
-      use type Engine.Vocab_Dim_Ref;
 
       W : Engine.Weights;
       G : Engine.Weights;
@@ -1439,50 +1543,7 @@ package body Llamada.Diagnostics is
 
       procedure Put_Vocab is new Put_Case (Vocab_Index, Vocab_Array);
 
-      --  Every gradient, as float32 in memory order, in the checkpoint's
-      --  order (run.c's memory_map_weights), without its header or the
-      --  RoPE tables.
-      procedure Write (File_Name : String) is
-         package SIO renames Ada.Streams.Stream_IO;
-         F : SIO.File_Type;
-         S : SIO.Stream_Access;
-      begin
-         SIO.Create (F, SIO.Out_File, File_Name);
-         S := SIO.Stream (F);
-         Vocab_Dim_Matrix'Write (S, G.Token_Embedding.all);
-         for LG of G.Layers.all loop
-            Dim_Array'Write (S, LG.RMS_Att.all);
-         end loop;
-         for LG of G.Layers.all loop
-            Dim_Dim_Matrix'Write (S, LG.Wq.all);
-         end loop;
-         for LG of G.Layers.all loop
-            KV_Dim_Matrix'Write (S, LG.Wk.all);
-         end loop;
-         for LG of G.Layers.all loop
-            KV_Dim_Matrix'Write (S, LG.Wv.all);
-         end loop;
-         for LG of G.Layers.all loop
-            Dim_Dim_Matrix'Write (S, LG.Wo.all);
-         end loop;
-         for LG of G.Layers.all loop
-            Dim_Array'Write (S, LG.RMS_FFN.all);
-         end loop;
-         for LG of G.Layers.all loop
-            Hidden_Dim_Matrix'Write (S, LG.W1.all);
-         end loop;
-         for LG of G.Layers.all loop
-            Dim_Hidden_Matrix'Write (S, LG.W2.all);
-         end loop;
-         for LG of G.Layers.all loop
-            Hidden_Dim_Matrix'Write (S, LG.W3.all);
-         end loop;
-         Dim_Array'Write (S, G.RMS_Final.all);
-         if G.Classifier /= G.Token_Embedding then
-            Vocab_Dim_Matrix'Write (S, G.Classifier.all);
-         end if;
-         SIO.Close (F);
-      end Write;
+      procedure Write is new Write_Weights (Engine);
 
       --  Sequence Seq: inputs Ids (1 .. N), targets Ids (2 .. N + 1).
       procedure Run (Seq : Positive; Ids : Id_Array) is
@@ -1505,7 +1566,7 @@ package body Llamada.Diagnostics is
                    & " loss " & Dec (Mean));
          Put_Vocab ("logits." & Name & ".p0", A.Logits (Position'First));
          Put_Vocab ("logits." & Name & ".p" & Img (N - 1), A.Logits (Last));
-         Write (Prefix & ".seq" & Img (Seq) & ".bin");
+         Write (Prefix & ".seq" & Img (Seq) & ".bin", G);
       end Run;
 
       procedure Read_Sequences is new For_Each_Sequence (Run);
@@ -1516,6 +1577,111 @@ package body Llamada.Diagnostics is
       Train.Allocate_Gradients (W, G);
       Read_Sequences (Sequences, C.Vocab_Size, C.Seq_Len + 1);
    end Dump_Gradients;
+
+   procedure Dump_Optimizer
+     (Path : String; C : Config; Sequences, Dir : String)
+   is
+      package Shape is new Llamada.Shapes (C);
+      package Engine is new Llamada.Engine (Shape);
+      package Train is new Llamada.Training (Engine);
+      use Shape;
+
+      function Bits64 is new Ada.Unchecked_Conversion
+        (Long_Float, Unsigned_64);
+      procedure Write is new Write_Weights (Engine);
+
+      W, G1, G2 : Engine.Weights;
+      A         : Train.Activations;
+      B         : Train.Backward_State;
+      S         : Train.Optimizer_State;
+      Settings  : constant Train.AdamW_Settings := (others => <>);
+      Defaults  : constant Train.Schedule := (others => <>);
+      Last      : Id_Array (1 .. C.Seq_Len + 1);
+      Count     : Natural := 0;
+      Norm      : Long_Float;
+
+      --  Forward, loss and backward over Ids, adding into Into.
+      procedure Gradient (Ids : Id_Array; Into : Engine.Weights) is
+         N       : constant Positive := Ids'Length - 1;
+         Final   : constant Position := Position (N - 1);
+         Inputs  : Train.Token_Sequence (Position'First .. Final);
+         Targets : Train.Token_Sequence (Position'First .. Final);
+      begin
+         for T in Inputs'Range loop
+            Inputs (T) := Vocab_Index (Ids (Ids'First + Natural (T)));
+            Targets (T) := Vocab_Index (Ids (Ids'First + Natural (T) + 1));
+         end loop;
+         Train.Forward (W, A, Inputs);
+         Train.Backward (W, A, Inputs, Targets, Into, B);
+      end Gradient;
+
+      procedure Run (Seq : Positive; Ids : Id_Array) is
+         pragma Unreferenced (Seq);
+      begin
+         Gradient (Ids, G1);
+         Count := Ids'Length;
+         Last (1 .. Count) := Ids;
+      end Run;
+
+      procedure Read_Sequences is new For_Each_Sequence (Run);
+
+      procedure Put_Schedule (Name : String; Sch : Train.Schedule) is
+         Iters : constant array (1 .. 11) of Natural :=
+           (0, 1, 500, 999, 1000, 1001, 50_500, 99_999, 100_000, 100_001,
+            150_000);
+      begin
+         for It of Iters loop
+            Put_Line ("lr " & Name & " " & Img (It) & " "
+                      & Hex (Bits64 (Train.Learning_Rate (Sch, It))));
+         end loop;
+      end Put_Schedule;
+
+      procedure Put_State (Step : Positive) is
+         Name : constant String := Dir & "/step" & Img (Step);
+      begin
+         Write (Name & ".p.bin", W);
+         Write (Name & ".m.bin", S.M);
+         Write (Name & ".v.bin", S.V);
+      end Put_State;
+
+      LR : Long_Float;
+   begin
+      Engine.Load (Path, W);
+      Train.Allocate (A);
+      Train.Allocate (B);
+      Train.Allocate_Gradients (W, G1);
+      Train.Allocate_Gradients (W, G2);
+      Train.Allocate (W, S);
+
+      --  train.py's schedule, as it is and with a minimum learning rate.
+      Put_Schedule ("default", Defaults);
+      Put_Schedule ("min_lr", (Min_LR => 5.0E-5, others => <>));
+
+      --  The first gradient: every sequence of the file, added together,
+      --  clipped at train.py's 1.0; step 1 at iteration 0, where the
+      --  learning rate is 0 and only the moments move.
+      Read_Sequences (Sequences, C.Vocab_Size, C.Seq_Len + 1);
+      Write (Dir & "/g1_raw.bin", G1);
+      Train.Clip_Gradients (G1, 1.0, Norm);
+      Put_Line ("clip 1 max 1 norm " & Hex (Bits64 (Norm)));
+      Write (Dir & "/g1.bin", G1);
+      LR := Train.Learning_Rate (Defaults, 0);
+      Train.Step (W, G1, S, LR, Settings);
+      Put_Line ("step 1 lr " & Hex (Bits64 (LR)));
+      Put_State (1);
+
+      --  The second: the last sequence's, at the weights now, clipped at
+      --  1000, which it doesn't reach; step 2 at iteration 1500.
+      Gradient (Last (1 .. Count), G2);
+      Write (Dir & "/g2_raw.bin", G2);
+      Train.Clip_Gradients (G2, 1000.0, Norm);
+      Put_Line ("clip 2 max 1000 norm " & Hex (Bits64 (Norm)));
+      Write (Dir & "/g2.bin", G2);
+      LR := Train.Learning_Rate (Defaults, 1500);
+      Train.Step (W, G2, S, LR, Settings);
+      Put_Line ("step 2 lr " & Hex (Bits64 (LR)));
+      Put_State (2);
+   end Dump_Optimizer;
 
    procedure Dump_Backward (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);

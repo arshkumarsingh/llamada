@@ -74,6 +74,19 @@ package Llamada.Diagnostics is
    procedure Dump_Gradients
      (Path : String; C : Llamada.Model.Config; Sequences, Prefix : String);
 
+   --  Piece "optimizer", checked against torch.optim.AdamW and
+   --  clip_grad_norm_ in float64 (tools/torch_ref.py) within per-element
+   --  bounds: train.py's learning-rate schedule at chosen iterations (as
+   --  double bit patterns); the gradient of every sequence of Sequences
+   --  together, clipped at 1.0, and an AdamW step at iteration 0; the last
+   --  sequence's gradient at the weights then, clipped at 1000, and a
+   --  step at iteration 1500.  Gradients before and after clipping, and
+   --  the parameters and both moments after each step, are written to
+   --  Dir (float32, in the checkpoint's order).  Loaded from Path, whose
+   --  header is C.
+   procedure Dump_Optimizer
+     (Path : String; C : Llamada.Model.Config; Sequences, Dir : String);
+
    --  Piece "generate": greedy and seeded sampled generation at the level
    --  of token ids, from an empty prompt and from prompts given as ids,
    --  plus argmax ties.  Through the typed engine, loaded from Path, whose

@@ -790,6 +790,153 @@ def gradients(checkpoint, sequences, coefficients, ours_text, prefix):
             print(f"fd {name} {k} worst {abs(fd - gk) / (1e-5 * abs(gk) + 1e-8)!r}")
 
 
+# --------------------------------------------------------------- optimizer
+
+def lifted_get_lr(it, learning_rate=5e-4, warmup_iters=1000, lr_decay_iters=100000, min_lr=0.0):
+    """train.py's get_lr, its lines lifted (train.py trains when imported),
+    with its defaults (lr_decay_iters = max_iters)."""
+    # 1) linear warmup for warmup_iters steps
+    if it < warmup_iters:
+        return learning_rate * it / warmup_iters
+    # 2) if it > lr_decay_iters, return min learning rate
+    if it > lr_decay_iters:
+        return min_lr
+    # 3) in between, use cosine decay down to min learning rate
+    decay_ratio = (it - warmup_iters) / (lr_decay_iters - warmup_iters)
+    assert 0 <= decay_ratio <= 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # coeff ranges 0..1
+    return min_lr + coeff * (learning_rate - min_lr)
+
+
+def named_params(model):
+    """The model's parameters under read_gradients' names."""
+    out = {"emb": model.tok_embeddings.weight, "rms_final": model.norm.weight}
+    for i, layer in enumerate(model.layers):
+        out.update({f"rms_att.l{i}": layer.attention_norm.weight, f"wq.l{i}": layer.attention.wq.weight,
+                    f"wk.l{i}": layer.attention.wk.weight, f"wv.l{i}": layer.attention.wv.weight,
+                    f"wo.l{i}": layer.attention.wo.weight, f"rms_ffn.l{i}": layer.ffn_norm.weight,
+                    f"w1.l{i}": layer.feed_forward.w1.weight, f"w2.l{i}": layer.feed_forward.w2.weight,
+                    f"w3.l{i}": layer.feed_forward.w3.weight})
+    if model.output.weight is not model.tok_embeddings.weight:
+        out["cls"] = model.output.weight
+    return out
+
+
+def optimizer(checkpoint, ours_text, d):
+    """What `llamada_dump optimizer` computes, from torch itself: the
+    schedule from train.py's get_lr; clipping from clip_grad_norm_ and the
+    steps from torch.optim.AdamW as model.py's configure_optimizers builds
+    it (its groups decide what decays), both in float64 on llamada's own
+    float32 inputs, step 2 from llamada's step-1 state. Each element of
+    llamada's results within gamma_k times a magnitude (below) of torch's
+    float64 one; torch's float32 AdamW within the same bounds (a check on
+    the oracle). Prints the worst ratio per tensor; scripts/check.ps1
+    requires at most 1."""
+    import contextlib
+    import io
+    lines = [l.split() for l in open(ours_text)]
+    beta1, beta2, eps, wd = 0.9, 0.95, 1e-8, 0.1
+
+    # the schedule: train.py's own value, against llamada's double
+    for w in (w for w in lines if w[0] == "lr" and len(w) == 4):
+        ours = struct.unpack(">d", bytes.fromhex(w[3]))[0]
+        theirs = lifted_get_lr(int(w[2]), min_lr=5e-5 if w[1] == "min_lr" else 0.0)
+        print(f"lr {w[1]} {w[2]} ours {ours!r} theirs {theirs!r}")
+    hexval = {(w[0], w[1]): struct.unpack(">d", bytes.fromhex(w[-1]))[0]
+              for w in lines if w[0] in ("clip", "step")}
+
+    def gamma(k):
+        return k * U / (1 - k * U)
+
+    def worst(ours, exact, k, mag):
+        r = np.abs(ours - exact) / (gamma(k) * mag + 2.0 ** -147)
+        return float(np.max(r)), int(np.sum(r > 1))
+
+    model64 = load(checkpoint)[0].double()
+    model32 = load(checkpoint)[0]
+    shared = model64.output.weight is model64.tok_embeddings.weight
+    p64, p32 = named_params(model64), named_params(model32)
+
+    def files(name):
+        return dict(read_gradients(f"{d}/{name}.bin", model32, shared))
+
+    def set_grads(params, grads, dtype):
+        for n, p in params.items():
+            p.grad = torch.tensor(grads[n], dtype=dtype)
+
+    # Clipping: k = 2 over |g| c (the coefficient, rounded once from
+    # double, and the product). The norm, summed in double, within 1e-12.
+    def clip(step, max_norm):
+        raw, ours = files(f"g{step}_raw"), files(f"g{step}")
+        set_grads(p64, raw, torch.float64)
+        total = float(torch.nn.utils.clip_grad_norm_(list(p64.values()), max_norm))
+        c = min(1.0, max_norm / (total + 1e-6))
+        print(f"clip {step} ours {hexval[('clip', str(step))]!r} exact {total!r}")
+        for n, p in p64.items():
+            r, over = worst(ours[n], p.grad.numpy(), 2, np.abs(raw[n]) * c)
+            print(f"bound clip{step} {n} worst {r!r} over {over}")
+        return ours
+
+    # AdamW, from the state before (p, m, v) and llamada's clipped g, with
+    # t the step, s = lr / (1 - beta1 ** t), r = (1 - beta2 ** t) ** 0.5,
+    # d = 1 - lr wd: each leaf's roundings along its path (the constants
+    # rounded once from double count as one each):
+    #   m' = m + (1 - beta1)(g - m)        k = 4 over |m| + (1 - beta1)(|g| + |m|)
+    #   v' = v beta2 + ((1 - beta2) g) g   k = 4 over beta2 v + (1 - beta2) g^2
+    #   den = sqrt (v') / r + eps          (v' within gamma_4: den within gamma_6)
+    #   p' = p d + (-s m') / den           k = 14 over s |m'|_mag / den, and
+    #                                      k = 3 over |p| d, given apart
+    def check_step(step, lr, before, g, after, label):
+        p, m, v = before
+        t = step
+        s, r = lr / (1 - beta1 ** t), (1 - beta2 ** t) ** 0.5
+        for n in p:
+            dec = 1 - lr * (wd if p[n].ndim >= 2 else 0.0)
+            mag_m = np.abs(m[n]) + (1 - beta1) * (np.abs(g[n]) + np.abs(m[n]))
+            mag_v = beta2 * np.abs(v[n]) + (1 - beta2) * g[n] * g[n]
+            den = np.sqrt(after["v"][n]) / r + eps
+            mag_p = gamma(3) / gamma(14) * np.abs(p[n]) * dec + s * mag_m / den
+            for which, k, mag in (("p", 14, mag_p), ("m", 4, mag_m), ("v", 4, mag_v)):
+                yield n, which, k, mag
+
+    def run_torch(params, dtype, start, g, lr, step):
+        """torch.optim.AdamW from configure_optimizers, from the state
+        start (None for the first step), one step on g."""
+        model = model64 if dtype == torch.float64 else model32
+        with torch.no_grad():
+            for n, prm in params.items():
+                prm.copy_(torch.tensor(start["p"][n], dtype=dtype))
+        set_grads(params, g, dtype)
+        with contextlib.redirect_stdout(io.StringIO()):
+            opt = model.configure_optimizers(wd, lr, (beta1, beta2), "cpu")
+        if step > 1:
+            for n, prm in params.items():
+                opt.state[prm] = {"step": torch.tensor(float(step - 1)),
+                                  "exp_avg": torch.tensor(start["m"][n], dtype=dtype),
+                                  "exp_avg_sq": torch.tensor(start["v"][n], dtype=dtype)}
+        opt.step()
+        return {"p": {n: prm.detach().double().numpy() for n, prm in params.items()},
+                "m": {n: opt.state[prm]["exp_avg"].double().numpy() for n, prm in params.items()},
+                "v": {n: opt.state[prm]["exp_avg_sq"].double().numpy() for n, prm in params.items()}}
+
+    weights = {n: prm.detach().double().numpy().copy() for n, prm in p64.items()}
+    zeros = {n: np.zeros_like(a) for n, a in weights.items()}
+    start = {"p": weights, "m": zeros, "v": zeros}
+    for step, max_norm in ((1, 1.0), (2, 1000.0)):
+        g = clip(step, max_norm)
+        lr = hexval[("step", str(step))]
+        exact = run_torch(p64, torch.float64, start, g, lr, step)
+        pt32 = run_torch(p32, torch.float32, start, g, lr, step)
+        ours = {w: files(f"step{step}.{w}") for w in ("p", "m", "v")}
+        for n, which, k, mag in check_step(step, lr, (start["p"], start["m"], start["v"]), g, exact, ""):
+            r, over = worst(ours[which][n], exact[which][n], k, mag)
+            print(f"adamw {step} {n} {which} worst {r!r} over {over}")
+            r, over = worst(pt32[which][n], exact[which][n], k, mag)
+            print(f"torch32 {step} {n} {which} worst {r!r} over {over}")
+        # step 2 starts from llamada's own step-1 state
+        start = {w: {n: a.astype(np.float64) for n, a in ours[w].items()} for w in ("p", "m", "v")}
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     if len(sys.argv) == 4 and sys.argv[1] == "loss":
@@ -798,6 +945,8 @@ if __name__ == "__main__":
         backward(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 7 and sys.argv[1] == "gradients":
         gradients(*sys.argv[2:])
+    elif len(sys.argv) == 5 and sys.argv[1] == "optimizer":
+        optimizer(*sys.argv[2:])
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"
                  "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>")

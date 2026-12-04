@@ -105,6 +105,19 @@ static void vec(const char *name, const float *v, int n) {
     }
 }
 
+/* the same for doubles */
+static void vec64(const char *name, const double *v, int n) {
+    for (int i = 0; i < n; i += 8) {
+        printf("%s[%d]", name, i);
+        for (int j = i; j < n && j < i + 8; j++) {
+            uint64_t u;
+            memcpy(&u, &v[j], 8);
+            printf(" %016" PRIX64, u);
+        }
+        printf("\n");
+    }
+}
+
 static const char *tag(char *buf, size_t size, int token, const char *what) {
     snprintf(buf, size, "tok%d.%s", token, what);
     return buf;
@@ -222,6 +235,27 @@ static void dump_math(Transformer *t) {
             r[k] = logf(x);
         }
         vec("log", r, n);
+    }
+
+    /* pow and cos in double (llamada's Math.Long_Pow and Long_Cos, for the
+     * optimizer): AdamW's beta ** step for four betas and ten steps, then
+     * (1 - 0.95 ** step) ** 0.5 for the same steps; train.py's
+     * cos (pi * ratio) for ratios k / 4096 from 0 to 1 */
+    {
+        double betas[4] = {0.9, 0.95, 0.99, 0.999};
+        double steps[10] = {1, 2, 3, 4, 5, 10, 100, 1000, 10000, 100000};
+        double d[4097];
+        n = 0;
+        for (int b = 0; b < 4; b++)
+            for (int s = 0; s < 10; s++) d[n++] = pow(betas[b], steps[s]);
+        for (int s = 0; s < 10; s++) d[n++] = pow(1.0 - pow(0.95, steps[s]), 0.5);
+        vec64("long_pow", d, n);
+        for (int k = 0; k <= 4096; k++) d[k] = cos(3.14159265358979323846 * (k / 4096.0));
+        vec64("long_cos", d, 4097);
+        /* sqrt in double (Math.Long_Sqrt, clipping's norm), on k ** 3 / 7
+         * for k from 0 to 1023 */
+        for (int k = 0; k < 1024; k++) d[k] = sqrt((double)k * k * k / 7.0);
+        vec64("long_sqrt", d, 1024);
     }
 
     free(in);

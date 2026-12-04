@@ -49,8 +49,11 @@ it, then stop for the user's review before starting the next.
   `-ffp-contract=off` on both sides: FMA contraction changes bits.
 - `Llamada.Generic_Kernels` is SPARK, and `check.ps1 -Piece prove` must
   stay at zero unproved checks. It proves `Llamada.Kernel_Proofs` (the
-  typed instances, for any `Config` that `Model.Valid` accepts) and
-  `Llamada.Kernels`. Only float overflow of unbounded sums and products
+  typed instances, for any `Config` that `Model.Valid` accepts),
+  `Llamada.Kernels`, and `Llamada.Optimizer` (AdamW's update of one
+  element, proved once: a kernel generic over every tensor shape would
+  prove its unbounded checks once per instance; `Llamada.Training` loops
+  over the tensors). Only float overflow of unbounded sums and products
   may be justified (`pragma Annotate (GNATprove, Intentional, ...)`,
   right after the statement); a new one changes `$proveJustified`, on
   purpose. What the kernels assume of `Llamada.Math` goes in its
@@ -122,7 +125,11 @@ it, then stop for the user's review before starting the next.
   terms cancel loses accuracy in float (the classifier's input gradient
   lost 2e-4); where it isn't `run.c`'s, sum it in `Long_Float`, as
   `Matmul_Backward_Input` does. A tolerance that fails goes to the user
-  with the numbers, not retuned. Ask before
+  with the numbers, not retuned. The `optimizer` piece takes its exact
+  values from torch itself in float64 (`clip_grad_norm_`, and
+  `torch.optim.AdamW` as `model.py`'s `configure_optimizers` builds it),
+  on llamada's own inputs, each step from llamada's state before it; its
+  big files go under `$env:TEMP\llamada-check`, outside OneDrive. Ask before
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against the CPU path within a tolerance, never
   instead of it.
@@ -140,7 +147,9 @@ it, then stop for the user's review before starting the next.
   `Ada.Numerics`.
   `Atof`/`To_Real` (C's double-to-float, but the largest float where C
   gives infinity) and `Quotient_Is_Finite` are there too, so infinities
-  stay where validity checks are off.
+  stay where validity checks are off. The optimizer's scalars are Python
+  doubles in train.py and torch, so `Long_Pow`, `Long_Cos` and
+  `Long_Sqrt` (C's `pow`, `cos`, `sqrt`, imported) are in `math` too.
 - Where `run.c` relies on unspecified C library behaviour, call the same
   library function: `sample_topp`'s order of equal probabilities is
   whatever `qsort` leaves, so `Sample_Top_P` imports `qsort` with an Ada

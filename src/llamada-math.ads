@@ -18,7 +18,9 @@ is
           Pre  => X >= 0.0,
           Post => Sqrt'Result >= 0.0
                   and then (if X > 0.0 then Sqrt'Result > 0.0)
-                  and then (if X >= 1.0 then Sqrt'Result >= 1.0);
+                  and then (if X >= 1.0 then Sqrt'Result >= 1.0)
+                  --  the largest float's root is about 1.84e19
+                  and then Sqrt'Result <= 2.0E19;
 
    --  Not used by SPARK code: exp overflows to infinity above about 88.72.
    function Exp (X : Real) return Real with Inline;
@@ -80,5 +82,15 @@ is
 
    --  Whether X / Y, divided in float as C divides, is finite.
    function Quotient_Is_Finite (X, Y : Real) return Boolean with Inline;
+
+   --  C's pow and cos in double, for the optimizer's scalars, which
+   --  train.py and torch.optim.AdamW compute in Python doubles: AdamW's
+   --  bias corrections (beta ** step, and ** 0.5) and the cosine
+   --  learning-rate schedule.  Not used by SPARK code.
+   function Long_Pow (X, Y : Long_Float) return Long_Float with Inline;
+   function Long_Cos (X : Long_Float) return Long_Float with Inline;
+
+   --  C's sqrt in double, for gradient clipping's norm.
+   function Long_Sqrt (X : Long_Float) return Long_Float with Inline;
 
 end Llamada.Math;
