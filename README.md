@@ -62,7 +62,10 @@ byte for byte (the `stories` check, on 312 stories; once, on all
 error 0.0022) over the 12,800 windows `train.py` evaluates, against the
 1.072 published with it. Its window losses are within 2e-4 of
 `model.py`'s (the `validation` check, on 8 windows; once, on the first
-batch of 128 of those 12,800). Next: training steps on TinyStories.
+batch of 128 of those 12,800). And the backward pass is faster: its
+input gradients read the weights in memory order and give the same
+bits, and a window's forward and backward passes take 0.61 of the
+time they took (see "Speed"). Next: training steps on TinyStories.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -77,7 +80,7 @@ OK   weights  42 lines match run.c bit for bit
 OK   math     3469 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
 OK   shapes   the engine compiles; all 21 wrong statements are type errors on their own line
-OK   prove    1928 checks: 1695 proved, 233 float overflow checks justified
+OK   prove    2048 checks: 1815 proved, 233 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
 OK   loss     24594 lines within bounds of model.py: cross-entropy at 0.38 of its bound, logits within 2.9e-5, losses within 4.9e-5
@@ -162,6 +165,9 @@ loaded in   24 ms
    - [x] TinyStories' validation shard, pretokenized with `run.c`'s
      encoder (byte for byte), and `train.py`'s validation loss on it:
      stories15M at 1.0718, standard error 0.0022 (published: 1.072)
+   - [x] A faster backward pass: `Matmul_Backward_Input` reads the
+     weights in memory order, the same bits in both builds; a window in
+     0.61 of the time
    - [ ] Training runs on TinyStories; then the GPU
 
 ## How it is checked
@@ -316,6 +322,16 @@ loaded in   24 ms
   in double a row at a time, must be within 1e-12 of torch's. The piece
   passes on stories15M and on its untied copy, whose classifier is
   stepped and counted in the norm apart from the embedding.
+- **A faster kernel, against the one it replaced.** `Matmul_Backward_Input`
+  now reads the weights a row at a time (see "Speed"), adding each
+  element's terms in the same order with the same operations, so it
+  should give the same bits as before, and it does: once, the
+  `backward`, `gradients` and `optimizer` dumps of the new kernel gave
+  the previous commit's bytes, every line and every gradient, moment
+  and parameter file, on stories15M and on its untied copy, in
+  development and release builds. And `speed.ps1 -Baseline` builds the
+  previous commit beside the new code: every timed run of its
+  `backward` workload must write the baseline's gradients byte for byte.
 - **The training data, against run.c.** The `stories` piece encodes 312
   stories of TinyStories' validation shard with `run.c`'s own `encode()`
   (`ref_dump pretokenize`) and with `llamada_train pretokenize`, with one
@@ -518,7 +534,16 @@ loaded in   24 ms
   key/value head; the scores' gradient not divided by r failed 425
   lines; and accumulating one position past Pos failed 143, the
   untouched row of the grouped case's value gradient by up to 10^13
-  times its bound, from the weights' 1000s. For `gradients`, on the
+  times its bound, from the weights' 1000s. `Matmul_Backward_Input`
+  reordered, which reads 256 columns at a time, so stories15M's widths
+  (288 and 768) take two and three blocks: the sums kept from one block
+  into the next failed 84 lines, each from element 256, the second
+  block's first; later blocks reading the first block's columns failed
+  the same 84 (elements 256 to 263 holding exactly 0 to 7's values);
+  each block's last column left unwritten failed 13, at elements 255
+  and 287, and 511 and 767 of W2's 768; and the first row of W skipped,
+  or every term taking the first row's gradient, failed all 276 of the
+  kernel's lines. For `gradients`, on the
   37-position sequence, each through mistakes the types can't catch:
   Wk's gradient added into Wv's, W1's into W3's, and the FFN norm's into
   the attention norm's (12 of 56 tensors failed each, by up to 2.4 in
@@ -647,6 +672,62 @@ compare. Development builds' validity checks (`-gnatVa`) and contracts
 are not part of this. The release build `llamada` ships is still
 `checks`: the experiment's builds live in `out/speed/` only.
 
+### The backward pass
+
+Training is the forward pass, the loss and the backward pass over
+windows of 256 positions, and the backward pass took most of it: 84%
+of a window's run, in a copy of `Training.Backward` with a timer around
+each kernel call (one window, a release build, one task; shares of one
+run's time, each within a percent in a second run, not speed results).
+Of the backward pass, `Matmul_Backward_Input`, DX = W'g, took 81%: 52%
+on the classifier and 29% on the layers' weights, against 13% for the
+weight gradients and 4% for the loss's. It read W a column at a time:
+DX (j) sums W (i, j) g (i) over i, and W is stored a row at a time
+(1,152 bytes a row, 3,072 for W2), so every term read a new cache line,
+and each column's sum waited on its last term. It now reads W a row at a
+time, 256 columns at a time, with a running sum for each column, in
+`Long_Float` as before: each DX (j) still adds the same terms in the
+same order with the same operations, so it gives the same bits (see
+"How it is checked").
+
+`speed.ps1 -Baseline d11686b`, on 8 December 2026, ten rounds, the
+`backward` workload: one window's forward pass, loss and backward pass,
+and its gradients written out, timed around the whole process. The
+baseline is the commit before, built as `checks` is; each build's speed
+is its ratio to the baseline's in the same round.
+
+| Program | windows/s | ratio to the baseline |
+| --- | ---: | --- |
+| baseline (the old kernel, `checks`) | 0.0524 | |
+| `checks` | 0.0862 | 1.646 (1.642 - 1.650) |
+| `checks` again (A/A) | 0.0863 | 1.646 (1.642 - 1.647) |
+| `suppressed` | 0.1240 | 2.368 (2.359 - 2.374) |
+| `proved` | 0.1220 | 2.329 (2.323 - 2.333) |
+| `proved_pre` | 0.1216 | 2.320 (2.316 - 2.325) |
+
+- **A window takes 0.61 of the time it took** in the build `alr build
+  --release` makes (in that session, 11.6 seconds instead of 19.1; an
+  hour later the same binaries ran at 0.6 of that speed, which is why
+  only ratios within a round count). Every one of the 60 timed runs
+  wrote the baseline's gradients, byte for byte, unchecked builds
+  included.
+- **The checks cost about what they cost in inference.** Without the
+  kernels' checks a window takes 0.71 of the checked build's time; a
+  token takes 0.65 of it.
+- **Where a window's time goes now** (the instrumented copy, `checks`,
+  as above): the backward pass is 73% of the run. Of it,
+  `Matmul_Backward_Input` takes 64% (39% on the classifier), the weight
+  gradients 25% (one pass over all 15 million gradients per position),
+  the loss's backward 7%, and RMS norm, SwiGLU, RoPE and attention
+  together 4%. A development build gains less: there, every check on,
+  a window's run took 34.3 seconds against the old kernel's 36.6, in two
+  alternating runs each.
+
+The same ten rounds timed inference too: no build's tokens per second
+moved (`checks` 0.645 of `run.c`'s, `proved` 0.996), as nothing it runs
+changed. Limits as above, and one window: the training loop will run
+windows in parallel tasks, which share the memory's bandwidth.
+
 ## Setup (Windows)
 
 ```powershell
@@ -724,7 +805,8 @@ alr build                                   # Ada, -Og, contracts checked
 alr build --release                         # Ada, -O3, contracts off
 .\scripts\build-ref.ps1                     # bin\run_c.exe, run_c_utf8.exe, ref_dump.exe
 .\scripts\check.ps1                         # every piece vs. run.c
-.\scripts\speed.ps1                         # run.c vs. four Ada builds (see "Speed")
+.\scripts\speed.ps1                         # run.c vs. four Ada builds, and their backward pass (see "Speed")
+.\scripts\speed.ps1 -Baseline HEAD~1        # the same, and HEAD~1 built beside them
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\llamada_dump info models\stories15M.bin # checkpoint summary
@@ -978,6 +1060,12 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   from the project keeps its results in `obj/<profile>/gnatprove`, and
   `gnatprove.out` adds them in: a deleted probe once turned 0 unproved
   checks into 15. The `prove` piece clears the directory first.
+- **Without `-f`, GNATprove replays.** It keeps each prover's earlier
+  attempts per check and reuses them, so a quick `--limit-lines` run
+  without `-f`, after earlier runs, reported trivial checks (an index
+  minus its array's `'First`, inside a loop over that array) as "step
+  limit exceeded", after 0 seconds and a few dozen steps. From an
+  emptied directory, with `-f`, the same lines all proved.
 - **Step limits, not time limits.** With time limits, which checks get
   proved depends on how fast the machine is that minute, and this
   laptop's speed varies about 4x. The `prove` piece allows 100,000
@@ -993,7 +1081,15 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   divisions and `RMS_Norm_Backward`'s division by n, the slowest checks
   of the first backward kernels, in at most 38,637 steps; of the later
   ones, the slowest proved check is `Attention_Backward`'s division by
-  r, 23,781 steps for cvc5. The whole proof takes about half an hour
+  r, 23,781 steps for cvc5. `Matmul_Backward_Input` reordered (see
+  "Speed") keeps 256 running sums, and its slowest check is the loop
+  invariant that bounds them all, kept through an iteration: 31,288
+  steps for cvc5, the one prover that proves it (z3 and Alt-Ergo give
+  up). With the sums' type made the clamp's range instead, no invariant
+  was needed and its slowest check took 10,321, but that type puts a
+  range check on every term of a checked build, and its release build
+  was the slower in three alternating runs of a window (not a
+  `speed.ps1` measurement). The whole proof takes about half an hour
   (23 to 30 minutes in recent runs, each with other work sharing the
   processor).
 - **Nonlinear arithmetic needs lemmas.** That a query head's span ends

@@ -381,28 +381,65 @@ is
       --  Each product of two floats is exact in Long_Float and at most
       --  Real'Last squared, about 1.2e77, so Max_Length of them sum to
       --  under 2e84: the clamp at 1e300 never binds.  It lets the provers
-      --  bound the sum without counting its terms.
+      --  bound the sums without counting their terms.
       Limit : constant Long_Float := 1.0E300;
+
+      --  W is read in memory order: a row at a time, Block columns of it
+      --  at a time, with a running sum for each column of the block.  Each
+      --  DX (J) still adds its terms in the order of I, with the same
+      --  operations, so it gets the bits that reading W a column at a time
+      --  gives; that read a new cache line for every term (stories15M's
+      --  rows are 1,152 or 3,072 bytes long) and took most of the backward
+      --  pass's time.  The sums take a fixed 2 KiB whatever the width:
+      --  stories15M's widths, 288 and 768, end on a partial block and on a
+      --  whole one.
+      Block : constant := 256;
+      type Block_Sums is array (Natural range 0 .. Block - 1) of Long_Float;
+      Sums  : Block_Sums;
+      Lo    : In_Index'Base := DX'First;
+      Hi    : In_Index'Base;
    begin
-      for J in DX'Range loop
-         declare
-            Col : constant In_Index'Base := W'First (2) + (J - DX'First);
-            Sum : Long_Float := 0.0;
-         begin
-            for I in DXout'Range loop
-               Sum := Long_Float'Max
-                 (-Limit,
-                  Long_Float'Min
-                    (Limit,
-                     Sum
-                     + Long_Float (W (W'First (1) + (I - DXout'First), Col))
-                       * Long_Float (DXout (I))));
-               pragma Loop_Invariant (abs Sum <= Limit);
-            end loop;
-            --  Rounded once, as C's (float) rounds a double, but to the
-            --  largest float where C gives an infinity (Math.To_Real).
-            DX (J) := Math.To_Real (Interfaces.C.double (Sum));
-         end;
+      --  Written again below, a block at a time; this shows flow analysis
+      --  that all of DX is written.
+      DX := (others => 0.0);
+
+      while Lo <= DX'Last loop
+         pragma Loop_Invariant (Lo >= DX'First);
+         Hi := (if DX'Last - Lo < Block then DX'Last else Lo + (Block - 1));
+         pragma Assert (Hi in Lo .. DX'Last and then Hi - Lo < Block);
+         Sums := (others => 0.0);
+         for I in DXout'Range loop
+            declare
+               Row : constant Out_Index'Base :=
+                 W'First (1) + (I - DXout'First);
+               G   : constant Long_Float := Long_Float (DXout (I));
+            begin
+               for J in Lo .. Hi loop
+                  declare
+                     K   : constant Natural := Natural (J - Lo);
+                     Col : constant In_Index'Base :=
+                       W'First (2) + (J - DX'First);
+                  begin
+                     Sums (K) := Long_Float'Max
+                       (-Limit,
+                        Long_Float'Min
+                          (Limit, Sums (K) + Long_Float (W (Row, Col)) * G));
+                  end;
+                  pragma Loop_Invariant
+                    (for all M in Sums'Range => abs Sums (M) <= Limit);
+               end loop;
+            end;
+            pragma Loop_Invariant
+              (for all M in Sums'Range => abs Sums (M) <= Limit);
+         end loop;
+         --  Rounded once, as C's (float) rounds a double, but to the
+         --  largest float where C gives an infinity (Math.To_Real).
+         for J in Lo .. Hi loop
+            DX (J) :=
+              Math.To_Real (Interfaces.C.double (Sums (Natural (J - Lo))));
+         end loop;
+         exit when Hi = DX'Last;
+         Lo := Hi + 1;
       end loop;
    end Matmul_Backward_Input;
 

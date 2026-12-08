@@ -75,7 +75,9 @@ it, then stop for the user's review before starting the next.
   eleven minutes on one without finishing (`SwiGLU_Backward` now works
   in two passes). The `.spark` files keep each prover's time per check.
   Try a new kernel's lines alone (`--limit-lines`) before the full proof,
-  with a hang guard for that experiment only. Run-time assertion
+  with a hang guard for that experiment only, and with `-f` after
+  emptying `obj/<profile>/gnatprove`: otherwise gnatprove replays earlier
+  attempts, and old failures come back as "step limit exceeded" in 0 s. Run-time assertion
   policy goes in `llamada.adc`: a pragma in `Llamada.Generic_Kernels`'
   package body, outside the generic bodies, reaches no instance (one
   first in each generic body does). Time one sampled development run

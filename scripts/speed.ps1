@@ -34,16 +34,30 @@
 # A/A pair: their difference is the noise floor. Every timed run's output
 # must match run.c's.
 #
+# The "backward" workload is training's: llamada_dump's gradients of one
+# 256-position window (tests/loss/sequences.txt's second sequence, a
+# story), its forward pass, loss and backward pass, written out as float32
+# (to $env:TEMP\llamada-speed, outside OneDrive), timed around the whole
+# process. run.c has no backward pass, so its ratio is to another build in
+# the same round: to "baseline" if there is one, otherwise to "checks".
+# -Baseline <revision> adds a "baseline" build, made as "checks" is from
+# src/ and llamada.adc as they were at that git revision, to time a change
+# against what came before it. Every timed backward run's gradients must be
+# byte for byte the reference build's.
+#
 #   .\scripts\speed.ps1                 # build, verify, time 10 rounds
 #   .\scripts\speed.ps1 -Rounds 20
 #   .\scripts\speed.ps1 -Rounds 0       # build and verify only
+#   .\scripts\speed.ps1 -Baseline HEAD~1 -Workloads backward
 #
 # Needs alr on the PATH and bin/run_c.exe (scripts/build-ref.ps1). Run
 # nothing else meanwhile.
 param(
     [int]$Rounds = 10,
     [string]$Checkpoint = 'models/stories15M.bin',
-    [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin'
+    [string]$Tokenizer = 'ref/llama2.c/tokenizer.bin',
+    [string]$Baseline = '',
+    [string[]]$Workloads = @('greedy', 'sampled', 'backward')
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -61,6 +75,15 @@ $variants = [ordered]@{
     suppressed = @{ Switches = @('-gnatp'); SuppressKernels = $false; CheckPre = $false }
     proved     = @{ Switches = @();         SuppressKernels = $true;  CheckPre = $false }
     proved_pre = @{ Switches = @();         SuppressKernels = $true;  CheckPre = $true }
+}
+if ($Baseline) {
+    cmd /c "git rev-parse --verify --quiet ""$Baseline^{commit}"" > nul"
+    if ($LASTEXITCODE) { throw "-Baseline: no commit '$Baseline'" }
+    $variants.Insert(0, 'baseline',
+                     @{ Switches = @(); SuppressKernels = $false; CheckPre = $false; Rev = $Baseline })
+}
+foreach ($w in $Workloads) {
+    if ($w -notin 'greedy', 'sampled', 'backward') { throw "-Workloads: no workload '$w'" }
 }
 
 # Where "proved" adds pragma Suppress (All_Checks): first in each generic
@@ -88,7 +111,16 @@ function Build-Variant([string]$Name, $V) {
     $dir = Join-Path $PWD "out\speed\$Name"
     if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
     New-Item -ItemType Directory -Force (Join-Path $dir 'src') | Out-Null
-    Copy-Item src\*.ads, src\*.adb (Join-Path $dir 'src')
+    if ($V.Rev) {
+        # src/ and llamada.adc as they were at that revision (through cmd,
+        # whose pipe carries the archive's bytes unchanged).
+        cmd /c "git archive --format=tar $($V.Rev) src llamada.adc | tar -x -C ""$dir"""
+        if ($LASTEXITCODE) { throw "git archive $($V.Rev) failed" }
+        $adcFile = Join-Path $dir 'llamada.adc'
+    } else {
+        Copy-Item src\*.ads, src\*.adb (Join-Path $dir 'src')
+        $adcFile = Join-Path $PWD 'llamada.adc'
+    }
     if ($V.SuppressKernels) {
         $file = Join-Path $dir 'src\llamada-generic_kernels.adb'
         $text = [IO.File]::ReadAllText($file).Replace("`r`n", "`n")
@@ -103,7 +135,7 @@ function Build-Variant([string]$Name, $V) {
         }
         [IO.File]::WriteAllText($file, $text)
     }
-    $adc = [IO.File]::ReadAllText((Join-Path $PWD 'llamada.adc'))
+    $adc = [IO.File]::ReadAllText($adcFile)
     if ($V.CheckPre) { $adc += "`npragma Assertion_Policy (Pre => Check);`n" }
     [IO.File]::WriteAllText((Join-Path $dir 'speed.adc'), $adc)
     $switches = (@($releaseSwitches) + @($V.Switches) | ForEach-Object { """$_""" }) -join ', '
@@ -113,7 +145,7 @@ project Speed is
    for Source_Dirs use ("src");
    for Object_Dir use "obj";
    for Exec_Dir use ".";
-   for Main use ("llamada_main.adb");
+   for Main use ("llamada_main.adb", "llamada_dump.adb");
    package Builder is
       for Executable ("llamada_main.adb") use "llamada";
    end Builder;
@@ -134,7 +166,7 @@ end Speed;
         Get-Content "$dir\build.log" | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" }
         throw "building $Name failed"
     }
-    return "out\speed\$Name\llamada.exe"
+    return @{ Llamada = "out\speed\$Name\llamada.exe"; Dump = "out\speed\$Name\llamada_dump.exe" }
 }
 
 # Calls (or jumps) to __gnat_rcheck_* per function of a program, from its
@@ -178,21 +210,38 @@ $ours = '^(_ada_)?llamada'
 $kernels = '__(shape|sampling)__(matmul|\w+_ops__)'
 $forward = '__engine__forward\b'
 $unproved = '^llamada__(model|tokenizer)__'
+# In llamada_dump, which the backward workload runs: the gradients dump's
+# out-of-line kernels (the matmuls and their backward kernels, attention,
+# Vector_Ops' subprograms), and the whole gradients dump, those kernels
+# included, with Training's Forward and Backward wherever -gnatn put them
+# (Backward is a function of its own in one build and inlined in another).
+$dumpKernels = '^llamada__diagnostics__dump_gradients__shape__(matmul|attention|rope|\w+_ops__)'
+$gradientsDump = '^llamada__diagnostics__dump_gradients(\.|__|$)'
 
 New-Item -ItemType Directory -Force out\speed | Out-Null
 $failed = 0
 $exes = [ordered]@{}
+$dumps = @{}
 $sites = @{}
 $pres = @{}
+$dumpSites = @{}
+$dumpPres = @{}
 foreach ($name in $variants.Keys) {
     $t = [Diagnostics.Stopwatch]::StartNew()
-    $exes[$name] = Build-Variant $name $variants[$name]
+    $built = Build-Variant $name $variants[$name]
+    $exes[$name] = $built.Llamada
+    $dumps[$name] = $built.Dump
     $sites[$name] = Get-CheckSites $exes[$name]
     $pres[$name] = Get-KernelPreconditions $exes[$name]
+    $dumpSites[$name] = Get-CheckSites $dumps[$name]
+    $dumpPres[$name] = Get-KernelPreconditions $dumps[$name]
     Write-Host ("built {0,-11} {1,4} check sites in the port's code: {2,3} in out-of-line kernels, {3,3} in Forward, {4,3} in the loader and tokenizer; {5,3} kernel preconditions ({6:n0} s)" -f
                 $name, (Get-Sum $sites[$name] $ours), (Get-Sum $sites[$name] $kernels),
                 (Get-Sum $sites[$name] $forward), (Get-Sum $sites[$name] $unproved),
                 $pres[$name], $t.Elapsed.TotalSeconds)
+    Write-Host ("      {0,-11} {1,4} check sites in llamada_dump's gradients dump, {2,3} of them in out-of-line kernels; {3,3} kernel preconditions in llamada_dump" -f
+                '', (Get-Sum $dumpSites[$name] $gradientsDump), (Get-Sum $dumpSites[$name] $dumpKernels),
+                $dumpPres[$name])
 }
 
 # Each build is what its name says.
@@ -213,6 +262,23 @@ foreach ($name in 'checks', 'suppressed', 'proved') {
     $expect += , @("$name checks no kernel precondition", ($pres[$name] -eq 0))
 }
 $expect += , @('proved_pre checks the kernels'' preconditions', ($pres.proved_pre -gt 0))
+# The same of llamada_dump, for the backward workload.
+$c = $dumpSites.checks
+$expect += , @('checks'' llamada_dump has checks in the kernels', ((Get-Sum $c $dumpKernels) -gt 0))
+$expect += , @('suppressed''s llamada_dump has none in the port', ((Get-Sum $dumpSites.suppressed $ours) -eq 0))
+# (In proved_pre the out-of-line Attention keeps two: its precondition
+# divides by the head size. In llamada they are Forward's, as it inlines
+# Attention.)
+$expect += , @("proved's llamada_dump has none in the out-of-line kernels",
+               ((Get-Sum $dumpSites.proved $dumpKernels) -eq 0))
+foreach ($name in 'proved', 'proved_pre') {
+    $expect += , @("$name's llamada_dump has fewer in the gradients dump",
+                   ((Get-Sum $dumpSites[$name] $gradientsDump) -lt (Get-Sum $c $gradientsDump)))
+}
+foreach ($name in 'checks', 'suppressed', 'proved') {
+    $expect += , @("$name's llamada_dump checks no kernel precondition", ($dumpPres[$name] -eq 0))
+}
+$expect += , @('proved_pre''s llamada_dump checks the kernels'' preconditions', ($dumpPres.proved_pre -gt 0))
 foreach ($e in $expect) {
     if (-not $e[1]) { Write-Host "FAIL build: $($e[0]) is false"; $failed++ }
 }
@@ -251,53 +317,103 @@ foreach ($name in $exes.Keys) {
 if ($failed) { exit 1 }
 if ($Rounds -le 0) { exit 0 }
 
-$workloads = [ordered]@{ greedy = '-t 0'; sampled = '-t 1 -p 0.9 -s 42' }
-$programs = @(, @('run.c', 'bin\run_c.exe')) +
-            @($exes.Keys | ForEach-Object { , @($_, $exes[$_]) }) +
-            @(, @('checks (A/A)', $exes.checks))
+$allWorkloads = [ordered]@{ greedy = '-t 0'; sampled = '-t 1 -p 0.9 -s 42'; backward = 'gradients of one window' }
+# The workloads to time, in this order. (Not named $workloads: PowerShell's
+# names ignore case, and that is the -Workloads parameter, a string[].)
+$selected = [ordered]@{}
+foreach ($w in $allWorkloads.Keys) { if ($w -in $Workloads) { $selected[$w] = $allWorkloads[$w] } }
+# Each program: its name, its llamada and its llamada_dump (run.c has none).
+$programs = @(, @('run.c', 'bin\run_c.exe', $null)) +
+            @($exes.Keys | ForEach-Object { , @($_, $exes[$_], $dumps[$_]) }) +
+            @(, @('checks (A/A)', $exes.checks, $dumps.checks))
+# What each workload's speeds are a fraction of, in the same round.
+$against = @{ greedy = 'run.c'; sampled = 'run.c'; backward = $(if ($Baseline) { 'baseline' } else { 'checks' }) }
+function Get-Programs([string]$Workload) {
+    if ($Workload -eq 'backward') { return @($programs | Where-Object { $_[2] }) }
+    return $programs
+}
 
-# One run: its speed, as the program reports it on stderr (tokens after the
-# first, per second), and whether its output is run.c's.
-function Measure-Run([string]$Exe, [string]$Workload) {
-    cmd /c "$Exe $Checkpoint -z $Tokenizer $($workloads[$Workload]) > out\speed\run.out 2> out\speed\run.err"
-    if ($LASTEXITCODE) { throw "$Exe exited with $LASTEXITCODE" }
+# The backward workload's window: the second sequence of
+# tests/loss/sequences.txt ("seq 2" and the lines continuing it), and where
+# its gradients go, outside OneDrive.
+$window = Join-Path $PWD 'out\speed\window.txt'
+$keep = $false
+$seq = foreach ($l in Get-Content tests\loss\sequences.txt) {
+    if ($l -match '^seq ') { $keep = ($l -match '^seq 2 ') }
+    elseif ($l -notmatch '^ ') { $keep = $false }
+    if ($keep) { $l }
+}
+[IO.File]::WriteAllText($window, (($seq -join "`n") + "`n"))
+$gradDir = Join-Path $env:TEMP 'llamada-speed'
+New-Item -ItemType Directory -Force $gradDir | Out-Null
+
+# The backward workload's output: what it prints (logits and the loss) and
+# the gradients it writes, hashed.
+function Get-Gradients([string]$Dump) {
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    cmd /c "$Dump gradients $Checkpoint ""$window"" ""$gradDir\g"" > ""$gradDir\run.out"" 2> ""$gradDir\run.err"""
+    $seconds = $t.Elapsed.TotalSeconds
+    if ($LASTEXITCODE) { throw "$Dump exited with $LASTEXITCODE" }
+    $hash = (Get-FileHash -Algorithm SHA256 "$gradDir\run.out").Hash + ' ' +
+            (Get-FileHash -Algorithm SHA256 "$gradDir\g.seq2.bin").Hash
+    Remove-Item "$gradDir\g.seq2.bin", "$gradDir\run.out"
+    return @($seconds, $hash)
+}
+
+# One run: its speed, and whether its output is the reference's. For
+# llamada and run.c, the speed the program reports on stderr (tokens after
+# the first, per second); for the backward workload, windows per second,
+# timed around the process.
+function Measure-Run($P, [string]$Workload) {
+    if ($Workload -eq 'backward') {
+        $seconds, $hash = Get-Gradients $P[2]
+        return @((1.0 / $seconds), ($hash -eq $reference[$Workload]))
+    }
+    cmd /c "$($P[1]) $Checkpoint -z $Tokenizer $($selected[$Workload]) > out\speed\run.out 2> out\speed\run.err"
+    if ($LASTEXITCODE) { throw "$($P[1]) exited with $LASTEXITCODE" }
     $line = Get-Content out\speed\run.err | Where-Object { $_ -like 'achieved tok/s:*' }
     $out = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\speed\run.out'))
     $same = [Linq.Enumerable]::SequenceEqual([byte[]]$out, [byte[]]$reference[$Workload])
     return @([double]($line -replace '^achieved tok/s:\s*', ''), $same)
 }
 
-# run.c's output for each workload; then one untimed run of everything,
-# to warm the file cache.
+# Each workload's reference output: run.c's, or for the backward workload
+# the build its speeds are a fraction of; then one untimed run of
+# everything, to warm the file cache.
 $reference = @{}
-foreach ($w in $workloads.Keys) {
-    cmd /c "bin\run_c.exe $Checkpoint -z $Tokenizer $($workloads[$w]) > out\speed\run.out 2>nul"
-    $reference[$w] = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\speed\run.out'))
-    foreach ($p in $programs) { $null = Measure-Run $p[1] $w }
+foreach ($w in $selected.Keys) {
+    if ($w -eq 'backward') {
+        $null, $reference[$w] = Get-Gradients $dumps[$against[$w]]
+    } else {
+        cmd /c "bin\run_c.exe $Checkpoint -z $Tokenizer $($selected[$w]) > out\speed\run.out 2>nul"
+        $reference[$w] = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\speed\run.out'))
+    }
+    foreach ($p in Get-Programs $w) { $null = Measure-Run $p $w }
 }
 
 $speeds = @{}
 $ratios = @{}
-foreach ($w in $workloads.Keys) {
+foreach ($w in $selected.Keys) {
     $speeds[$w] = @{}; $ratios[$w] = @{}
-    foreach ($p in $programs) { $speeds[$w][$p[0]] = @(); $ratios[$w][$p[0]] = @() }
+    foreach ($p in Get-Programs $w) { $speeds[$w][$p[0]] = @(); $ratios[$w][$p[0]] = @() }
 }
 $different = 0
 # Every timed run, as it happens.
 $log = Join-Path $PWD 'out\speed\runs.csv'
-[IO.File]::WriteAllText($log, "round,workload,program,tok_s,same_output`n")
+[IO.File]::WriteAllText($log, "round,workload,program,speed,same_output`n")
 for ($r = 0; $r -lt $Rounds; $r++) {
-    $order = @(for ($i = 0; $i -lt $programs.Count; $i++) { , $programs[($i + $r) % $programs.Count] })
-    foreach ($w in $workloads.Keys) {
+    foreach ($w in $selected.Keys) {
+        $these = @(Get-Programs $w)
+        $order = @(for ($i = 0; $i -lt $these.Count; $i++) { , $these[($i + $r) % $these.Count] })
         $round = @{}
         foreach ($p in $order) {
-            $speed, $same = Measure-Run $p[1] $w
+            $speed, $same = Measure-Run $p $w
             if (-not $same) { $different++ }
             $round[$p[0]] = $speed
             $speeds[$w][$p[0]] += $speed
             [IO.File]::AppendAllText($log, ("{0},{1},{2},{3},{4}`n" -f ($r + 1), $w, $p[0], $speed, $same))
         }
-        foreach ($p in $programs) { $ratios[$w][$p[0]] += $round[$p[0]] / $round['run.c'] }
+        foreach ($p in $these) { $ratios[$w][$p[0]] += $round[$p[0]] / $round[$against[$w]] }
     }
     Write-Host ("round {0} of {1} done" -f ($r + 1), $Rounds)
 }
@@ -308,24 +424,26 @@ function Get-Median([double[]]$Xs) {
     return ($s[$s.Count / 2 - 1] + $s[$s.Count / 2]) / 2
 }
 
-foreach ($w in $workloads.Keys) {
+foreach ($w in $selected.Keys) {
+    $unit = if ($w -eq 'backward') { 'windows/s' } else { 'tok/s' }
     Write-Host ''
-    Write-Host ("{0} ({1}), {2} rounds: median tok/s; speed as a fraction of run.c's in the same round, median (min - max)" -f
-                $w, $workloads[$w], $Rounds)
-    foreach ($p in $programs) {
+    Write-Host ("{0} ({1}), {2} rounds: median {3}; speed as a fraction of the same round's {4}, median (min - max)" -f
+                $w, $selected[$w], $Rounds, $unit, $against[$w])
+    foreach ($p in Get-Programs $w) {
         $name = $p[0]
         $tok = Get-Median $speeds[$w][$name]
-        if ($name -eq 'run.c') {
-            Write-Host ("  {0,-13} {1,6:n1}" -f $name, $tok)
+        $format = if ($w -eq 'backward') { '{1,8:n4}' } else { '{1,8:n1}' }
+        if ($name -eq $against[$w]) {
+            Write-Host (("  {0,-13} " + $format) -f $name, $tok)
         } else {
             $x = $ratios[$w][$name]
-            Write-Host ("  {0,-13} {1,6:n1}   {2:n3} ({3:n3} - {4:n3})" -f $name, $tok, (Get-Median $x),
+            Write-Host (("  {0,-13} " + $format + "   {2:n3} ({3:n3} - {4:n3})") -f $name, $tok, (Get-Median $x),
                         ($x | Measure-Object -Minimum).Minimum, ($x | Measure-Object -Maximum).Maximum)
         }
     }
 }
 if ($different) {
-    Write-Host "FAIL $different timed runs gave output other than run.c's"
+    Write-Host "FAIL $different timed runs gave output other than their reference's"
     exit 1
 }
 exit 0
