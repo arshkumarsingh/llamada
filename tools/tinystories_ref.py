@@ -22,6 +22,17 @@ estimate_loss holds windows k * batch_size .. (k + 1) * batch_size - 1.
 Each window is max_seq_len + 1 ids: x is all but the last, y all but the
 first. The file is "max_seq_len <n>", then one start a line.
 
+    python -I tools/tinystories_ref.py train-windows <shard.bin> <count> <windows.txt>
+
+the same for the first `count` windows train.py's training batches read
+(split "train", which train.py iterates once, from its first batch):
+PretokDataset shuffles the 49 training shards' names (data01.bin ..
+data49.bin, as sorted (glob) lists them once tinystories.py has
+pretokenized all 50), with the same rng as above, and reads data26.bin
+first. <shard.bin> stands for that shard (the user unpacks only the
+shards in use); counts past its windows are refused, as they would need
+the next shard (data24.bin).
+
 The standard library only, so it runs with python -I.
 """
 import json
@@ -103,11 +114,53 @@ def windows(shard_path, count, out):
             o.write(f"{s}\n")
 
 
+def train_windows(shard_path, count, out):
+    # PretokDataset.__iter__, lines 185-223, split "train"; the plumbing
+    # changes as in windows(): starts kept rather than windows yielded,
+    # and the shard's length from its size. The 49 names are only shuffled
+    # (the shuffle depends on how many there are, not on what they say);
+    # the windows come from shard_path, standing for the first of them.
+    max_seq_len = MAX_SEQ_LEN
+    worker_id = 0  # train.py: num_workers=0, so no worker_info
+    rank = 0  # no DDP
+    seed = 42 + worker_id + 1337 * rank
+    rng = random.Random(seed)
+    shard_filenames = [f"data{k:02d}.bin" for k in range(50)]  # sorted(glob(...))
+    shard_filenames = shard_filenames[1:]  # the train split
+    size = os.path.getsize(shard_path)
+    if size % 2:
+        sys.exit(f"{shard_path}: not a whole number of uint16 ids")
+    rng.shuffle(shard_filenames)
+    first = shard_filenames[0]
+    m_len = size // 2  # len(np.memmap(shard, dtype=np.uint16))
+    num_batches = m_len // max_seq_len
+    num_batches -= 1  # drop the last partial batch
+    assert num_batches > 0, "this shard is way too small? investigate."
+    if count > num_batches:
+        sys.exit(f"{shard_path}, standing for {first}, has {num_batches} windows; "
+                 f"{count} would read on into {shard_filenames[1]}")
+    ixs = list(range(num_batches))
+    rng.shuffle(ixs)
+    starts = []
+    for ix in ixs[:count]:
+        start = ix * max_seq_len
+        end = start + max_seq_len + 1
+        assert end <= m_len
+        starts.append(start)
+    with open(out, "w", encoding="ascii", newline="\n") as o:
+        o.write(f"max_seq_len {max_seq_len}\n")
+        for st in starts:
+            o.write(f"{st}\n")
+    print(f"{count} windows of {shard_path}, standing for {first}", file=sys.stderr)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if len(a) in (3, 4) and a[0] == "stories":
         stories(a[1], a[2], a[3] if len(a) == 4 else None)
     elif len(a) == 4 and a[0] == "windows":
         windows(a[1], int(a[2]), a[3])
+    elif len(a) == 4 and a[0] == "train-windows":
+        train_windows(a[1], int(a[2]), a[3])
     else:
         sys.exit(__doc__)

@@ -147,9 +147,13 @@ it, then stop for the user's review before starting the next.
 - Tasks go through `Llamada.Parallel_For`: each item's result in its own
   place, combined in item order afterwards, each task with its own
   scratch (its own `Activations`), the weights shared read-only, so the
-  output doesn't depend on `-j`. A check compares one task with several,
-  bit for bit. An exception in a task is raised again by `Parallel_For`;
-  a bare task would lose it.
+  output doesn't depend on `-j`. Where results are too big to keep one
+  per item (a window's gradient is 57 MiB), each is added in item order
+  as its turn comes, as `Llamada.Trainer` does; whatever waits for a
+  turn must be released when another item fails. A check compares one
+  task with several (two or three, so that items can finish out of
+  order), bit for bit. An exception in a task is raised again by
+  `Parallel_For`; a bare task would lose it.
 - Code must pass Alire's development-profile style checks (lines up to 79
   columns, 3-space indent, `--  ` comments, no explicit `in` mode).
 - For token-for-token identity with `run.c`: same loop order, same

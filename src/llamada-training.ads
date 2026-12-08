@@ -20,6 +20,7 @@ package Llamada.Training is
 
    use E.S;
    use type E.Layer_Array_Ref;
+   use type E.Vocab_Dim_Ref;
 
    --  Tokens (T) goes in at position T.
    type Token_Sequence is array (Position range <>) of Vocab_Index;
@@ -133,14 +134,17 @@ package Llamada.Training is
    --  Tokens left A: model.py's loss.backward ().  A second call adds
    --  another sequence's on top, as PyTorch's .grad does without
    --  zero_grad.  scripts/check.ps1, piece "gradients", checks it against
-   --  model.py in float64.
+   --  model.py in float64.  Count, when not 0, is the number of positions
+   --  the mean is over instead: a batch's, of which this sequence is a
+   --  part (piece "training").
    procedure Backward
      (W       : E.Weights;
       A       : Activations;
       Tokens  : Token_Sequence;
       Targets : Token_Sequence;
       G       : E.Weights;
-      B       : in out Backward_State)
+      B       : in out Backward_State;
+      Count   : Natural := 0)
      with Pre => Tokens'Length > 0
                  and then Tokens'First = Position'First
                  and then Targets'First = Tokens'First
@@ -149,6 +153,18 @@ package Llamada.Training is
                  and then G.Layers /= null
                  and then A.Layers /= null
                  and then B.DX /= null;
+
+   --  Set every gradient of G to 0, each tensor once (a tied model's
+   --  classifier is its embedding): what zero_grad () leaves.
+   procedure Zero_Gradients (G : E.Weights)
+     with Pre => G.Layers /= null;
+
+   --  Into := Into + G, element by element, each tensor once: Into and G
+   --  must both be tied or both untied.
+   procedure Add_Gradients (Into : E.Weights; G : E.Weights)
+     with Pre => Into.Layers /= null and then G.Layers /= null
+                 and then (Into.Classifier = Into.Token_Embedding)
+                          = (G.Classifier = G.Token_Embedding);
 
    --  train.py's learning-rate schedule, get_lr: linear warmup from 0,
    --  then cosine decay to Min_LR at LR_Decay_Iters, Min_LR after.

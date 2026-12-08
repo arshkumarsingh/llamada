@@ -272,7 +272,6 @@ package body Llamada.Training is
    end Zero_Vocab_Dim;
 
    procedure Allocate_Gradients (W : E.Weights; G : out E.Weights) is
-      use type E.Vocab_Dim_Ref;
    begin
       G.Token_Embedding := Zero_Vocab_Dim;
       G.Layers := new E.Layer_Array;
@@ -322,9 +321,11 @@ package body Llamada.Training is
       Tokens  : Token_Sequence;
       Targets : Token_Sequence;
       G       : E.Weights;
-      B       : in out Backward_State)
+      B       : in out Backward_State;
+      Count   : Natural := 0)
    is
-      N  : constant Positive := Targets'Length;
+      N  : constant Positive :=
+        (if Count = 0 then Targets'Length else Count);
       DX : Dim_Rows renames B.DX.all;
       DM : Dim_Rows renames B.DX_Mid.all;
       D1 : Dim_Vector renames B.D1.all;
@@ -427,6 +428,111 @@ package body Llamada.Training is
       end loop;
    end Backward;
 
+   --  Zero_Gradients and Add_Gradients on one tensor.
+   generic
+      type Row is (<>);
+      type Col is (<>);
+      type Matrix is array (Row range <>, Col range <>) of Real;
+   procedure Zero_Matrix (M : out Matrix);
+
+   procedure Zero_Matrix (M : out Matrix) is
+   begin
+      for V of M loop
+         V := 0.0;
+      end loop;
+   end Zero_Matrix;
+
+   generic
+      type Row is (<>);
+      type Col is (<>);
+      type Matrix is array (Row range <>, Col range <>) of Real;
+   procedure Add_Matrix (Into : in out Matrix; M : Matrix);
+
+   procedure Add_Matrix (Into : in out Matrix; M : Matrix) is
+   begin
+      for R in Into'Range (1) loop
+         for C in Into'Range (2) loop
+            Into (R, C) := Into (R, C) + M (R, C);
+         end loop;
+      end loop;
+   end Add_Matrix;
+
+   procedure Zero is new Zero_Matrix (Dim_Index, Dim_Index, Dim_Dim_Matrix);
+   procedure Zero is new Zero_Matrix (KV_Index, Dim_Index, KV_Dim_Matrix);
+   procedure Zero is new Zero_Matrix
+     (Hidden_Index, Dim_Index, Hidden_Dim_Matrix);
+   procedure Zero is new Zero_Matrix
+     (Dim_Index, Hidden_Index, Dim_Hidden_Matrix);
+   procedure Zero is new Zero_Matrix
+     (Vocab_Index, Dim_Index, Vocab_Dim_Matrix);
+   procedure Add is new Add_Matrix (Dim_Index, Dim_Index, Dim_Dim_Matrix);
+   procedure Add is new Add_Matrix (KV_Index, Dim_Index, KV_Dim_Matrix);
+   procedure Add is new Add_Matrix
+     (Hidden_Index, Dim_Index, Hidden_Dim_Matrix);
+   procedure Add is new Add_Matrix
+     (Dim_Index, Hidden_Index, Dim_Hidden_Matrix);
+   procedure Add is new Add_Matrix
+     (Vocab_Index, Dim_Index, Vocab_Dim_Matrix);
+
+   procedure Zero (V : out Dim_Array) is
+   begin
+      for X of V loop
+         X := 0.0;
+      end loop;
+   end Zero;
+
+   procedure Add (Into : in out Dim_Array; V : Dim_Array) is
+   begin
+      for J in Into'Range loop
+         Into (J) := Into (J) + V (J);
+      end loop;
+   end Add;
+
+   procedure Zero_Gradients (G : E.Weights) is
+   begin
+      Zero (G.Token_Embedding.all);
+      for LG of G.Layers.all loop
+         Zero (LG.RMS_Att.all);
+         Zero (LG.Wq.all);
+         Zero (LG.Wk.all);
+         Zero (LG.Wv.all);
+         Zero (LG.Wo.all);
+         Zero (LG.RMS_FFN.all);
+         Zero (LG.W1.all);
+         Zero (LG.W2.all);
+         Zero (LG.W3.all);
+      end loop;
+      Zero (G.RMS_Final.all);
+      if G.Classifier /= G.Token_Embedding then
+         Zero (G.Classifier.all);
+      end if;
+   end Zero_Gradients;
+
+   procedure Add_Gradients (Into : E.Weights; G : E.Weights) is
+   begin
+      Add (Into.Token_Embedding.all, G.Token_Embedding.all);
+      for L in Layer_Index loop
+         declare
+            LI : E.Layer_Weights renames Into.Layers (L);
+            LG : E.Layer_Weights renames G.Layers (L);
+         begin
+            Add (LI.RMS_Att.all, LG.RMS_Att.all);
+            Add (LI.Wq.all, LG.Wq.all);
+            Add (LI.Wk.all, LG.Wk.all);
+            Add (LI.Wv.all, LG.Wv.all);
+            Add (LI.Wo.all, LG.Wo.all);
+            Add (LI.RMS_FFN.all, LG.RMS_FFN.all);
+            Add (LI.W1.all, LG.W1.all);
+            Add (LI.W2.all, LG.W2.all);
+            Add (LI.W3.all, LG.W3.all);
+         end;
+      end loop;
+      Add (Into.RMS_Final.all, G.RMS_Final.all);
+      if G.Classifier /= G.Token_Embedding then
+         Add (Into.Classifier.all, G.Classifier.all);
+      end if;
+   end Add_Gradients;
+
    --  train.py's get_lr, its operations in its order, in double.
    function Learning_Rate (S : Schedule; Iter : Natural) return Long_Float is
       Pi : constant Long_Float := 3.14159265358979323846;  --  math.pi
@@ -499,7 +605,6 @@ package body Llamada.Training is
    procedure Clip_Gradients
      (G : E.Weights; Max_Norm : Long_Float; Norm : out Long_Float)
    is
-      use type E.Vocab_Dim_Ref;
       Sum   : Long_Float := Squares (G.Token_Embedding.all);
       Coeff : Real;
    begin
@@ -635,7 +740,6 @@ package body Llamada.Training is
       LR       : Long_Float;
       Settings : AdamW_Settings)
    is
-      use type E.Vocab_Dim_Ref;
       Decayed : Optimizer.Step_Constants;
       Plain   : Optimizer.Step_Constants;
    begin

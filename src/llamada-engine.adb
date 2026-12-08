@@ -1,3 +1,5 @@
+with Ada.Streams.Stream_IO;
+
 with Llamada.Model;
 
 package body Llamada.Engine is
@@ -104,6 +106,48 @@ package body Llamada.Engine is
          Model.Abandon (R);
          raise;
    end Load;
+
+   procedure Write_Tensors (File_Name : String; X : Weights) is
+      package SIO renames Ada.Streams.Stream_IO;
+      F : SIO.File_Type;
+      S : SIO.Stream_Access;
+   begin
+      SIO.Create (F, SIO.Out_File, File_Name);
+      S := SIO.Stream (F);
+      Vocab_Dim_Matrix'Write (S, X.Token_Embedding.all);
+      for LG of X.Layers.all loop
+         Dim_Array'Write (S, LG.RMS_Att.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Dim_Matrix'Write (S, LG.Wq.all);
+      end loop;
+      for LG of X.Layers.all loop
+         KV_Dim_Matrix'Write (S, LG.Wk.all);
+      end loop;
+      for LG of X.Layers.all loop
+         KV_Dim_Matrix'Write (S, LG.Wv.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Dim_Matrix'Write (S, LG.Wo.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Array'Write (S, LG.RMS_FFN.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Hidden_Dim_Matrix'Write (S, LG.W1.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Dim_Hidden_Matrix'Write (S, LG.W2.all);
+      end loop;
+      for LG of X.Layers.all loop
+         Hidden_Dim_Matrix'Write (S, LG.W3.all);
+      end loop;
+      Dim_Array'Write (S, X.RMS_Final.all);
+      if X.Classifier /= X.Token_Embedding then
+         Vocab_Dim_Matrix'Write (S, X.Classifier.all);
+      end if;
+      SIO.Close (F);
+   end Write_Tensors;
 
    procedure Allocate (St : out Run_State) is
       --  Filled by loops, not aggregates, so nothing is built on the stack.

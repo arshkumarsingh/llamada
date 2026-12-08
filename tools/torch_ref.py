@@ -29,6 +29,16 @@ sines, which Python can't compute bit for bit:
                              values use (its float32 RMSNorm, its RoPE
                              lines and cosines): each ratio at most 1
 
+    python tools/torch_ref.py training <checkpoint.bin> <rope_coefficients.txt>
+        <shard.bin> <windows.txt> <llamada's output> <dump dir> [--key=value ...]
+
+prints, for each iteration `llamada_train train -dump` ran with the same
+settings, each window's loss and the gradient's error against model.py in
+float64 (train.py's micro-steps at llamada's weights), the norm, how far
+the step moved the gradient, then clipping, the learning rate and the
+AdamW step against torch in float64 from llamada's own state (as for
+`optimizer` below).
+
     python tools/torch_ref.py validation <checkpoint.bin> <shard.bin> <windows.txt>
 
 prints what `llamada_train eval` prints, but the standard error: model.py's
@@ -828,20 +838,90 @@ def named_params(model):
     return out
 
 
+BETA1, BETA2, EPS, WD = 0.9, 0.95, 1e-8, 0.1  # train.py's AdamW; torch's default eps
+
+
+def bound_gamma(k):
+    return k * U / (1 - k * U)
+
+
+def worst(ours, exact, k, mag):
+    """The largest |ours - exact| / (gamma_k mag + 2^-147), and how many
+    elements are over 1."""
+    r = np.abs(ours - exact) / (bound_gamma(k) * mag + 2.0 ** -147)
+    return float(np.max(r)), int(np.sum(r > 1))
+
+
+def set_grads(params, grads, dtype):
+    for n, p in params.items():
+        p.grad = torch.tensor(grads[n], dtype=dtype)
+
+
+def clip_exact(params64, raw, max_norm):
+    """torch.nn.utils.clip_grad_norm_ in float64 on llamada's gradient
+    raw: the norm before, the clipped gradients, the coefficient."""
+    set_grads(params64, raw, torch.float64)
+    total = float(torch.nn.utils.clip_grad_norm_(list(params64.values()), max_norm))
+    c = min(1.0, max_norm / (total + 1e-6))
+    return total, {n: p.grad.numpy() for n, p in params64.items()}, c
+
+
+# AdamW, from the state before (p, m, v) and llamada's clipped g, with
+# t the step, s = lr / (1 - beta1 ** t), r = (1 - beta2 ** t) ** 0.5,
+# d = 1 - lr wd: each leaf's roundings along its path (the constants
+# rounded once from double count as one each):
+#   m' = m + (1 - beta1)(g - m)        k = 4 over |m| + (1 - beta1)(|g| + |m|)
+#   v' = v beta2 + ((1 - beta2) g) g   k = 4 over beta2 v + (1 - beta2) g^2
+#   den = sqrt (v') / r + eps          (v' within gamma_4: den within gamma_6)
+#   p' = p d + (-s m') / den           k = 14 over s |m'|_mag / den, and
+#                                      k = 3 over |p| d, given apart
+def step_bounds(step, lr, before, g, after, beta1=BETA1, beta2=BETA2, eps=EPS, wd=WD):
+    p, m, v = before
+    t = step
+    s, r = lr / (1 - beta1 ** t), (1 - beta2 ** t) ** 0.5
+    for n in p:
+        dec = 1 - lr * (wd if p[n].ndim >= 2 else 0.0)
+        mag_m = np.abs(m[n]) + (1 - beta1) * (np.abs(g[n]) + np.abs(m[n]))
+        mag_v = beta2 * np.abs(v[n]) + (1 - beta2) * g[n] * g[n]
+        den = np.sqrt(after["v"][n]) / r + eps
+        mag_p = bound_gamma(3) / bound_gamma(14) * np.abs(p[n]) * dec + s * mag_m / den
+        for which, k, mag in (("p", 14, mag_p), ("m", 4, mag_m), ("v", 4, mag_v)):
+            yield n, which, k, mag
+
+
+def run_adamw(model, params, dtype, start, g, lr, step, beta1=BETA1, beta2=BETA2, wd=WD):
+    """torch.optim.AdamW from model.py's configure_optimizers, from the
+    state start (zero moments for the first step), one step on g."""
+    import contextlib
+    import io
+    with torch.no_grad():
+        for n, prm in params.items():
+            prm.copy_(torch.tensor(start["p"][n], dtype=dtype))
+    set_grads(params, g, dtype)
+    with contextlib.redirect_stdout(io.StringIO()):
+        opt = model.configure_optimizers(wd, lr, (beta1, beta2), "cpu")
+    if step > 1:
+        for n, prm in params.items():
+            opt.state[prm] = {"step": torch.tensor(float(step - 1)),
+                              "exp_avg": torch.tensor(start["m"][n], dtype=dtype),
+                              "exp_avg_sq": torch.tensor(start["v"][n], dtype=dtype)}
+    opt.step()
+    return {"p": {n: prm.detach().double().numpy() for n, prm in params.items()},
+            "m": {n: opt.state[prm]["exp_avg"].double().numpy() for n, prm in params.items()},
+            "v": {n: opt.state[prm]["exp_avg_sq"].double().numpy() for n, prm in params.items()}}
+
+
 def optimizer(checkpoint, ours_text, d):
     """What `llamada_dump optimizer` computes, from torch itself: the
     schedule from train.py's get_lr; clipping from clip_grad_norm_ and the
     steps from torch.optim.AdamW as model.py's configure_optimizers builds
     it (its groups decide what decays), both in float64 on llamada's own
     float32 inputs, step 2 from llamada's step-1 state. Each element of
-    llamada's results within gamma_k times a magnitude (below) of torch's
+    llamada's results within gamma_k times a magnitude (above) of torch's
     float64 one; torch's float32 AdamW within the same bounds (a check on
     the oracle). Prints the worst ratio per tensor; scripts/check.ps1
     requires at most 1."""
-    import contextlib
-    import io
     lines = [l.split() for l in open(ours_text)]
-    beta1, beta2, eps, wd = 0.9, 0.95, 1e-8, 0.1
 
     # the schedule: train.py's own value, against llamada's double
     for w in (w for w in lines if w[0] == "lr" and len(w) == 4):
@@ -851,13 +931,6 @@ def optimizer(checkpoint, ours_text, d):
     hexval = {(w[0], w[1]): struct.unpack(">d", bytes.fromhex(w[-1]))[0]
               for w in lines if w[0] in ("clip", "step")}
 
-    def gamma(k):
-        return k * U / (1 - k * U)
-
-    def worst(ours, exact, k, mag):
-        r = np.abs(ours - exact) / (gamma(k) * mag + 2.0 ** -147)
-        return float(np.max(r)), int(np.sum(r > 1))
-
     model64 = load(checkpoint)[0].double()
     model32 = load(checkpoint)[0]
     shared = model64.output.weight is model64.tok_embeddings.weight
@@ -866,64 +939,16 @@ def optimizer(checkpoint, ours_text, d):
     def files(name):
         return dict(read_gradients(f"{d}/{name}.bin", model32, shared))
 
-    def set_grads(params, grads, dtype):
-        for n, p in params.items():
-            p.grad = torch.tensor(grads[n], dtype=dtype)
-
     # Clipping: k = 2 over |g| c (the coefficient, rounded once from
     # double, and the product). The norm, summed in double, within 1e-12.
     def clip(step, max_norm):
         raw, ours = files(f"g{step}_raw"), files(f"g{step}")
-        set_grads(p64, raw, torch.float64)
-        total = float(torch.nn.utils.clip_grad_norm_(list(p64.values()), max_norm))
-        c = min(1.0, max_norm / (total + 1e-6))
+        total, exact, c = clip_exact(p64, raw, max_norm)
         print(f"clip {step} ours {hexval[('clip', str(step))]!r} exact {total!r}")
-        for n, p in p64.items():
-            r, over = worst(ours[n], p.grad.numpy(), 2, np.abs(raw[n]) * c)
+        for n in p64:
+            r, over = worst(ours[n], exact[n], 2, np.abs(raw[n]) * c)
             print(f"bound clip{step} {n} worst {r!r} over {over}")
         return ours
-
-    # AdamW, from the state before (p, m, v) and llamada's clipped g, with
-    # t the step, s = lr / (1 - beta1 ** t), r = (1 - beta2 ** t) ** 0.5,
-    # d = 1 - lr wd: each leaf's roundings along its path (the constants
-    # rounded once from double count as one each):
-    #   m' = m + (1 - beta1)(g - m)        k = 4 over |m| + (1 - beta1)(|g| + |m|)
-    #   v' = v beta2 + ((1 - beta2) g) g   k = 4 over beta2 v + (1 - beta2) g^2
-    #   den = sqrt (v') / r + eps          (v' within gamma_4: den within gamma_6)
-    #   p' = p d + (-s m') / den           k = 14 over s |m'|_mag / den, and
-    #                                      k = 3 over |p| d, given apart
-    def check_step(step, lr, before, g, after, label):
-        p, m, v = before
-        t = step
-        s, r = lr / (1 - beta1 ** t), (1 - beta2 ** t) ** 0.5
-        for n in p:
-            dec = 1 - lr * (wd if p[n].ndim >= 2 else 0.0)
-            mag_m = np.abs(m[n]) + (1 - beta1) * (np.abs(g[n]) + np.abs(m[n]))
-            mag_v = beta2 * np.abs(v[n]) + (1 - beta2) * g[n] * g[n]
-            den = np.sqrt(after["v"][n]) / r + eps
-            mag_p = gamma(3) / gamma(14) * np.abs(p[n]) * dec + s * mag_m / den
-            for which, k, mag in (("p", 14, mag_p), ("m", 4, mag_m), ("v", 4, mag_v)):
-                yield n, which, k, mag
-
-    def run_torch(params, dtype, start, g, lr, step):
-        """torch.optim.AdamW from configure_optimizers, from the state
-        start (None for the first step), one step on g."""
-        model = model64 if dtype == torch.float64 else model32
-        with torch.no_grad():
-            for n, prm in params.items():
-                prm.copy_(torch.tensor(start["p"][n], dtype=dtype))
-        set_grads(params, g, dtype)
-        with contextlib.redirect_stdout(io.StringIO()):
-            opt = model.configure_optimizers(wd, lr, (beta1, beta2), "cpu")
-        if step > 1:
-            for n, prm in params.items():
-                opt.state[prm] = {"step": torch.tensor(float(step - 1)),
-                                  "exp_avg": torch.tensor(start["m"][n], dtype=dtype),
-                                  "exp_avg_sq": torch.tensor(start["v"][n], dtype=dtype)}
-        opt.step()
-        return {"p": {n: prm.detach().double().numpy() for n, prm in params.items()},
-                "m": {n: opt.state[prm]["exp_avg"].double().numpy() for n, prm in params.items()},
-                "v": {n: opt.state[prm]["exp_avg_sq"].double().numpy() for n, prm in params.items()}}
 
     weights = {n: prm.detach().double().numpy().copy() for n, prm in p64.items()}
     zeros = {n: np.zeros_like(a) for n, a in weights.items()}
@@ -931,16 +956,190 @@ def optimizer(checkpoint, ours_text, d):
     for step, max_norm in ((1, 1.0), (2, 1000.0)):
         g = clip(step, max_norm)
         lr = hexval[("step", str(step))]
-        exact = run_torch(p64, torch.float64, start, g, lr, step)
-        pt32 = run_torch(p32, torch.float32, start, g, lr, step)
+        exact = run_adamw(model64, p64, torch.float64, start, g, lr, step)
+        pt32 = run_adamw(model32, p32, torch.float32, start, g, lr, step)
         ours = {w: files(f"step{step}.{w}") for w in ("p", "m", "v")}
-        for n, which, k, mag in check_step(step, lr, (start["p"], start["m"], start["v"]), g, exact, ""):
+        for n, which, k, mag in step_bounds(step, lr, (start["p"], start["m"], start["v"]), g, exact):
             r, over = worst(ours[which][n], exact[which][n], k, mag)
             print(f"adamw {step} {n} {which} worst {r!r} over {over}")
             r, over = worst(pt32[which][n], exact[which][n], k, mag)
             print(f"torch32 {step} {n} {which} worst {r!r} over {over}")
         # step 2 starts from llamada's own step-1 state
         start = {w: {n: a.astype(np.float64) for n, a in ours[w].items()} for w in ("p", "m", "v")}
+
+
+# ---------------------------------------------------------------- training
+
+def train_config(overrides):
+    """The settings train.py's loop uses (lines 39-72), with lr_decay_iters
+    = max_iters and min_lr = 0.0 as lines 82-83 fix them, overridden as
+    configurator.py overrides them (lines 28-47): --key=value, the value
+    through literal_eval, its type the default's."""
+    from ast import literal_eval
+    config = dict(batch_size=128, gradient_accumulation_steps=4, learning_rate=5e-4,
+                  max_iters=100000, weight_decay=1e-1, beta1=0.9, beta2=0.95,
+                  grad_clip=1.0, decay_lr=True, warmup_iters=1000)
+    for arg in overrides:
+        assert arg.startswith('--')
+        key, val = arg.split('=')
+        key = key[2:]
+        if key in config:
+            try:
+                attempt = literal_eval(val)
+            except (SyntaxError, ValueError):
+                attempt = val
+            assert type(attempt) == type(config[key])
+            config[key] = attempt
+        else:
+            raise ValueError(f"Unknown config key: {key}")
+    config["lr_decay_iters"] = config["max_iters"]
+    config["min_lr"] = 0.0
+    return config
+
+
+def relerr(ours, exact):
+    """|ours - exact| over |exact|, in L2 and at the largest element."""
+    scale_2, scale_max = np.linalg.norm(exact), np.max(np.abs(exact))
+    return (float(np.linalg.norm(ours - exact) / scale_2) if scale_2 else 0.0,
+            float(np.max(np.abs(ours - exact)) / scale_max) if scale_max else 0.0)
+
+
+def training(checkpoint, coefficients, shard, windows_file, ours_text, d, *overrides):
+    """What `llamada_train train -dump` computes, iteration by iteration,
+    each from llamada's own state before it (its weights and moments, as
+    llamada wrote them): train.py's micro-steps (lines 268-282) on model.py
+    in float64, made to compute llamada's forward as in gradients(), on
+    the windows PretokDataset yields in that order (lines 210-223), give
+    the exact gradient before clipping and each window's loss; clipping
+    and the AdamW step as in optimizer(), on llamada's own gradient; the
+    learning rate from train.py's get_lr. The settings are train.py's with
+    the --key=value overrides, read as its configurator reads them. Prints
+    the errors; scripts/check.ps1 holds the tolerances."""
+    import copy
+    cfg = train_config(overrides)
+    batch_size, accum = cfg["batch_size"], cfg["gradient_accumulation_steps"]
+    model32, w = load(checkpoint)
+    shared = model32.output.weight is model32.tok_embeddings.weight
+    rope = read_rope(coefficients)
+    hs, seq_len = model32.params.dim // model32.params.n_heads, model32.params.max_seq_len
+    with torch.no_grad():
+        model32.freqs_cos.copy_(torch.tensor(np.stack([rope[(hs, p)][0] for p in range(seq_len)])))
+        model32.freqs_sin.copy_(torch.tensor(np.stack([rope[(hs, p)][1] for p in range(seq_len)])))
+    for module in model32.modules():
+        if type(module).__name__ == "RMSNorm":
+            module.eps = float(np.float32(1e-5))
+    model64 = copy.deepcopy(model32).double()
+    p64 = named_params(model64)
+
+    # the windows, as PretokDataset cuts them, and train.py's batches of them
+    with open(windows_file, encoding="ascii") as f:
+        lines = f.read().split("\n")
+    max_seq_len = int(lines[0].split()[1])
+    starts = [int(s) for s in lines[1:] if s]
+    m = np.memmap(shard, dtype=np.uint16, mode="r")
+
+    def window(k):
+        start = starts[k]
+        end = start + max_seq_len + 1
+        chunk = torch.from_numpy((m[start:end]).astype(np.int64))
+        return chunk[:-1], chunk[1:]
+
+    def iter_batches():  # Task.iter_batches: batch_size windows stacked
+        k = 0
+        while True:
+            xs, ys = zip(*(window(k + b) for b in range(batch_size)))
+            yield torch.stack(xs), torch.stack(ys)
+            k += batch_size
+
+    train_batch_iter = iter_batches()
+
+    ours = [l.split() for l in open(ours_text)]
+    # "iter <it> window <k> start <s> loss <l>", keyed by (it, k)
+    ours_start = {(int(w[1]), int(w[3])): int(w[5]) for w in ours if w[:1] == ["iter"] and w[2] == "window"}
+    ours_loss = {(int(w[1]), int(w[3])): float(w[7]) for w in ours if w[:1] == ["iter"] and w[2] == "window"}
+    ours_step = {int(w[1]): w for w in ours if w[:1] == ["iter"] and w[2] == "lr"}
+
+    def hexval(h):
+        return struct.unpack(">d", bytes.fromhex(h))[0]
+
+    def files(name):
+        return dict(read_gradients(f"{d}/{name}.bin", model32, shared))
+
+    def gradient_at(params, micro_batches):
+        """train.py's micro-steps at the weights params: the gradient they
+        leave, and each window's loss."""
+        with torch.no_grad():
+            for n, prm in p64.items():
+                prm.copy_(torch.tensor(params[n], dtype=torch.float64))
+        model64.zero_grad(set_to_none=True)
+        losses = []
+        for X, Y in micro_batches:
+            with Patched():
+                logits = model64(X, Y)
+                loss = model64.last_loss
+                loss = loss / accum
+            loss.backward()
+            for b in range(len(X)):
+                losses.append(float(F.cross_entropy(logits[b].detach(), Y[b])))
+        return {n: p.grad.detach().numpy().copy() for n, p in p64.items()}, losses
+
+    weights = {n: prm.detach().double().numpy().copy() for n, prm in p64.items()}
+    zeros = {n: np.zeros_like(a) for n, a in weights.items()}
+    start = {"p": weights, "m": zeros, "v": zeros}
+    first_window = 1
+    for it in sorted(ours_step):
+        micro = [next(train_batch_iter) for _ in range(accum)]
+        exact, losses = gradient_at(start["p"], micro)
+        for j, l in enumerate(losses):
+            k = first_window + j
+            # where llamada's window k of this iteration started (-1: it
+            # read no window k), and where train.py's does
+            print(f"start {it} {k} ours {ours_start.get((it, k), -1)} theirs {starts[k - 1]}")
+            if (it, k) in ours_loss:
+                print(f"loss {it} {k} ours {ours_loss[(it, k)]!r} exact {l!r}")
+        first_window += len(losses)
+        raw = files(f"iter{it}.g_raw")
+        for n in p64:
+            l2, mx = relerr(raw[n], exact[n])
+            print(f"grad {it} {n} l2 {l2!r} max {mx!r}")
+        exact_norm = math.sqrt(math.fsum(float(np.sum(e * e)) for e in exact.values()))
+        ours_norm = hexval(ours_step[it][5])
+        print(f"norm {it} ours {ours_norm!r} exact {exact_norm!r}")
+        if it > 0:
+            # what the step changed: the same micro-steps at the checkpoint's
+            # weights, against the exact gradient at llamada's
+            before, _ = gradient_at(weights, micro)
+            diff = math.sqrt(math.fsum(float(np.sum((exact[n] - before[n]) ** 2)) for n in p64))
+            print(f"moved {it} {diff / exact_norm!r}")
+
+        # clipping, on llamada's own gradient
+        if cfg["grad_clip"] != 0.0:
+            total, clipped, c = clip_exact(p64, raw, cfg["grad_clip"])
+            print(f"clip {it} ours {ours_norm!r} exact {total!r} coefficient {c!r} "
+                  f"ours_clipped {ours_step[it][7]}")
+            g = files(f"iter{it}.g")
+            for n in p64:
+                r, over = worst(g[n], clipped[n], 2, np.abs(raw[n]) * c)
+                print(f"bound clip{it} {n} worst {r!r} over {over}")
+        else:
+            g = raw
+
+        # the learning rate, train.py's get_lr (or learning_rate)
+        lr = hexval(ours_step[it][3])
+        theirs = (lifted_get_lr(it, cfg["learning_rate"], cfg["warmup_iters"],
+                                cfg["lr_decay_iters"], cfg["min_lr"])
+                  if cfg["decay_lr"] else cfg["learning_rate"])
+        print(f"lr {it} ours {lr!r} theirs {theirs!r}")
+
+        # AdamW from llamada's state before, on its clipped gradient
+        after = run_adamw(model64, p64, torch.float64, start, g, lr, it + 1,
+                          cfg["beta1"], cfg["beta2"], cfg["weight_decay"])
+        ours_after = {x: files(f"iter{it}.{x}") for x in ("p", "m", "v")}
+        for n, which, k, mag in step_bounds(it + 1, lr, (start["p"], start["m"], start["v"]), g, after,
+                                            cfg["beta1"], cfg["beta2"], EPS, cfg["weight_decay"]):
+            r, over = worst(ours_after[which][n], after[which][n], k, mag)
+            print(f"adamw {it} {n} {which} worst {r!r} over {over}")
+        start = {x: {n: a.astype(np.float64) for n, a in ours_after[x].items()} for x in ("p", "m", "v")}
 
 
 # -------------------------------------------------------------- validation
@@ -984,6 +1183,8 @@ if __name__ == "__main__":
         optimizer(*sys.argv[2:])
     elif len(sys.argv) == 5 and sys.argv[1] == "validation":
         validation(*sys.argv[2:])
+    elif len(sys.argv) >= 8 and sys.argv[1] == "training":
+        training(*sys.argv[2:])
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"
                  "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>\n"

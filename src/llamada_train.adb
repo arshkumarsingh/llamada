@@ -1,9 +1,12 @@
 with Ada.Command_Line;
+with Ada.Containers.Indefinite_Vectors;
 with Ada.Exceptions;
 with Ada.IO_Exceptions;
 with Ada.Real_Time;
 with Ada.Strings.Fixed;
 with Ada.Text_IO;
+with Ada.Unchecked_Conversion;
+with Interfaces;
 with System.Multiprocessors;
 
 with Llamada.Data;
@@ -13,10 +16,11 @@ with Llamada.Math;
 with Llamada.Model;
 with Llamada.Shapes;
 with Llamada.Tokenizer;
+with Llamada.Trainer;
 with Llamada.Training;
 
---  llama2.c's training scripts on llamada's engine, so far their data and
---  evaluation (README: Training data):
+--  llama2.c's training scripts on llamada's engine, so far their data, the
+--  evaluation and the training loop (README: Training data):
 --
 --    llamada_train pretokenize <checkpoint.bin> <tokenizer.bin> <stories>
 --                              <shard.bin> [-j <tasks>]
@@ -30,14 +34,40 @@ with Llamada.Training;
 --
 --  train.py's estimate_loss on the windows listed (Llamada.Evaluation):
 --  "window <k> start <s> loss <loss>" for each, then their mean and its
---  standard error.  -j sets how many tasks run at once (by default, one
---  per processor); the output is the same whatever it is.
+--  standard error.
+--
+--    llamada_train train <checkpoint.bin> <shard.bin> <windows.txt>
+--                        [--<setting>=<value> ...] [-iters <n>]
+--                        [-dump <dir>] [-j <tasks>]
+--
+--  train.py's training loop (Llamada.Trainer), from the checkpoint's
+--  weights with AdamW's moments at zero, on the windows listed, in order:
+--  iteration K reads windows K * n + 1 .. (K + 1) * n, n being batch_size
+--  * gradient_accumulation_steps.  The settings are train.py's, given as
+--  its configurator takes them (--learning_rate=5e-5), with its defaults:
+--  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
+--  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters.  It runs
+--  iterations 0 .. max_iters, as train.py does, or the first n with
+--  -iters n.  Each iteration prints train.py's log line (its loss being
+--  the last micro-step's batch mean), and its times to standard error.
+--  -dump writes, into <dir>, each window's loss and each iteration's
+--  exact learning rate and norm to standard output, and as float32 files
+--  in the checkpoint's order: iter<k>.g_raw.bin, the gradient before
+--  clipping, iter<k>.g.bin after, and iter<k>.p.bin, .m.bin and .v.bin,
+--  the weights and moments after the step (scripts/check.ps1, piece
+--  "training").  Nothing is saved otherwise: writing a checkpoint is not
+--  done yet.
+--
+--  -j sets how many tasks run at once (by default, one per processor);
+--  standard output is the same whatever it is.
 procedure Llamada_Train is
    use Ada.Command_Line;
    use Ada.Text_IO;
    use type Ada.Real_Time.Time;
 
    Usage_Error : exception;
+   --  A setting train.py wouldn't run with; the message says which.
+   Setting_Error : exception;
 
    procedure Usage is
    begin
@@ -47,17 +77,31 @@ procedure Llamada_Train is
          & " <stories> <shard.bin> [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train eval <checkpoint.bin> <shard.bin>"
-         & " <windows.txt> [-j <tasks>]");
+         & " <windows.txt> [-j <tasks>]"
+         & ASCII.LF
+         & "       llamada_train train <checkpoint.bin> <shard.bin>"
+         & " <windows.txt> [--<setting>=<value> ...]"
+         & ASCII.LF
+         & "                           [-iters <n>] [-dump <dir>]"
+         & " [-j <tasks>]");
       Set_Exit_Status (Failure);
    end Usage;
 
    function Trim (S : String) return String is
      (Ada.Strings.Fixed.Trim (S, Ada.Strings.Left));
 
-   --  The positional arguments, and -j's value if it is last.
-   Positional : Natural := Argument_Count;
+   package String_Vectors is new Ada.Containers.Indefinite_Vectors
+     (Positive, String);
+
+   --  The command line: positional arguments, train.py's settings
+   --  (--name=value) and llamada's own options.
+   Positional : String_Vectors.Vector;
+   Setting    : String_Vectors.Vector;
    Workers    : Positive :=
      Positive (System.Multiprocessors.Number_Of_CPUs);
+   Dump_Dir   : String_Vectors.Vector;  --  empty, or the one directory
+   Iters      : Natural := 0;           --  0: train.py's max_iters + 1
+   Iters_Set  : Boolean := False;
 
    Start : constant Ada.Real_Time.Time := Ada.Real_Time.Clock;
 
@@ -149,28 +193,283 @@ procedure Llamada_Train is
       end;
    end Eval;
 
-begin
-   if Positional >= 2 and then Argument (Positional - 1) = "-j" then
-      begin
-         Workers := Positive'Value (Argument (Positional));
-      exception
-         when Constraint_Error =>
-            raise Usage_Error;
-      end;
-      Positional := Positional - 2;
-   end if;
+   function Bits is new Ada.Unchecked_Conversion
+     (Long_Float, Interfaces.Unsigned_64);
 
-   if Positional = 5 and then Argument (1) = "pretokenize" then
-      Pretokenize (Argument (2), Argument (3), Argument (4), Argument (5));
-   elsif Positional = 4 and then Argument (1) = "eval" then
-      Eval (Argument (2), Argument (3), Argument (4));
+   --  A double's bits as 16 hex digits, for the checks to read exactly.
+   function Hex (X : Long_Float) return String is
+      use type Interfaces.Unsigned_64;
+      Hex_Digits : constant String := "0123456789ABCDEF";
+      B          : Interfaces.Unsigned_64 := Bits (X);
+      R          : String (1 .. 16);
+   begin
+      for I in reverse R'Range loop
+         R (I) := Hex_Digits (Natural (B mod 16) + 1);
+         B := B / 16;
+      end loop;
+      return R;
+   end Hex;
+
+   procedure Train_Loop (Checkpoint, Shard, Windows : String) is
+      Cfg : constant Llamada.Model.Config :=
+        Llamada.Model.Read_Config (Checkpoint);
+
+      package Shape is new Llamada.Shapes (Cfg);
+      package Engine is new Llamada.Engine (Shape);
+      package Tr is new Llamada.Training (Engine);
+      package Loop_Of is new Llamada.Trainer (Tr);
+
+      package Real_IO is new Ada.Text_IO.Float_IO (Llamada.Real);
+      package Long_IO is new Ada.Text_IO.Float_IO (Long_Float);
+
+      Set : Loop_Of.Settings;
+
+      --  One --name=value of the command line into Set.
+      procedure Apply (S : String) is
+         Eq : constant Natural := Ada.Strings.Fixed.Index (S, "=");
+      begin
+         if Eq = 0 then
+            raise Setting_Error with S & ": not --<setting>=<value>";
+         end if;
+         declare
+            Name  : constant String := S (S'First + 2 .. Eq - 1);
+            Value : constant String := S (Eq + 1 .. S'Last);
+         begin
+            if Name = "batch_size" then
+               Set.Batch_Size := Positive'Value (Value);
+            elsif Name = "gradient_accumulation_steps" then
+               Set.Gradient_Accumulation_Steps := Positive'Value (Value);
+            elsif Name = "max_iters" then
+               Set.Max_Iters := Natural'Value (Value);
+            elsif Name = "warmup_iters" then
+               Set.Warmup_Iters := Natural'Value (Value);
+            elsif Name = "learning_rate" then
+               Set.Learning_Rate := Long_Float'Value (Value);
+            elsif Name = "weight_decay" then
+               Set.Weight_Decay := Long_Float'Value (Value);
+            elsif Name = "beta1" then
+               Set.Beta1 := Long_Float'Value (Value);
+            elsif Name = "beta2" then
+               Set.Beta2 := Long_Float'Value (Value);
+            elsif Name = "grad_clip" then
+               Set.Grad_Clip := Long_Float'Value (Value);
+            elsif Name = "decay_lr" and then Value = "True" then
+               Set.Decay_LR := True;
+            elsif Name = "decay_lr" and then Value = "False" then
+               Set.Decay_LR := False;
+            elsif Name = "decay_lr" then
+               raise Setting_Error with S & ": decay_lr is True or False";
+            else
+               raise Setting_Error with
+                 S & ": not one of train.py's settings that llamada_train"
+                 & " takes";
+            end if;
+         exception
+            when Constraint_Error =>
+               raise Setting_Error with S & ": not a value for " & Name;
+         end;
+      end Apply;
+
+      --  A number as Python's format () writes it: "{:.4f}", "{:e}".
+      function Fixed_4 (X : Long_Float) return String is
+         Buffer : String (1 .. 40);
+      begin
+         Long_IO.Put (Buffer, X, Aft => 4, Exp => 0);
+         return Trim (Buffer);
+      end Fixed_4;
+
+      function Scientific (X : Long_Float) return String is
+         Buffer : String (1 .. 40);
+      begin
+         Long_IO.Put (Buffer, X, Aft => 6, Exp => 3);
+         for C of Buffer loop
+            if C = 'E' then
+               C := 'e';
+            end if;
+         end loop;
+         return Trim (Buffer);
+      end Scientific;
+
+      W, G        : Engine.Weights;
+      State       : Tr.Optimizer_State;
+      Space       : Loop_Of.Workspace_Ref;
+      Ids         : Llamada.Data.Id_Array_Ref;
+      Starts      : Llamada.Data.Start_Array_Ref;
+      Max_Seq_Len : Positive;
+   begin
+      for S of Setting loop
+         Apply (S);
+      end loop;
+      if Set.Grad_Clip < 0.0 then
+         raise Setting_Error with "grad_clip is 0 (no clipping) or more";
+      end if;
+      if Set.Decay_LR and then Set.Max_Iters <= Set.Warmup_Iters then
+         raise Setting_Error with
+           "with decay_lr, max_iters must be more than warmup_iters:"
+           & " train.py's get_lr divides by their difference";
+      end if;
+
+      declare
+         Per     : constant Positive := Loop_Of.Windows_Per_Iteration (Set);
+         Runs    : constant Positive :=
+           (if Iters_Set then Iters else Set.Max_Iters + 1);
+         Tasks   : constant Positive := Positive'Min (Workers, Per);
+         --  Every position of every window of an iteration: the loss's
+         --  mean over a micro-step's batch, divided by
+         --  gradient_accumulation_steps.
+         Count   : constant Positive := Per * Cfg.Seq_Len;
+         Dumping : constant Boolean := not Dump_Dir.Is_Empty;
+      begin
+         Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts);
+         if Max_Seq_Len /= Cfg.Seq_Len then
+            raise Llamada.Data.Format_Error with
+              Windows & ": windows of" & Max_Seq_Len'Image
+              & " positions, but the model's context is" & Cfg.Seq_Len'Image;
+         end if;
+         if Starts'Length < Runs * Per then
+            raise Setting_Error with
+              Windows & ":" & Starts'Length'Image & " windows, but"
+              & Runs'Image & " iterations of" & Per'Image & " read"
+              & Positive'Image (Runs * Per);
+         end if;
+         Llamada.Data.Read_Shard (Shard, Ids);
+         Engine.Load (Checkpoint, W);
+         Tr.Allocate_Gradients (W, G);
+         Tr.Allocate (W, State);
+         Loop_Of.Allocate (W, Tasks, Space);
+
+         for It in 0 .. Runs - 1 loop
+            declare
+               First   : constant Positive := Starts'First + It * Per;
+               Batch   : Llamada.Data.Start_Array renames
+                 Starts (First .. First + Per - 1);
+               Name    : constant String :=
+                 (if Dumping then Dump_Dir (1) & "/iter" & Trim (It'Image)
+                  else "");
+               Losses  : Loop_Of.Loss_Array (Batch'Range);
+               Spent   : Loop_Of.Times;
+               Norm    : Long_Float;
+               Clipped : Boolean;
+               LR      : Long_Float;
+               Began   : constant Duration := Seconds;
+               Last    : Long_Float := 0.0;
+            begin
+               Loop_Of.Batch_Gradient
+                 (W, Ids.all, Batch, Count, Space.all, Tasks, G, Losses,
+                  Spent);
+               if Dumping then
+                  for K in Batch'Range loop
+                     Put ("iter " & Trim (It'Image) & " window "
+                          & Trim (K'Image) & " start "
+                          & Trim (Batch (K)'Image) & " loss ");
+                     Real_IO.Put (Losses (K), Fore => 1, Aft => 8, Exp => 3);
+                     New_Line;
+                  end loop;
+                  Engine.Write_Tensors (Name & ".g_raw.bin", G);
+               end if;
+               Loop_Of.Clip (Set, G, Norm, Clipped);
+               if Dumping then
+                  Engine.Write_Tensors (Name & ".g.bin", G);
+               end if;
+               LR := Loop_Of.Learning_Rate (Set, It);
+               Loop_Of.Step (Set, W, G, State, LR);
+               if Dumping then
+                  Engine.Write_Tensors (Name & ".p.bin", W);
+                  Engine.Write_Tensors (Name & ".m.bin", State.M);
+                  Engine.Write_Tensors (Name & ".v.bin", State.V);
+                  Put_Line ("iter " & Trim (It'Image) & " lr " & Hex (LR)
+                            & " norm " & Hex (Norm) & " clipped "
+                            & (if Clipped then "1" else "0"));
+               end if;
+
+               --  train.py's log line, its loss the last micro-step's
+               --  batch mean (loss.item () * gradient_accumulation_steps).
+               for K in Batch'Last - Set.Batch_Size + 1 .. Batch'Last loop
+                  Last := Last + Long_Float (Losses (K));
+               end loop;
+               Last := Last / Long_Float (Set.Batch_Size);
+               Put_Line (Trim (It'Image) & " | loss " & Fixed_4 (Last)
+                         & " | lr " & Scientific (LR) & " | norm "
+                         & Fixed_4 (Norm));
+               Put_Line
+                 (Standard_Error,
+                  "iter" & It'Image & ":" & Per'Image & " windows in"
+                  & Duration'Image (Seconds - Began) & " s with" & Tasks'Image
+                  & " tasks; per window, forward"
+                  & Duration'Image (Spent.Forward / Per) & " s, backward"
+                  & Duration'Image (Spent.Backward / Per) & " s");
+            end;
+         end loop;
+         Put_Line
+           (Standard_Error,
+            "llamada_train: the trained weights are not saved (writing a"
+            & " checkpoint is not done yet)");
+      end;
+   end Train_Loop;
+
+begin
+   declare
+      I : Positive := 1;
+   begin
+      while I <= Argument_Count loop
+         declare
+            A : constant String := Argument (I);
+         begin
+            if A = "-j" or else A = "-dump" or else A = "-iters" then
+               if I = Argument_Count then
+                  raise Usage_Error;
+               end if;
+               declare
+                  V : constant String := Argument (I + 1);
+               begin
+                  if A = "-j" then
+                     Workers := Positive'Value (V);
+                  elsif A = "-dump" then
+                     Dump_Dir.Append (V);
+                  else
+                     Iters := Positive'Value (V);
+                     Iters_Set := True;
+                  end if;
+               exception
+                  when Constraint_Error =>
+                     raise Usage_Error;
+               end;
+               I := I + 2;
+            elsif A'Length > 2 and then A (A'First .. A'First + 1) = "--" then
+               Setting.Append (A);
+               I := I + 1;
+            else
+               Positional.Append (A);
+               I := I + 1;
+            end if;
+         end;
+      end loop;
+   end;
+
+   if Positional.Is_Empty or else Natural (Dump_Dir.Length) > 1 then
+      raise Usage_Error;
+   elsif Positional (1) /= "train"
+     and then (not Setting.Is_Empty or else Iters_Set
+               or else not Dump_Dir.Is_Empty)
+   then
+      raise Usage_Error;
+   elsif Natural (Positional.Length) = 5
+     and then Positional (1) = "pretokenize"
+   then
+      Pretokenize
+        (Positional (2), Positional (3), Positional (4), Positional (5));
+   elsif Natural (Positional.Length) = 4 and then Positional (1) = "eval" then
+      Eval (Positional (2), Positional (3), Positional (4));
+   elsif Natural (Positional.Length) = 4 and then Positional (1) = "train" then
+      Train_Loop (Positional (2), Positional (3), Positional (4));
    else
       raise Usage_Error;
    end if;
 exception
    when Usage_Error =>
       Usage;
-   when E : Llamada.Model.Format_Error
+   when E : Setting_Error
+          | Llamada.Model.Format_Error
           | Llamada.Tokenizer.Format_Error
           | Llamada.Data.Format_Error
           | Ada.IO_Exceptions.Name_Error =>

@@ -59,6 +59,13 @@ package Llamada.Engine is
    --  instantiated with.
    procedure Load (Path : String; W : out Weights);
 
+   --  Write every tensor of X to the file File_Name as float32 in memory
+   --  order, in the checkpoint's order (run.c's memory_map_weights), each
+   --  once, without the header or the RoPE tables: weights, gradients and
+   --  AdamW's moments as the training checks read them.
+   procedure Write_Tensors (File_Name : String; X : Weights)
+     with Pre => X.Layers /= null;
+
    type Cache_Array is array (Layer_Index) of Cache_Ref;
    type Cache_Array_Ref is access Cache_Array;
 

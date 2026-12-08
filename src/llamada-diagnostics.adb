@@ -1,5 +1,4 @@
 with Ada.Characters.Handling;
-with Ada.Streams.Stream_IO;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
@@ -1477,57 +1476,6 @@ package body Llamada.Diagnostics is
       Read_Sequences (Sequences, V, C.Seq_Len + 1);
    end Dump_Loss;
 
-   --  Every tensor of X as float32 in memory order, in the checkpoint's
-   --  order (run.c's memory_map_weights), without its header or the RoPE
-   --  tables: the files of the "gradients" and "optimizer" pieces.
-   generic
-      with package E is new Llamada.Engine (<>);
-   procedure Write_Weights (File_Name : String; X : E.Weights);
-
-   procedure Write_Weights (File_Name : String; X : E.Weights) is
-      use E.S;
-      use type E.Vocab_Dim_Ref;
-      package SIO renames Ada.Streams.Stream_IO;
-      F : SIO.File_Type;
-      S : SIO.Stream_Access;
-   begin
-      SIO.Create (F, SIO.Out_File, File_Name);
-      S := SIO.Stream (F);
-      Vocab_Dim_Matrix'Write (S, X.Token_Embedding.all);
-      for LG of X.Layers.all loop
-         Dim_Array'Write (S, LG.RMS_Att.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Dim_Matrix'Write (S, LG.Wq.all);
-      end loop;
-      for LG of X.Layers.all loop
-         KV_Dim_Matrix'Write (S, LG.Wk.all);
-      end loop;
-      for LG of X.Layers.all loop
-         KV_Dim_Matrix'Write (S, LG.Wv.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Dim_Matrix'Write (S, LG.Wo.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Array'Write (S, LG.RMS_FFN.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Hidden_Dim_Matrix'Write (S, LG.W1.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Hidden_Matrix'Write (S, LG.W2.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Hidden_Dim_Matrix'Write (S, LG.W3.all);
-      end loop;
-      Dim_Array'Write (S, X.RMS_Final.all);
-      if X.Classifier /= X.Token_Embedding then
-         Vocab_Dim_Matrix'Write (S, X.Classifier.all);
-      end if;
-      SIO.Close (F);
-   end Write_Weights;
-
    procedure Dump_Gradients
      (Path : String; C : Config; Sequences, Prefix : String)
    is
@@ -1543,7 +1491,8 @@ package body Llamada.Diagnostics is
 
       procedure Put_Vocab is new Put_Case (Vocab_Index, Vocab_Array);
 
-      procedure Write is new Write_Weights (Engine);
+      procedure Write (File_Name : String; X : Engine.Weights)
+        renames Engine.Write_Tensors;
 
       --  Sequence Seq: inputs Ids (1 .. N), targets Ids (2 .. N + 1).
       procedure Run (Seq : Positive; Ids : Id_Array) is
@@ -1588,7 +1537,8 @@ package body Llamada.Diagnostics is
 
       function Bits64 is new Ada.Unchecked_Conversion
         (Long_Float, Unsigned_64);
-      procedure Write is new Write_Weights (Engine);
+      procedure Write (File_Name : String; X : Engine.Weights)
+        renames Engine.Write_Tensors;
 
       W, G1, G2 : Engine.Weights;
       A         : Train.Activations;

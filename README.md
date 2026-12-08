@@ -65,7 +65,15 @@ error 0.0022) over the 12,800 windows `train.py` evaluates, against the
 batch of 128 of those 12,800). And the backward pass is faster: its
 input gradients read the weights in memory order and give the same
 bits, and a window's forward and backward passes take 0.61 of the
-time they took (see "Speed"). Next: training steps on TinyStories.
+time they took (see "Speed"). And `llamada_train train` runs
+`train.py`'s training loop, an iteration at a time: the gradient of a
+batch of windows (its micro-steps, the loss divided by
+`gradient_accumulation_steps`) in tasks, added in window order so the
+result is the same bits for any number of tasks, then clipping, the rate
+and the AdamW step, with `train.py`'s settings and its command line;
+two iterations are within bounds of `model.py` and torch in float64 (the
+`training` check). Next: saving checkpoints and evaluating during a run,
+then the long runs, and the GPU.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -89,6 +97,7 @@ OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst 
 OK   optimizer 470 learning rates, norms and tensors within bounds of torch in float64 (worst at 0.76 of its bound); torch's own float32 AdamW at 0.73
 OK   stories  312 stories, 65065 ids match run.c's encode() byte for byte, with 1 and 8 tasks
 OK   validation 8 window losses and their mean within 1.2e-5 of model.py's; one task gives the same bits as eight
+OK   training 582 losses, gradients, norms, rates and steps of two iterations within bounds of model.py and torch in float64 (worst at 0.87 of its bound); the step moved the gradient 9.1e-1; one task gives the same bits as three
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -168,7 +177,11 @@ loaded in   24 ms
    - [x] A faster backward pass: `Matmul_Backward_Input` reads the
      weights in memory order, the same bits in both builds; a window in
      0.61 of the time
-   - [ ] Training runs on TinyStories; then the GPU
+   - [x] `train.py`'s training loop: `llamada_train train`, its iterations
+     within bounds of `model.py` and torch in float64, the same bits with
+     any number of tasks (both builds)
+   - [ ] Training runs on TinyStories (checkpoints saved, evaluation
+     during the run); then the GPU
 
 ## How it is checked
 
@@ -351,6 +364,38 @@ loaded in   24 ms
   bound, fixed before the first comparison. Meanwhile the first two
   windows run again with one task, the second on the activations the
   first left, and must give the same lines bit for bit.
+- **The training loop, against model.py and torch.** The `training`
+  piece runs `llamada_train train` on windows of those stories, as
+  `train.py`'s training batches would read them from its first training
+  shard (`tinystories_ref.py train-windows`): two iterations of two
+  micro-steps of two windows, at `train.py`'s rate of 5e-4 with no warmup
+  (5e-4, then 2.5e-4: neither 0, so the second gradient is taken where
+  the first step moved the weights), and `grad_clip` 12.0, between the
+  two iterations' norms (8.4 and 19.8, read from llamada alone before any
+  comparison), so one clips and one doesn't. With `-dump` it writes each
+  window's loss, each iteration's rate and norm, and every gradient
+  (before and after clipping), weight and moment. `torch_ref.py
+  training` takes each iteration from llamada's own state before it:
+  `train.py`'s micro-steps on `model.py` in float64 (`model(X, Y)`, the
+  loss divided by `gradient_accumulation_steps`, `backward()`, as
+  `gradients` patches it) give the exact gradient and losses; torch's
+  `clip_grad_norm_` and AdamW in float64, on llamada's own gradient, the
+  clipping and the step; `train.py`'s `get_lr`, the rate. Its settings
+  come from the same `--key=value` arguments, read as `train.py`'s
+  `configurator.py` reads them. Bounds, fixed before the first
+  comparison: each window's loss within 2e-4 (`validation`'s); each
+  gradient tensor within `gradients`' tolerances (each window's gradient
+  is `Backward`'s; the four are added in float32); the norm within 1e-4;
+  clipping, the rate and AdamW as `optimizer` bounds them; iteration 0
+  unclipped and 1 clipped, by llamada's account and torch's; and the
+  exact gradient at iteration 1 at least 1e-2 from the same windows' at
+  the checkpoint's weights (it is 0.91), so a step not taken would show.
+  Meanwhile the first iteration runs again with one task, and must write
+  the same files and lines, byte for byte, as with three: the windows'
+  gradients are added in window order, each as its turn comes, so the
+  sum doesn't depend on which task finished first. The piece passes on
+  stories15M and, once, on an untied copy whose classifier is a copy of
+  the embedding (592 comparisons, the classifier's among them).
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -569,7 +614,20 @@ loaded in   24 ms
   and the single-task comparison), the mean over one window more (by
   0.13), and every window read one id late, the weakest: x and y move
   together, 255 of 256 positions stay, and the first window moved only
-  4.0e-4, twice the bound (the others up to 4.9e-3).
+  4.0e-4, twice the bound (the others up to 4.9e-3). For `training`: the loss
+  not divided by `gradient_accumulation_steps`, or a window's mean over
+  its own positions rather than the batch's, failed 115 comparisons (the
+  gradients twice and four times what they should be); the gradient not
+  zeroed between iterations, 57; a tied model's embedding gradient added
+  twice, 6 (its error 100%); each iteration starting a window on rather
+  than an iteration's windows on, 60 (iteration 1 read no windows 6 to 8);
+  the next iteration's rate, 3 (the rates, and then the clipping, as the
+  weights moved less); no clipping, 61; and the windows' gradients added
+  as each finished rather than in window order, which every bound let
+  pass, failed only the one-task run's bits (all five files differ). A
+  window failing mid-batch, the first of three with an id the vocabulary
+  lacks while the others waited for its turn, stopped the run with a
+  message and exit code 1, after 13 seconds, rather than hanging.
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -789,6 +847,33 @@ the 1.072 published for stories15M. On the first batch, `model.py`'s
 window losses (`torch_ref.py validation`) are within 1.1e-5 of these. It took about an hour and a half
 with 24 tasks, in a release build. The windows vary from 0.54 to 2.86.
 
+Training reads `train.py`'s training split. Its batches come from the
+49 training shards in an order Python's `random` picks, `data26` first;
+only that shard is unpacked so far (100,000 stories, 20,668,097 ids):
+
+```powershell
+tar -xzf C:\llamada-data\TinyStories_all_data.tar.gz -C C:\llamada-data\TinyStories_all_data ./data26.json
+python -I tools\tinystories_ref.py stories $d\data26.json $d\data26.stories
+bin\llamada_train pretokenize models\stories15M.bin ref\llama2.c\tokenizer.bin $d\data26.stories $d\data26.bin
+python -I tools\tinystories_ref.py train-windows $d\data26.bin 512 $d\train_windows.txt
+bin\llamada_train train models\stories15M.bin $d\data26.bin $d\train_windows.txt --learning_rate=5e-5 --warmup_iters=10 --max_iters=1000 -iters 1
+```
+
+`train` takes `train.py`'s settings as its `configurator.py` takes them
+(`--name=value`), with its defaults (`batch_size` 128,
+`gradient_accumulation_steps` 4, `learning_rate` 5e-4, `warmup_iters`
+1000, `max_iters` 100,000, ...), and starts AdamW's moments at zero: the
+released checkpoint has none. The command above is the user's "gentle
+restart" for continuing stories15M (a tenth of `train.py`'s rate, a
+short warmup, cosine decay to 0), stopped after one iteration with
+`-iters`. That one iteration, 512 windows, took 799 seconds with 32
+tasks in a release build (one rough figure: each window's forward pass
+took 11.6 seconds of its task's time and its backward pass 33.4, with
+every core busy); its last micro-step's loss was 1.0820 and the norm
+0.70. At that pace `train.py`'s 100,000 iterations would take about two
+and a half years, which is why the GPU comes next. Nothing is saved yet:
+writing a checkpoint is the next piece of the loop.
+
 `tinystories.py` encodes with sentencepiece (`tokenizer.model`);
 llamada encodes with `run.c`'s `encode()` (`tokenizer.bin`), the user's
 choice over installing sentencepiece. `encode()` follows
@@ -842,6 +927,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, `Backward`, and `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
 | `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
 | `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss, in tasks |
+| `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order), clipping, the rate and the AdamW step, with `train.py`'s settings |
 | `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
@@ -851,10 +937,10 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
-| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize` and `eval` (`bin/llamada_train`) |
+| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize`, `eval` and `train` (`bin/llamada_train`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code; `rope_coefficients`: `run.c`'s RoPE cosines and sines for the `backward` piece's oracle; and `pretokenize`, stories encoded by `run.c`'s `encode()` |
-| `tools/tinystories_ref.py` | What needs Python's own functions, lifted from `tinystories.py`: the stories out of a shard's JSON, and the windows `train.py`'s batches read |
-| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, and the `validation` piece's window losses |
+| `tools/tinystories_ref.py` | What needs Python's own functions, lifted from `tinystories.py`: the stories out of a shard's JSON, and the windows `train.py`'s validation and training batches read |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, the `validation` piece's window losses, and the `training` piece's iterations of `train.py`'s loop |
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |

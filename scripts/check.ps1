@@ -29,7 +29,9 @@
 # The "stories" piece checks llamada_train's pretokenizer against run.c's
 # own encode(), byte for byte, on stories from TinyStories' validation
 # shard; "validation" checks llamada_train's evaluation, train.py's
-# estimate_loss, against model.py on windows of them. Both need the shard
+# estimate_loss, against model.py on windows of them; "training" checks
+# llamada_train's training loop, two iterations of train.py's, against
+# model.py and torch, and one task against three. They need the shard
 # (-Data; README: Training data).
 #
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
@@ -49,8 +51,8 @@
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
                  'forward', 'sequence', 'loss', 'backward', 'gradients',
-                 'optimizer', 'stories', 'validation', 'generate', 'sample',
-                 'decode', 'encode', 'text')]
+                 'optimizer', 'stories', 'validation', 'training', 'generate',
+                 'sample', 'decode', 'encode', 'text')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     # the token sequences "loss" and "gradients" run
@@ -66,7 +68,8 @@ Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
        'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'stories',
-       'validation', 'generate', 'sample', 'decode', 'encode', 'text'
+       'validation', 'training', 'generate', 'sample', 'decode', 'encode',
+       'text'
 # The training pieces' files (60 MB a tensor set) go outside OneDrive.
 $scratchDir = Join-Path $env:TEMP 'llamada-check'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
@@ -785,7 +788,167 @@ function Test-Validation {
     return @($bad, $n, $worst)
 }
 
+# The "training" piece: llamada_train train, train.py's training loop, on
+# windows of the stories above, pretokenized (tinystories_ref.py
+# train-windows: they stand for data26.bin, train.py's first training
+# shard), two iterations of two micro-steps of two windows, with three
+# tasks, every gradient, weight and moment written out (-dump); and at the
+# same time its first iteration with one task, which must write the same
+# files and lines, byte for byte. tools/torch_ref.py training takes each
+# iteration from llamada's own state before it: train.py's micro-steps on
+# model.py in float64 (made to compute llamada's forward, as for
+# "gradients") give the exact gradient before clipping and each window's
+# loss; torch's clip_grad_norm_ and AdamW in float64, on llamada's own
+# gradient, give the clipping and the step, as for "optimizer"; train.py's
+# get_lr gives the rate. The settings are train.py's but for batch_size 2,
+# gradient_accumulation_steps 2, max_iters 2 and warmup_iters 0 (rates
+# 5e-4 at iteration 0 and 2.5e-4 at 1, neither 0, so that the second
+# gradient is taken where the first step moved the weights), and grad_clip
+# 12.0, between the two iterations' norms (8.4 and 19.8, read from
+# llamada alone before any comparison), so that one clips and one doesn't.
+# Bounds, fixed before the first comparison:
+# - each window's loss within 2e-4 of the exact one, "validation"'s bound;
+# - each tensor's gradient, per layer, within "gradients"' tolerances (L2
+#   1e-4, the largest element's error 1e-3 of the largest): each window's
+#   gradient is Backward's, as checked there, and the four are added in
+#   float32, four more roundings an element; a window left out (a quarter
+#   of the gradient) or the loss not divided by gradient_accumulation_steps
+#   (twice the gradient) is thousands of times over;
+# - the norm within 1e-4 of the exact gradient's, which the L2 bound
+#   implies;
+# - the exact gradient at iteration 1 at least 1e-2 (a hundred times the L2
+#   tolerance) from the same micro-steps' at the checkpoint's weights, so
+#   that a step not taken, or weights not reloaded, would show;
+# - clipping, the rate and AdamW as "optimizer" bounds them (every ratio at
+#   most 1, torch's norm of llamada's gradient within 1e-12 of llamada's,
+#   the rate within 4 ulps of get_lr's), and iteration 0 not clipped, 1
+#   clipped, by llamada's account and by torch's coefficient.
+$trainSettings = '--batch_size=2 --gradient_accumulation_steps=2 --max_iters=2 --warmup_iters=0 --grad_clip=12.0'
+$trainTol = @{ Loss = 2e-4; L2 = 1e-4; Max = 1e-3; Norm = 1e-4; Moved = 1e-2 }
+
+function Test-Training {
+    $none = @(1, 0, 0.0, 0.0)
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    $stories = Get-CheckStories
+    if (-not $stories) { return $none }
+    $shard = Join-Path $scratchDir 'training.bin'
+    $windows = Join-Path $scratchDir 'training_windows.txt'
+    $dir = Join-Path $scratchDir 'training'
+    $dir1 = Join-Path $scratchDir 'training1'
+    foreach ($d in $dir, $dir1) {
+        New-Item -ItemType Directory -Force $d | Out-Null
+        Remove-Item (Join-Path $d '*.bin') -ErrorAction SilentlyContinue
+    }
+    cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\training_ada.err"
+    if ($LASTEXITCODE) { Get-Content out\training_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python -I tools\tinystories_ref.py train-windows ""$shard"" 8 ""$windows"" > nul 2> out\training_py.err"
+    if ($LASTEXITCODE) { Get-Content out\training_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    $single = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
+        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $trainSettings -iters 1 -dump ""$dir1"" -j 1" `
+        -RedirectStandardOutput out\training_ada1.txt -RedirectStandardError out\training_ada1.err
+    $null = $single.Handle   # so that ExitCode is kept
+    cmd /c "bin\llamada_train.exe train $Checkpoint ""$shard"" ""$windows"" $trainSettings -iters 2 -dump ""$dir"" -j 3 > out\training_ada.txt 2> out\training_ada.err"
+    $code = $LASTEXITCODE
+    $single.WaitForExit()
+    if ($code) { Get-Content out\training_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    if ($single.ExitCode) { Get-Content out\training_ada1.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
+    if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py training $Checkpoint out\rope_coefficients.txt ""$shard"" ""$windows"" out\training_ada.txt ""$dir"" $trainSettings > out\training_py.txt 2> out\training_py.err"
+    if ($LASTEXITCODE) { Get-Content out\training_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $bad = 0; $n = 0; $worst = 0.0; $moved = [double]::PositiveInfinity
+    $coeff = @{}; $flag = @{}
+    $script:shown = 0
+    function Note([string]$why) {
+        if ($script:shown -lt $Show) { Write-Host "  $why" }
+        $script:shown++
+    }
+    function Num([string]$s) { return [double]::Parse($s, $inv) }
+    function Score([double]$r, [string]$why) {
+        $script:worstRatio = [Math]::Max($script:worstRatio, $r)
+        if (-not ($r -le 1)) { Note $why; $script:badCount++ }
+    }
+    $script:worstRatio = 0.0; $script:badCount = 0
+    foreach ($line in Get-Content out\training_py.txt) {
+        $w = @($line -split ' ')
+        switch ($w[0]) {
+            'start' {
+                $n++
+                if ($w[4] -ne $w[6]) { Note "iteration $($w[1]), window $($w[2]): read at $($w[4]), train.py's at $($w[6])"; $script:badCount++ }
+            }
+            'loss' {
+                $n++; Score ([Math]::Abs((Num $w[4]) - (Num $w[6])) / $trainTol.Loss) "window loss: $line"
+            }
+            'grad' {
+                $n++; Score ([Math]::Max((Num $w[4]) / $trainTol.L2, (Num $w[6]) / $trainTol.Max)) "gradient: $line"
+            }
+            'norm' {
+                $n++; Score ([Math]::Abs((Num $w[3]) - (Num $w[5])) / (Num $w[5]) / $trainTol.Norm) "norm: $line"
+            }
+            'moved' {
+                $moved = [Math]::Min($moved, (Num $w[2]))
+                if (-not ((Num $w[2]) -ge $trainTol.Moved)) { Note "the step hardly moved the gradient: $line"; $script:badCount++ }
+            }
+            'clip' {
+                $n++
+                if ([Math]::Abs((Num $w[3]) - (Num $w[5])) -gt 1e-12 * (Num $w[5])) { Note "clipping norm: $line"; $script:badCount++ }
+                $coeff[$w[1]] = Num $w[7]; $flag[$w[1]] = $w[9]
+            }
+            'lr' {
+                $n++
+                $ours = Num $w[3]; $theirs = Num $w[5]
+                if ([Math]::Abs($ours - $theirs) -gt 4 * [Math]::Pow(2, -52) * [Math]::Abs($theirs)) { Note "learning rate: $line"; $script:badCount++ }
+            }
+            { $_ -in 'adamw', 'bound' } {
+                $n++; Score (Num $w[-3]) $line
+            }
+        }
+    }
+    # one iteration clipped, the other not, by llamada's account and torch's
+    if (-not ($coeff['0'] -eq 1.0 -and $flag['0'] -eq '0' -and $coeff['1'] -lt 1.0 -and $flag['1'] -eq '1')) {
+        Note ("clipping: iteration 0 coefficient {0} (llamada: {1}), iteration 1 {2} (llamada: {3}); expected 0 unclipped, 1 clipped" -f
+              $coeff['0'], $flag['0'], $coeff['1'], $flag['1'])
+        $script:badCount++
+    }
+    if ([double]::IsPositiveInfinity($moved)) { Note 'no second iteration to see the step'; $script:badCount++ }
+    # one task gives the same bits as three, for iteration 0
+    foreach ($f in 'g_raw', 'g', 'p', 'm', 'v') {
+        $a = (Get-FileHash -Algorithm SHA256 (Join-Path $dir "iter0.$f.bin")).Hash
+        $b = (Get-FileHash -Algorithm SHA256 (Join-Path $dir1 "iter0.$f.bin")).Hash
+        if ($a -ne $b) { Note "iter0.$f.bin: one task's differs from three tasks'"; $script:badCount++ }
+    }
+    $three = @(Get-Content out\training_ada.txt | Where-Object { $_ -match '^(iter 0 |0 \|)' })
+    $one = @(Get-Content out\training_ada1.txt | Where-Object { $_ -match '^(iter 0 |0 \|)' })
+    if (($three -join "`n") -cne ($one -join "`n") -or $three.Count -eq 0) {
+        Note 'iteration 0: one task printed other lines than three tasks'; $script:badCount++
+    }
+    if ($n -eq 0) { Note 'nothing compared'; $script:badCount++ }
+    return @($script:badCount, $n, $script:worstRatio, $moved)
+}
+
 foreach ($p in $pieces) {
+    if ($p -eq 'training') {
+        $bad, $n, $worst, $moved = Test-Training
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} of {2} comparisons outside their bounds, or another failure (above)" -f $p, $bad, $n)
+            $failed++
+        } else {
+            $message = "OK   {0} {1} losses, gradients, norms, rates and steps of two iterations within bounds of" +
+                       " model.py and torch in float64 (worst at {2:0.00} of its bound); the step moved the" +
+                       " gradient {3:0.0e+0}; one task gives the same bits as three"
+            Write-Host ($message -f $p, $n, $worst, $moved)
+        }
+        continue
+    }
     if ($p -eq 'validation') {
         $bad, $n, $worst = Test-Validation
         if ($bad -and -not $n) {
