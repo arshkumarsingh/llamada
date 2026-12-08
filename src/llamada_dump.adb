@@ -19,8 +19,9 @@ procedure Llamada_Dump is
 
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
-     (Info, Weights, Math, Kernels, GPU, Forward, Sequence, Loss, Backward,
-      Gradients, Optimizer, Generate, Sample, Decode, Encode);
+     (Info, Weights, Math, Kernels, GPU, Forward, Sequence, GPU_Sequence,
+      Loss, Backward, Gradients, Optimizer, Generate, Sample, Decode,
+      Encode);
 
    --  The exit status of "gpu" where there is no GPU, which
    --  scripts/check.ps1 reports as skipped rather than failed.
@@ -31,7 +32,8 @@ procedure Llamada_Dump is
       Put_Line
         (Standard_Error,
          "usage: llamada_dump"
-         & " <info|weights|math|kernels|gpu|forward|sequence|backward|generate"
+         & " <info|weights|math|kernels|gpu|forward|sequence|gpu_sequence"
+         & "|backward|generate"
          & "|sample|decode|encode>"
          & " <checkpoint.bin> [tokenizer.bin]"
          & ASCII.LF
@@ -81,6 +83,9 @@ begin
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);
+      when GPU_Sequence =>
+         Llamada.Diagnostics.Dump_Sequence
+           (Argument (2), CP.Cfg, On_GPU => True);
       when Backward =>
          Llamada.Diagnostics.Dump_Backward (Argument (2), CP.Cfg);
       when Loss     =>

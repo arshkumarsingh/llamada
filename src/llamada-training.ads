@@ -1,4 +1,5 @@
 with Llamada.Engine;
+with Llamada.GPU;
 with Llamada.Optimizer;
 
 --  Training on one model's typed engine: the forward pass over a whole
@@ -11,9 +12,12 @@ with Llamada.Optimizer;
 --  operations in the same order, but layer by layer over the whole
 --  sequence rather than position by position: position T of a layer needs
 --  only that layer's keys and values at positions 0 .. T, which are
---  computed by then.  scripts/check.ps1, piece "sequence", compares the
+--  computed by then.  Within a layer, each matmul runs for every position
+--  at once (one call a weight), on the CPU (the typed kernel a position at
+--  a time) or on the GPU (Llamada.GPU), each output summed as run.c sums
+--  it either way.  scripts/check.ps1, piece "sequence", compares the
 --  logits with run.c's forward () and every stored activation with a copy
---  of it that records them.
+--  of it that records them; piece "gpu" does the same on the GPU.
 generic
    with package E is new Llamada.Engine (<>);
 package Llamada.Training is
@@ -31,7 +35,10 @@ package Llamada.Training is
    type Att_Rows is array (Position range <>) of Att_Vector;
    type Vocab_Rows is array (Position range <>) of Vocab_Vector;
 
+   type KV_Rows is array (Position range <>) of KV_Vector;
+
    type Dim_Rows_Ref is access Dim_Rows;
+   type KV_Rows_Ref is access KV_Rows;
    type Hidden_Rows_Ref is access Hidden_Rows;
    type Att_Rows_Ref is access Att_Rows;
    type Vocab_Rows_Ref is access Vocab_Rows;
@@ -62,10 +69,11 @@ package Llamada.Training is
       X_Out  : Dim_Rows_Ref;    --  the residual stream after the last layer
       X_Norm : Dim_Rows_Ref;    --  its final rmsnorm, into the classifier
       Logits : Vocab_Rows_Ref;
-      --  One position's scratch: its key and value before they go into
-      --  the cache rows, and Wo's and W2's outputs.
-      K, V   : E.KV_Ref;
-      Xb     : E.Dim_Ref;
+      --  Scratch, a row a position: the keys and values before they go
+      --  into the cache, and Wo's and W2's outputs.
+      K_Rows  : KV_Rows_Ref;
+      V_Rows  : KV_Rows_Ref;
+      Xb_Rows : Dim_Rows_Ref;
    end record;
 
    --  Room for a whole context (every position), zero-filled.
@@ -75,14 +83,45 @@ package Llamada.Training is
    --  activation at positions Tokens'Range; later rows keep what they
    --  held.  A.Logits (T) is then what Engine.Forward leaves for
    --  Tokens (T) at T after positions 0 .. T - 1.
+   --  The model's matrices on the GPU, typed by shape as E.Weights' are,
+   --  so a matmul with the wrong ones does not compile.
+   type Dim_Dim_Device is new GPU.Device_Matrix;     --  Wq, Wo
+   type KV_Dim_Device is new GPU.Device_Matrix;      --  Wk, Wv
+   type Hidden_Dim_Device is new GPU.Device_Matrix;  --  W1, W3
+   type Dim_Hidden_Device is new GPU.Device_Matrix;  --  W2
+   type Vocab_Dim_Device is new GPU.Device_Matrix;   --  the classifier
+
+   type Device_Layer is record
+      Wq, Wo : Dim_Dim_Device;
+      Wk, Wv : KV_Dim_Device;
+      W1, W3 : Hidden_Dim_Device;
+      W2     : Dim_Hidden_Device;
+   end record;
+
+   type Device_Layer_Array is array (Layer_Index) of Device_Layer;
+
+   type Device_Weights is record
+      Layers     : Device_Layer_Array;
+      Classifier : Vocab_Dim_Device;
+   end record;
+
+   --  W's matrices, copied to the GPU (GPU.Open first).  They don't follow
+   --  later changes to W: upload again after an optimizer step.
+   procedure Upload (W : E.Weights; D : out Device_Weights)
+     with Pre => W.Layers /= null and then GPU.Is_Open;
+
+   --  On, when not null, runs the matmuls on the GPU with its matrices,
+   --  which must be W's (Upload).
    procedure Forward
      (W      : E.Weights;
       A      : in out Activations;
-      Tokens : Token_Sequence)
+      Tokens : Token_Sequence;
+      On     : access constant Device_Weights := null)
      with Pre => Tokens'Length > 0
                  and then Tokens'First = Position'First
                  and then W.Layers /= null
-                 and then A.Layers /= null;
+                 and then A.Layers /= null
+                 and then (On = null or else GPU.Is_Open);
 
    type Position_Values is array (Position range <>) of Real;
 

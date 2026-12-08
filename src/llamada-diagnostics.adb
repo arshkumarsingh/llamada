@@ -1218,11 +1218,16 @@ package body Llamada.Diagnostics is
       end loop;
    end Dump_Forward;
 
-   procedure Dump_Sequence (Path : String; C : Config) is
+   procedure Dump_Sequence
+     (Path : String; C : Config; On_GPU : Boolean := False)
+   is
       package Shape is new Llamada.Shapes (C);
       package Engine is new Llamada.Engine (Shape);
       package Train is new Llamada.Training (Engine);
       use Shape;
+
+      Device : aliased Train.Device_Weights;
+      On     : access constant Train.Device_Weights := null;
 
       procedure Put_Vocab is new Put_Array (Vocab_Index, Vocab_Array);
       function Fnv_Vocab is new Fnv_Of (Vocab_Index, Vocab_Array);
@@ -1303,7 +1308,7 @@ package body Llamada.Diagnostics is
             Tokens (T) :=
               Vocab_Index ((Natural (T) * Mul + 1) mod C.Vocab_Size);
          end loop;
-         Train.Forward (W, A, Tokens);
+         Train.Forward (W, A, Tokens, On);
 
          Put_Line ("seq " & Img (Seq) & " length " & Img (Length));
          for L in Layer_Index loop
@@ -1347,6 +1352,11 @@ package body Llamada.Diagnostics is
    begin
       Engine.Load (Path, W);
       Train.Allocate (A);
+      if On_GPU then
+         Llamada.GPU.Open;
+         Train.Upload (W, Device);
+         On := Device'Access;
+      end if;
       Run (1, C.Seq_Len, 7919);
       Run (2, Integer'Min (37, C.Seq_Len), 104_729);
    end Dump_Sequence;

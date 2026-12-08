@@ -17,14 +17,17 @@ package Llamada.Evaluation is
    --  T.Forward on x.  Up to Workers tasks at once, each with its own
    --  activations; a window's loss is the same whatever Workers is.
    --  Raises Data.Format_Error for a window that runs past the shard or an
-   --  id the model's vocabulary lacks.  scripts/check.ps1, piece
-   --  "validation", checks it against model.py.
+   --  id the model's vocabulary lacks.  On, when not null, runs the forward
+   --  passes' matmuls on the GPU (T.Forward), with the same bits.
+   --  scripts/check.ps1, piece "validation", checks it against model.py,
+   --  and piece "gpu" the GPU's against the CPU's.
    procedure Window_Losses
      (W       : T.E.Weights;
       Ids     : Data.Id_Array;
       Starts  : Data.Start_Array;
       Workers : Positive;
-      Losses  : out Loss_Array)
+      Losses  : out Loss_Array;
+      On      : access constant T.Device_Weights := null)
      with Pre => Losses'First = Starts'First
                  and then Losses'Last = Starts'Last
                  and then W.Layers /= null;

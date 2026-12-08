@@ -78,27 +78,160 @@ package body Llamada.Training is
       A.X_Out := Zero_Dim_Rows;
       A.X_Norm := Zero_Dim_Rows;
       A.Logits := Zero_Vocab_Rows;
-      A.K := new KV_Vector;
-      A.V := new KV_Vector;
-      A.Xb := new Dim_Vector;
-      for V of A.K.all loop
-         V := 0.0;
+      A.K_Rows := new KV_Rows (Position);
+      A.V_Rows := new KV_Rows (Position);
+      for Row of A.K_Rows.all loop
+         for V of Row loop
+            V := 0.0;
+         end loop;
       end loop;
-      A.V.all := A.K.all;
-      for V of A.Xb.all loop
-         V := 0.0;
-      end loop;
+      A.V_Rows.all := A.K_Rows.all;
+      A.Xb_Rows := Zero_Dim_Rows;
    end Allocate;
+
+   procedure Upload (W : E.Weights; D : out Device_Weights) is
+   begin
+      for L in Layer_Index loop
+         declare
+            LW : E.Layer_Weights renames W.Layers (L);
+            LD : Device_Layer renames D.Layers (L);
+         begin
+            Upload (LD.Wq, LW.Wq.all'Address, LW.Wq'Length (1),
+                    LW.Wq'Length (2));
+            Upload (LD.Wk, LW.Wk.all'Address, LW.Wk'Length (1),
+                    LW.Wk'Length (2));
+            Upload (LD.Wv, LW.Wv.all'Address, LW.Wv'Length (1),
+                    LW.Wv'Length (2));
+            Upload (LD.Wo, LW.Wo.all'Address, LW.Wo'Length (1),
+                    LW.Wo'Length (2));
+            Upload (LD.W1, LW.W1.all'Address, LW.W1'Length (1),
+                    LW.W1'Length (2));
+            Upload (LD.W2, LW.W2.all'Address, LW.W2'Length (1),
+                    LW.W2'Length (2));
+            Upload (LD.W3, LW.W3.all'Address, LW.W3'Length (1),
+                    LW.W3'Length (2));
+         end;
+      end loop;
+      Upload (D.Classifier, W.Classifier.all'Address,
+              W.Classifier'Length (1), W.Classifier'Length (2));
+   end Upload;
+
+   --  Out_Rows (T) := W * In_Rows (T) for every position T of In_Rows: on
+   --  the CPU, Kernel a position at a time; on the GPU, with Device (W's
+   --  copy there), one launch.  Every output element is the same sum in
+   --  the same order either way.  One instance a weight shape, so a call
+   --  with rows and weights that don't go together doesn't compile.
+   generic
+      type Out_Vector is private;
+      type In_Vector is private;
+      type Out_Rows is array (Position range <>) of Out_Vector;
+      type In_Rows is array (Position range <>) of In_Vector;
+      type Weights (<>) is private;
+      type Device is new GPU.Device_Matrix;
+      with procedure Kernel
+        (Xout : out Out_Vector; X : In_Vector; W : Weights);
+   procedure Rows_Matmul
+     (Xout     : out Out_Rows;
+      X        : In_Rows;
+      W        : Weights;
+      W_Device : Device;
+      On_GPU   : Boolean)
+     with Pre => Xout'First = X'First and then Xout'Last = X'Last
+                 and then X'Length > 0;
+
+   procedure Rows_Matmul
+     (Xout     : out Out_Rows;
+      X        : In_Rows;
+      W        : Weights;
+      W_Device : Device;
+      On_GPU   : Boolean) is
+   begin
+      if On_GPU then
+         GPU.Matmul_Rows
+           (Xout (Xout'First)'Address, X (X'First)'Address,
+            GPU.Device_Matrix (W_Device), X'Length);
+      else
+         for T in X'Range loop
+            Kernel (Xout (T), X (T), W);
+         end loop;
+      end if;
+   end Rows_Matmul;
+
+   procedure Matmul_Dim_Dim (Xout : out Dim_Vector; X : Dim_Vector;
+                             W : Dim_Dim_Matrix);
+   procedure Matmul_KV_Dim (Xout : out KV_Vector; X : Dim_Vector;
+                            W : KV_Dim_Matrix);
+   procedure Matmul_Hidden_Dim (Xout : out Hidden_Vector; X : Dim_Vector;
+                                W : Hidden_Dim_Matrix);
+   procedure Matmul_Dim_Hidden (Xout : out Dim_Vector; X : Hidden_Vector;
+                                W : Dim_Hidden_Matrix);
+   procedure Matmul_Vocab_Dim (Xout : out Vocab_Vector; X : Dim_Vector;
+                               W : Vocab_Dim_Matrix);
+
+   procedure Matmul_Dim_Dim (Xout : out Dim_Vector; X : Dim_Vector;
+                             W : Dim_Dim_Matrix) is
+   begin
+      Matmul (Xout, X, W);
+   end Matmul_Dim_Dim;
+
+   procedure Matmul_KV_Dim (Xout : out KV_Vector; X : Dim_Vector;
+                            W : KV_Dim_Matrix) is
+   begin
+      Matmul (Xout, X, W);
+   end Matmul_KV_Dim;
+
+   procedure Matmul_Hidden_Dim (Xout : out Hidden_Vector; X : Dim_Vector;
+                                W : Hidden_Dim_Matrix) is
+   begin
+      Matmul (Xout, X, W);
+   end Matmul_Hidden_Dim;
+
+   procedure Matmul_Dim_Hidden (Xout : out Dim_Vector; X : Hidden_Vector;
+                                W : Dim_Hidden_Matrix) is
+   begin
+      Matmul (Xout, X, W);
+   end Matmul_Dim_Hidden;
+
+   procedure Matmul_Vocab_Dim (Xout : out Vocab_Vector; X : Dim_Vector;
+                               W : Vocab_Dim_Matrix) is
+   begin
+      Matmul (Xout, X, W);
+   end Matmul_Vocab_Dim;
+
+   --  The five shapes' batched matmuls, all called Matmul_Rows.
+   procedure Matmul_Rows is new Rows_Matmul
+     (Dim_Vector, Dim_Vector, Dim_Rows, Dim_Rows, Dim_Dim_Matrix,
+      Dim_Dim_Device, Matmul_Dim_Dim);                 --  Wq, Wo
+   procedure Matmul_Rows is new Rows_Matmul
+     (KV_Vector, Dim_Vector, KV_Rows, Dim_Rows, KV_Dim_Matrix,
+      KV_Dim_Device, Matmul_KV_Dim);                   --  Wk, Wv
+   procedure Matmul_Rows is new Rows_Matmul
+     (Hidden_Vector, Dim_Vector, Hidden_Rows, Dim_Rows, Hidden_Dim_Matrix,
+      Hidden_Dim_Device, Matmul_Hidden_Dim);           --  W1, W3
+   procedure Matmul_Rows is new Rows_Matmul
+     (Dim_Vector, Hidden_Vector, Dim_Rows, Hidden_Rows, Dim_Hidden_Matrix,
+      Dim_Hidden_Device, Matmul_Dim_Hidden);           --  W2
+   procedure Matmul_Rows is new Rows_Matmul
+     (Vocab_Vector, Dim_Vector, Vocab_Rows, Dim_Rows, Vocab_Dim_Matrix,
+      Vocab_Dim_Device, Matmul_Vocab_Dim);             --  the classifier
 
    procedure Forward
      (W      : E.Weights;
       A      : in out Activations;
-      Tokens : Token_Sequence)
+      Tokens : Token_Sequence;
+      On     : access constant Device_Weights := null)
    is
-      K  : KV_Vector renames A.K.all;
-      V  : KV_Vector renames A.V.all;
-      Xb : Dim_Vector renames A.Xb.all;
-      X0 : Dim_Rows renames A.Layers (Layer_Index'First).X.all;
+      --  When On is null, the CPU's; its matrices are then never read.
+      No_Device : aliased constant Device_Weights := (others => <>);
+      Dev_Of    : constant access constant Device_Weights :=
+        (if On = null then No_Device'Access else On);
+      Dev       : Device_Weights renames Dev_Of.all;
+      On_GPU    : constant Boolean := On /= null;
+      R         : constant Token_Sequence := Tokens;  --  for its range
+      X0        : Dim_Rows renames A.Layers (Layer_Index'First).X.all;
+      Xb        : Dim_Rows renames A.Xb_Rows.all;
+      K_Rows    : KV_Rows renames A.K_Rows.all;
+      V_Rows    : KV_Rows renames A.V_Rows.all;
    begin
       --  Each token's embedding row starts its residual stream.
       for T in Tokens'Range loop
@@ -110,6 +243,7 @@ package body Llamada.Training is
       for L in Layer_Index loop
          declare
             LW     : E.Layer_Weights renames W.Layers (L);
+            LD     : Device_Layer renames Dev.Layers (L);
             LA     : Layer_Activations renames A.Layers (L);
             Keys   : Cache_Matrix renames LA.Keys.all;
             Values : Cache_Matrix renames LA.Values.all;
@@ -118,47 +252,75 @@ package body Llamada.Training is
               (if L = Layer_Index'Last then A.X_Out
                else A.Layers (L + 1).X);
          begin
-            --  Engine.Forward's statements for this layer, at each
-            --  position in turn.
-            for T in Tokens'Range loop
-               --  Attention block: norm, project to q, k, v, rotate q and
-               --  k, then attend over this layer's rows 0 .. T.
+            --  Engine.Forward's statements for this layer, each for every
+            --  position before the next: a position's values depend only
+            --  on its own row, but for attention, which needs this layer's
+            --  rows 0 .. T, all of them cached first.
+
+            --  Attention block: norm, project to q, k, v, rotate q and k,
+            --  cache k and v, then attend over rows 0 .. T.
+            for T in R'Range loop
                RMS_Norm (LA.Xb_Att (T), LA.X (T), LW.RMS_Att.all);
-               Matmul (LA.Q (T), LA.Xb_Att (T), LW.Wq.all);
-               Matmul (K, LA.Xb_Att (T), LW.Wk.all);
-               Matmul (V, LA.Xb_Att (T), LW.Wv.all);
-               Rope (LA.Q (T), K, Natural (T), Head_Size);
+            end loop;
+            Matmul_Rows
+              (LA.Q (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wq, On_GPU);
+            Matmul_Rows
+              (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wk.all, LD.Wk,
+               On_GPU);
+            Matmul_Rows
+              (V_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wv.all, LD.Wv,
+               On_GPU);
+            for T in R'Range loop
+               Rope (LA.Q (T), K_Rows (T), Natural (T), Head_Size);
                for J in KV_Index loop
-                  Keys (T, J) := K (J);
-                  Values (T, J) := V (J);
+                  Keys (T, J) := K_Rows (T) (J);
+                  Values (T, J) := V_Rows (T) (J);
                end loop;
+            end loop;
+            for T in R'Range loop
                Attention
                  (LA.Xb_Out (T), LA.Att (T), LA.Q (T), Keys, Values,
                   Natural (T), Head_Size);
-               Matmul (Xb, LA.Xb_Out (T), LW.Wo.all);
+            end loop;
+            Matmul_Rows
+              (Xb (R'Range), LA.Xb_Out (R'Range), LW.Wo.all, LD.Wo, On_GPU);
+            for T in R'Range loop
                for J in Dim_Index loop
-                  LA.X_Mid (T) (J) := LA.X (T) (J) + Xb (J);
+                  LA.X_Mid (T) (J) := LA.X (T) (J) + Xb (T) (J);
                end loop;
+            end loop;
 
-               --  FFN block: norm, gate and up projections, SwiGLU (on a
-               --  copy, so the gate before it stays), down.
+            --  FFN block: norm, gate and up projections, SwiGLU (on a
+            --  copy, so the gate before it stays), down.
+            for T in R'Range loop
                RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);
-               Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W1.all);
-               Matmul (LA.Hb2 (T), LA.Xb_FFN (T), LW.W3.all);
+            end loop;
+            Matmul_Rows
+              (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W1.all, LD.W1,
+               On_GPU);
+            Matmul_Rows
+              (LA.Hb2 (R'Range), LA.Xb_FFN (R'Range), LW.W3.all, LD.W3,
+               On_GPU);
+            for T in R'Range loop
                LA.H (T) := LA.Hb (T);
                SwiGLU (LA.H (T), LA.Hb2 (T));
-               Matmul (Xb, LA.H (T), LW.W2.all);
+            end loop;
+            Matmul_Rows
+              (Xb (R'Range), LA.H (R'Range), LW.W2.all, LD.W2, On_GPU);
+            for T in R'Range loop
                for J in Dim_Index loop
-                  X_Next (T) (J) := LA.X_Mid (T) (J) + Xb (J);
+                  X_Next (T) (J) := LA.X_Mid (T) (J) + Xb (T) (J);
                end loop;
             end loop;
          end;
       end loop;
 
-      for T in Tokens'Range loop
+      for T in R'Range loop
          RMS_Norm (A.X_Norm (T), A.X_Out (T), W.RMS_Final.all);
-         Matmul (A.Logits (T), A.X_Norm (T), W.Classifier.all);
       end loop;
+      Matmul_Rows
+        (A.Logits (R'Range), A.X_Norm (R'Range), W.Classifier.all,
+         Dev.Classifier, On_GPU);
    end Forward;
 
    procedure Loss

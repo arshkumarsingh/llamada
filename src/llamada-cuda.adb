@@ -73,6 +73,8 @@ package body Llamada.CUDA is
      with Convention => C;
    type Synchronize_Access is access function return Result
      with Convention => C;
+   type Set_Current_Access is access function (C : Address) return Result
+     with Convention => C;
    type Error_Name_Access is access function
      (Error : Result; Name : access Interfaces.C.Strings.chars_ptr)
       return Result
@@ -106,6 +108,8 @@ package body Llamada.CUDA is
      (Address, Launch_Access);
    function To_Synchronize is new Ada.Unchecked_Conversion
      (Address, Synchronize_Access);
+   function To_Set_Current is new Ada.Unchecked_Conversion
+     (Address, Set_Current_Access);
    function To_Error_Name is new Ada.Unchecked_Conversion
      (Address, Error_Name_Access);
 
@@ -123,6 +127,7 @@ package body Llamada.CUDA is
    From_Device    : From_Device_Access;
    Launch_Kernel  : Launch_Access;
    Synchronize    : Synchronize_Access;
+   Set_Current    : Set_Current_Access;
    Error_Name     : Error_Name_Access;
 
    Opened  : Boolean := False;
@@ -182,6 +187,7 @@ package body Llamada.CUDA is
       From_Device := To_From_Device (Entry_Point ("cuMemcpyDtoH_v2"));
       Launch_Kernel := To_Launch (Entry_Point ("cuLaunchKernel"));
       Synchronize := To_Synchronize (Entry_Point ("cuCtxSynchronize"));
+      Set_Current := To_Set_Current (Entry_Point ("cuCtxSetCurrent"));
       Error_Name := To_Error_Name (Entry_Point ("cuGetErrorName"));
 
       declare
@@ -207,6 +213,11 @@ package body Llamada.CUDA is
    end Open;
 
    function Is_Open return Boolean is (Opened);
+
+   procedure Attach is
+   begin
+      Check (Set_Current (Context), "cuCtxSetCurrent");
+   end Attach;
 
    function Device_Name return String is
       Name : char_array (0 .. 255);
@@ -306,7 +317,11 @@ package body Llamada.CUDA is
    end Copy_From_Device;
 
    procedure Launch
-     (K : Kernel; Blocks, Threads : Positive; Arguments : Argument_List)
+     (K         : Kernel;
+      Blocks    : Positive;
+      Threads   : Positive;
+      Arguments : Argument_List;
+      Blocks_Y  : Positive := 1)
    is
       type Address_Array is array (Arguments'Range) of Address
         with Convention => C;
@@ -318,7 +333,7 @@ package body Llamada.CUDA is
       Check
         (Launch_Kernel
            (Address (K),
-            unsigned (Blocks), 1, 1,
+            unsigned (Blocks), unsigned (Blocks_Y), 1,
             unsigned (Threads), 1, 1,
             0, System.Null_Address, Parameters'Address, System.Null_Address),
          "cuLaunchKernel");

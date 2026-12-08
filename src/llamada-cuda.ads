@@ -7,8 +7,9 @@ with System;
 --
 --  nvcuda.dll is loaded when Open is called, not linked: a program that
 --  never calls Open runs where there is no NVIDIA driver.  A context is
---  current only in the task that made it, so every call after Open must
---  come from the task that called Open.
+--  current only in the tasks that made it current: Open's task, and any
+--  that call Attach.  The driver's calls are safe from several tasks at
+--  once.
 package Llamada.CUDA is
 
    --  Open found no nvcuda.dll, or no device; the message says which.
@@ -23,6 +24,11 @@ package Llamada.CUDA is
    procedure Open;
 
    function Is_Open return Boolean;
+
+   --  Make the context current in the calling task, so that it can use the
+   --  GPU too.  Cheap enough to call before each use.
+   procedure Attach
+     with Pre => Is_Open;
 
    --  The device's name, its compute capability ("8.9"), and the driver
    --  API's version (13050 for 13.5).
@@ -72,10 +78,14 @@ package Llamada.CUDA is
    --  .u64 address, an Interfaces.Unsigned_32 for a .u32).
    type Argument_List is array (Positive range <>) of System.Address;
 
-   --  Run K on Blocks blocks of Threads threads (one dimension), and wait
-   --  for it to finish.
+   --  Run K on Blocks by Blocks_Y blocks of Threads threads, and wait for
+   --  it to finish.
    procedure Launch
-     (K : Kernel; Blocks, Threads : Positive; Arguments : Argument_List)
+     (K         : Kernel;
+      Blocks    : Positive;
+      Threads   : Positive;
+      Arguments : Argument_List;
+      Blocks_Y  : Positive := 1)
      with Pre => Is_Open;
 
 private

@@ -9,7 +9,8 @@ package body Llamada.Evaluation is
       Ids     : Data.Id_Array;
       Starts  : Data.Start_Array;
       Workers : Positive;
-      Losses  : out Loss_Array)
+      Losses  : out Loss_Array;
+      On      : access constant T.Device_Weights := null)
    is
       Length : constant Positive := Natural (Position'Last) + 1;
       Vocab  : constant Positive := Natural (Vocab_Index'Last) + 1;
@@ -52,7 +53,7 @@ package body Llamada.Evaluation is
                Targets (P) := Vocab_Index (Y);
             end;
          end loop;
-         T.Forward (W, Acts (Worker), Inputs);
+         T.Forward (W, Acts (Worker), Inputs, On);
          T.Loss (Acts (Worker), Targets, Each, Mean);
          Losses (K) := Mean;
       end Work;

@@ -11,7 +11,9 @@ with System.Multiprocessors;
 
 with Llamada.Data;
 with Llamada.Engine;
+with Llamada.CUDA;
 with Llamada.Evaluation;
+with Llamada.GPU;
 with Llamada.Math;
 with Llamada.Model;
 with Llamada.Shapes;
@@ -30,11 +32,13 @@ with Llamada.Training;
 --  as run.c takes it.
 --
 --    llamada_train eval <checkpoint.bin> <shard.bin> <windows.txt>
---                       [-j <tasks>]
+--                       [--device=cpu|cuda] [-j <tasks>]
 --
 --  train.py's estimate_loss on the windows listed (Llamada.Evaluation):
 --  "window <k> start <s> loss <loss>" for each, then their mean and its
---  standard error.
+--  standard error.  --device=cuda (train.py's setting; llamada's default
+--  is cpu, train.py's cuda) runs the forward passes' matmuls on the GPU,
+--  with the same output; without a GPU it stops with a message.
 --
 --    llamada_train train <checkpoint.bin> <shard.bin> <windows.txt>
 --                        [--<setting>=<value> ...] [-iters <n>]
@@ -46,7 +50,9 @@ with Llamada.Training;
 --  * gradient_accumulation_steps.  The settings are train.py's, given as
 --  its configurator takes them (--learning_rate=5e-5), with its defaults:
 --  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
---  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters.  It runs
+--  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, and
+--  device, which must be cpu for now (the backward pass doesn't run on the
+--  GPU yet).  It runs
 --  iterations 0 .. max_iters, as train.py does, or the first n with
 --  -iters n.  Each iteration prints train.py's log line (its loss being
 --  the last micro-step's batch mean), and its times to standard error.
@@ -77,7 +83,7 @@ procedure Llamada_Train is
          & " <stories> <shard.bin> [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train eval <checkpoint.bin> <shard.bin>"
-         & " <windows.txt> [-j <tasks>]"
+         & " <windows.txt> [--device=cpu|cuda] [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train train <checkpoint.bin> <shard.bin>"
          & " <windows.txt> [--<setting>=<value> ...]"
@@ -104,6 +110,28 @@ procedure Llamada_Train is
    Iters_Set  : Boolean := False;
 
    Start : constant Ada.Real_Time.Time := Ada.Real_Time.Clock;
+
+   --  train.py's device setting, the last --device= given: "cpu" (llamada's
+   --  default; train.py's is "cuda") or "cuda".
+   function Device return String is
+      Key : constant String := "--device=";
+   begin
+      for S of reverse Setting loop
+         if S'Length >= Key'Length
+           and then S (S'First .. S'First + Key'Length - 1) = Key
+         then
+            declare
+               V : constant String := S (S'First + Key'Length .. S'Last);
+            begin
+               if V = "cpu" or else V = "cuda" then
+                  return V;
+               end if;
+               raise Setting_Error with S & ": device is cpu or cuda";
+            end;
+         end if;
+      end loop;
+      return "cpu";
+   end Device;
 
    function Seconds return Duration is
      (Ada.Real_Time.To_Duration (Ada.Real_Time.Clock - Start));
@@ -143,7 +171,14 @@ procedure Llamada_Train is
       Ids         : Llamada.Data.Id_Array_Ref;
       Starts      : Llamada.Data.Start_Array_Ref;
       Max_Seq_Len : Positive;
+      Device_W    : aliased Train.Device_Weights;
+      On          : access constant Train.Device_Weights := null;
    begin
+      for S of Setting loop
+         if Ada.Strings.Fixed.Index (S, "--device=") /= S'First then
+            raise Setting_Error with S & ": eval takes only --device";
+         end if;
+      end loop;
       Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts);
       if Max_Seq_Len /= Cfg.Seq_Len then
          raise Llamada.Data.Format_Error with
@@ -155,6 +190,11 @@ procedure Llamada_Train is
       end if;
       Llamada.Data.Read_Shard (Shard, Ids);
       Engine.Load (Checkpoint, W);
+      if Device = "cuda" then
+         Llamada.GPU.Open;
+         Train.Upload (W, Device_W);
+         On := Device_W'Access;
+      end if;
 
       declare
          Losses : Eval.Loss_Array (Starts'Range);
@@ -164,7 +204,7 @@ procedure Llamada_Train is
          Square : Long_Float := 0.0;
          Error  : Long_Float := 0.0;
       begin
-         Eval.Window_Losses (W, Ids.all, Starts.all, Workers, Losses);
+         Eval.Window_Losses (W, Ids.all, Starts.all, Workers, Losses, On);
          for K in Losses'Range loop
             Put ("window " & Trim (K'Image) & " start "
                  & Trim (Starts (K)'Image) & " loss ");
@@ -259,6 +299,14 @@ procedure Llamada_Train is
                Set.Decay_LR := False;
             elsif Name = "decay_lr" then
                raise Setting_Error with S & ": decay_lr is True or False";
+            elsif Name = "device" and then Value = "cpu" then
+               null;
+            elsif Name = "device" and then Value = "cuda" then
+               raise Setting_Error with
+                 S & ": the backward pass doesn't run on the GPU yet (eval"
+                 & " takes it)";
+            elsif Name = "device" then
+               raise Setting_Error with S & ": device is cpu or cuda";
             else
                raise Setting_Error with
                  S & ": not one of train.py's settings that llamada_train"
@@ -449,8 +497,9 @@ begin
    if Positional.Is_Empty or else Natural (Dump_Dir.Length) > 1 then
       raise Usage_Error;
    elsif Positional (1) /= "train"
-     and then (not Setting.Is_Empty or else Iters_Set
-               or else not Dump_Dir.Is_Empty)
+     and then (Iters_Set or else not Dump_Dir.Is_Empty
+               or else (Positional (1) /= "eval"
+                        and then not Setting.Is_Empty))
    then
       raise Usage_Error;
    elsif Natural (Positional.Length) = 5
@@ -468,7 +517,13 @@ begin
 exception
    when Usage_Error =>
       Usage;
+   when E : Llamada.CUDA.No_GPU =>
+      Put_Line
+        (Standard_Error,
+         "llamada_train: no GPU: " & Ada.Exceptions.Exception_Message (E));
+      Set_Exit_Status (Failure);
    when E : Setting_Error
+          | Llamada.CUDA.CUDA_Error
           | Llamada.Model.Format_Error
           | Llamada.Tokenizer.Format_Error
           | Llamada.Data.Format_Error

@@ -46,8 +46,11 @@ package Llamada.Diagnostics is
    --  the same activations.  Per sequence, a hash of every activation it
    --  keeps, per layer in the order they are computed (attention weights
    --  only at positions 0 .. T, per head), then the "forward" piece's lines
-   --  for the logits.  Loaded from Path, whose header is C.
-   procedure Dump_Sequence (Path : String; C : Llamada.Model.Config);
+   --  for the logits.  Loaded from Path, whose header is C.  On_GPU: with
+   --  Forward's matmuls on the GPU (piece "gpu"); raises CUDA.No_GPU
+   --  without one.
+   procedure Dump_Sequence
+     (Path : String; C : Llamada.Model.Config; On_GPU : Boolean := False);
 
    --  Piece "loss", checked against model.py (tools/torch_ref.py) within
    --  bounds rather than bit for bit.  First Cross_Entropy itself, on rows

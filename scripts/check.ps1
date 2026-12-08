@@ -37,8 +37,11 @@
 # The "gpu" piece runs llamada's GPU matmul (Llamada.GPU, PTX through the
 # CUDA driver) on the kernels piece's matmul cases and two built ones, and
 # must give run.c's matmul's bits (ref_dump gpu); then the CPU matmul again,
-# with the GPU open. Without an NVIDIA GPU or driver it is skipped, saying
-# why (the user's choice), rather than failed.
+# with the GPU open; then Training's forward pass with its matmuls on the
+# GPU, against ref_dump sequence (every activation and the logits); and
+# llamada_train eval --device=cuda, with one task and three, must print the
+# CPU's bytes. Without an NVIDIA GPU or driver it is skipped, saying why
+# (the user's choice), rather than failed.
 #
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
@@ -207,10 +210,12 @@ $shapeCases = @(
     @('engine', 'embedding row by position', 'X (J) := W.Token_Embedding (Token, J);', 'X (J) := W.Token_Embedding (Pos, J);'),
     @('engine', 'cache row by token', 'Values (Pos, J) := V (J);', 'Values (Token, J) := V (J);'),
     @('generation', 'Forward with token and position swapped', 'E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));', 'E.Forward (W, St, E.S.Position (Pos), E.S.Vocab_Index (Token));'),
-    @('training', 'stored gate from W2', 'Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W1.all);', 'Matmul (LA.Hb (T), LA.Xb_FFN (T), LW.W2.all);'),
+    @('training', 'stored gate from W2', "Matmul_Rows`n              (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W1.all, LD.W1,`n               On_GPU);", "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W2.all, LD.W1, On_GPU);"),
+    @('training', 'keys from Wq, rows of every position', "Matmul_Rows`n              (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wk.all, LD.Wk,`n               On_GPU);", "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wq, On_GPU);"),
+    @('training', "queries with the GPU's copy of Wk", "Matmul_Rows`n              (LA.Q (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wq, On_GPU);", "Matmul_Rows (LA.Q (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wk, On_GPU);"),
     @('training', 'FFN norm over hidden rows', 'RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);', 'RMS_Norm (LA.Xb_FFN (T), LA.Hb2 (T), LW.RMS_FFN.all);'),
-    @('training', 'a query row into the key cache', 'Keys (T, J) := K (J);', 'Keys (T, J) := LA.Q (T) (J);'),
-    @('training', 'logits from logits rows', 'Matmul (A.Logits (T), A.X_Norm (T), W.Classifier.all);', 'Matmul (A.Logits (T), A.Logits (T), W.Classifier.all);'),
+    @('training', 'a query row into the key cache', 'Keys (T, J) := K_Rows (T) (J);', 'Keys (T, J) := LA.Q (T) (J);'),
+    @('training', 'logits from logits rows', "Matmul_Rows`n        (A.Logits (R'Range), A.X_Norm (R'Range), W.Classifier.all,`n         Dev.Classifier, On_GPU);", "Matmul_Rows (A.Logits (R'Range), A.Logits (R'Range), W.Classifier.all, Dev.Classifier, On_GPU);"),
     @('training', "W2's gradient into W1's", 'Matmul_Backward_Weights (LG.W2.all, DX (T), LA.H (T));', 'Matmul_Backward_Weights (LG.W1.all, DX (T), LA.H (T));'),
     @('training', "the gate's gradient back through W2", 'Matmul_Backward_Input (D1, B.DHb.all, LW.W1.all);', 'Matmul_Backward_Input (D1, B.DHb.all, LW.W2.all);'),
     @('training', "RoPE's backward with the query and key gradients swapped", 'Rope_Backward (B.DQ (T), B.DK.all, Natural (T), Head_Size);', 'Rope_Backward (B.DK.all, B.DQ (T), Natural (T), Head_Size);'),
@@ -954,26 +959,64 @@ foreach ($p in $pieces) {
             $failed++
             continue
         }
-        $c = @(& bin/ref_dump.exe gpu $Checkpoint)
-        if ($LASTEXITCODE) { throw 'ref_dump gpu failed' }
-        $ada = @(Get-Content out\gpu_ada.txt)
-        $n = [Math]::Max($c.Count, $ada.Count)
-        $bad = 0
-        for ($i = 0; $i -lt $n; $i++) {
-            if ($c[$i] -cne $ada[$i]) {
-                if ($bad -lt $Show) {
-                    Write-Host "  line $($i + 1)"
-                    Write-Host "    run.c   : $($c[$i])"
-                    Write-Host "    llamada : $($ada[$i])"
+        # The matmul cases, then the GPU's forward pass against run.c's.
+        $bad = 0; $n = 0
+        foreach ($pair in @(@('gpu', 'gpu', 'out\gpu_ada.txt'), @('gpu_sequence', 'sequence', 'out\gpu_sequence_ada.txt'))) {
+            $ours, $theirs, $file = $pair
+            if ($ours -ne 'gpu') {
+                cmd /c "bin\llamada_dump.exe $ours $Checkpoint > $file 2> out\gpu_ada.err"
+                if ($LASTEXITCODE) { Get-Content out\gpu_ada.err | ForEach-Object { Write-Host "  $_" }; $bad++; continue }
+            }
+            $c = @(& bin/ref_dump.exe $theirs $Checkpoint)
+            if ($LASTEXITCODE) { throw "ref_dump $theirs failed" }
+            $ada = @(Get-Content $file)
+            $m = [Math]::Max($c.Count, $ada.Count)
+            for ($i = 0; $i -lt $m; $i++) {
+                if ($c[$i] -cne $ada[$i]) {
+                    if ($bad -lt $Show) {
+                        Write-Host "  $ours, line $($i + 1)"
+                        Write-Host "    run.c   : $($c[$i])"
+                        Write-Host "    llamada : $($ada[$i])"
+                    }
+                    $bad++
                 }
-                $bad++
+            }
+            $n += $m
+        }
+        # eval with the forward passes on the GPU, one task and three: the
+        # CPU's bytes, on 4 windows of the stories the "validation" piece reads.
+        $evalBad = 0
+        $stories = Get-CheckStories
+        if (-not $stories) { $evalBad++ } else {
+            $shard = Join-Path $scratchDir 'gpu.bin'
+            $windows = Join-Path $scratchDir 'gpu_windows.txt'
+            cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\gpu_eval.err"
+            if (-not $LASTEXITCODE) { cmd /c "python -I tools\tinystories_ref.py windows ""$shard"" 4 ""$windows"" > nul 2>> out\gpu_eval.err" }
+            if ($LASTEXITCODE) { Get-Content out\gpu_eval.err | ForEach-Object { Write-Host "  $_" }; $evalBad++ } else {
+                $runs = @(@('cpu', 4), @('cuda', 1), @('cuda', 3))
+                $outs = @()
+                foreach ($r in $runs) {
+                    $f = "out\gpu_eval_$($r[0])_j$($r[1]).txt"
+                    cmd /c "bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$windows"" --device=$($r[0]) -j $($r[1]) > $f 2> out\gpu_eval.err"
+                    if ($LASTEXITCODE) { Get-Content out\gpu_eval.err | ForEach-Object { Write-Host "  $_" }; $evalBad++; break }
+                    $outs += , [IO.File]::ReadAllText((Join-Path $PWD $f))
+                }
+                if (-not $evalBad) {
+                    for ($i = 1; $i -lt $outs.Count; $i++) {
+                        if ($outs[$i] -cne $outs[0]) {
+                            Write-Host "  eval --device=cuda -j $($runs[$i][1]) printed other bytes than on the CPU"
+                            $evalBad++
+                        }
+                    }
+                }
             }
         }
-        if ($bad) {
-            Write-Host ("FAIL {0,-8} {1} of {2} lines differ" -f $p, $bad, $n)
+        if ($bad -or $evalBad) {
+            Write-Host ("FAIL {0,-8} {1} of {2} lines differ from run.c's; eval on the GPU {3}" -f
+                        $p, $bad, $n, $(if ($evalBad) { 'differs or failed' } else { 'matches' }))
             $failed++
         } else {
-            Write-Host ("OK   {0,-8} {1} lines match run.c bit for bit, the GPU's matmul and the CPU's after it" -f $p, $n)
+            Write-Host ("OK   {0,-8} {1} lines match run.c bit for bit (matmuls; the GPU's forward pass); eval on the GPU gives the CPU's bytes, with 1 and 3 tasks" -f $p, $n)
         }
         continue
     }
