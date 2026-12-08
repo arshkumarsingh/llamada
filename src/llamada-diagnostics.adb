@@ -6,6 +6,7 @@ with Ada.Unchecked_Conversion;
 with Interfaces.C;
 
 with Llamada.Generation;
+with Llamada.GPU;
 with Llamada.Engine;
 with Llamada.Kernels;
 with Llamada.Math;
@@ -1094,6 +1095,94 @@ package body Llamada.Diagnostics is
          end;
       end if;
    end Dump_Kernels;
+
+   procedure Dump_GPU (CP : Llamada.Model.Checkpoint) is
+      C  : Config renames CP.Cfg;
+      W  : Weights renames CP.W;
+      D  : constant Positive := C.Dim;
+      LW : Layer_Weights renames
+        W.Layers (if C.N_Layers > 1 then 1 else 0);
+
+      X       : constant Vector_Access := new Vector (0 .. D - 1);
+      Xb      : constant Vector_Access := new Vector (0 .. D - 1);
+      Y       : constant Vector_Access := new Vector (0 .. D - 1);
+      Q       : constant Vector_Access := new Vector (0 .. D - 1);
+      Kv      : constant Vector_Access := new Vector (0 .. KV_Dim (C) - 1);
+      Hb      : constant Vector_Access := new Vector (0 .. C.Hidden_Dim - 1);
+      Xh      : constant Vector_Access := new Vector (0 .. C.Hidden_Dim - 1);
+      Logits  : constant Vector_Access := new Vector (0 .. C.Vocab_Size - 1);
+      Big_X   : constant Vector_Access := new Vector (0 .. D + 9);
+      Big_Out : constant Vector_Access := new Vector (0 .. D + 11);
+      One     : constant Vector_Access := new Vector (0 .. 0);
+      --  "fused": w1 x1 = 1 + 2**-11 + 2**-24 rounds (a tie, to even) to
+      --  1 + 2**-11, which the running sum -(1 + 2**-11) cancels: 0, where
+      --  an fma would give 2**-24.
+      Fused_W : constant Matrix_Access := new Matrix (0 .. 0, 0 .. 1);
+      Fused_X : constant Vector_Access := new Vector (0 .. 1);
+      --  "subnormal": D products, each exact and below float's smallest
+      --  normal, 2**-126; their sum crosses into the normal range.
+      Sub_W   : constant Matrix_Access := new Matrix (0 .. 0, 0 .. D - 1);
+      Sub_X   : constant Vector_Access := new Vector (0 .. D - 1);
+
+      --  Every case, its matmuls through Mat, named as ref_dump names
+      --  them, after Prefix.
+      generic
+         with procedure Mat (Xout : out Vector; X : Vector; W : Matrix);
+      procedure Cases (Prefix : String);
+
+      procedure Cases (Prefix : String) is
+      begin
+         for Token of Natural_List'(1, C.Vocab_Size - 1) loop
+            declare
+               Tag : constant String := Prefix & "tok" & Img (Token) & ".";
+            begin
+               for K in X'Range loop
+                  X (K) := W.Token_Embedding (Token, K);
+               end loop;
+               RMS_Norm (Xb.all, X.all, LW.RMS_Att.all);
+               Mat (Q.all, X.all, LW.Wq.all);
+               Put_Vector (Tag & "matmul_wq", Q.all);
+               Mat (Kv.all, X.all, LW.Wk.all);
+               Put_Vector (Tag & "matmul_wk", Kv.all);
+               Mat (Hb.all, X.all, LW.W1.all);
+               Put_Vector (Tag & "matmul_w1", Hb.all);
+               Mat (Logits.all, X.all, W.Classifier.all);
+               Put_Vector (Tag & "matmul_wcls", Logits.all);
+               Mat (Q.all, Xb.all, LW.Wq.all);
+               Put_Vector (Tag & "chain_wq", Q.all);
+               Big_X (5 .. 4 + D) := X.all;
+               Mat (Big_Out (7 .. 6 + D), Big_X (5 .. 4 + D), LW.Wq.all);
+               Put_Vector (Tag & "slice_wq", Big_Out (7 .. 6 + D));
+            end;
+         end loop;
+         --  W2 takes Hidden_Dim inputs: its own row 0.
+         for K in Xh'Range loop
+            Xh (K) := LW.W2 (0, K);
+         end loop;
+         Mat (Y.all, Xh.all, LW.W2.all);
+         Put_Vector (Prefix & "matmul_w2", Y.all);
+         Mat (One.all, Fused_X.all, Fused_W.all);
+         Put_Vector (Prefix & "fused", One.all);
+         Mat (One.all, Sub_X.all, Sub_W.all);
+         Put_Vector (Prefix & "subnormal", One.all);
+      end Cases;
+
+      procedure GPU_Cases is new Cases (Llamada.GPU.Matmul);
+      procedure CPU_Cases is new Cases (Matmul);
+   begin
+      Fused_W (0, 0) := -(1.0 + 2#1.0#E-11);
+      Fused_W (0, 1) := 1.0 + 2#1.0#E-12;
+      Fused_X (0) := 1.0;
+      Fused_X (1) := 1.0 + 2#1.0#E-12;
+      for J in 0 .. D - 1 loop
+         Sub_W (0, J) := (1.0 + Real (J mod 7) * 0.125) * 2#1.0#E-67;
+         Sub_X (J) := (1.0 + Real (J mod 5) * 0.25) * 2#1.0#E-67;
+      end loop;
+
+      Llamada.GPU.Open;
+      GPU_Cases ("");
+      CPU_Cases ("cpu.");
+   end Dump_GPU;
 
    procedure Dump_Forward (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);

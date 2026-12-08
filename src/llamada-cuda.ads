@@ -1,0 +1,91 @@
+with Interfaces;
+with System;
+
+--  The little of NVIDIA's CUDA driver API (nvcuda.dll) that llamada uses:
+--  device 0, a context on it, modules of PTX (which the driver compiles
+--  for the device when they are loaded), device memory and kernel launches.
+--
+--  nvcuda.dll is loaded when Open is called, not linked: a program that
+--  never calls Open runs where there is no NVIDIA driver.  A context is
+--  current only in the task that made it, so every call after Open must
+--  come from the task that called Open.
+package Llamada.CUDA is
+
+   --  Open found no nvcuda.dll, or no device; the message says which.
+   No_GPU : exception;
+
+   --  A driver call failed.  The message names the call and the driver's
+   --  name for the error; for a module the driver rejected, its log too.
+   CUDA_Error : exception;
+
+   --  Load the driver, initialize it, and make a context on device 0.
+   --  Raises No_GPU or CUDA_Error.  Once open, calling it does nothing.
+   procedure Open;
+
+   function Is_Open return Boolean;
+
+   --  The device's name, its compute capability ("8.9"), and the driver
+   --  API's version (13050 for 13.5).
+   function Device_Name return String
+     with Pre => Is_Open;
+   function Compute_Capability return String
+     with Pre => Is_Open;
+   function Driver_Version return Natural
+     with Pre => Is_Open;
+
+   type Module is private;
+   type Kernel is private;
+
+   --  Compile and load PTX source (one or more .entry kernels).
+   procedure Load (PTX : String; M : out Module)
+     with Pre => Is_Open;
+
+   --  The kernel named Name in M.
+   function Get (M : Module; Name : String) return Kernel
+     with Pre => Is_Open;
+
+   --  A device address, as kernels take them.
+   type Device_Pointer is new Interfaces.Unsigned_64;
+
+   type Buffer is private;
+
+   --  Device memory of Bytes bytes, uninitialized.
+   procedure Allocate (B : out Buffer; Bytes : Positive)
+     with Pre => Is_Open;
+   procedure Free (B : in out Buffer)
+     with Pre => Is_Open;
+
+   function Pointer (B : Buffer) return Device_Pointer;
+   function Size (B : Buffer) return Natural;
+
+   --  Copy Bytes bytes from host memory at From to the start of B, or
+   --  from the start of B to host memory at To.
+   procedure Copy_To_Device
+     (B : Buffer; From : System.Address; Bytes : Natural)
+     with Pre => Is_Open and then Bytes <= Size (B);
+   procedure Copy_From_Device
+     (To : System.Address; B : Buffer; Bytes : Natural)
+     with Pre => Is_Open and then Bytes <= Size (B);
+
+   --  A launch's arguments: the address of each argument's value, in the
+   --  order the kernel declares its parameters (a Device_Pointer for a
+   --  .u64 address, an Interfaces.Unsigned_32 for a .u32).
+   type Argument_List is array (Positive range <>) of System.Address;
+
+   --  Run K on Blocks blocks of Threads threads (one dimension), and wait
+   --  for it to finish.
+   procedure Launch
+     (K : Kernel; Blocks, Threads : Positive; Arguments : Argument_List)
+     with Pre => Is_Open;
+
+private
+
+   type Module is new System.Address;
+   type Kernel is new System.Address;
+
+   type Buffer is record
+      Pointer : Device_Pointer := 0;
+      Bytes   : Natural := 0;
+   end record;
+
+end Llamada.CUDA;

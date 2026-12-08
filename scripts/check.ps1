@@ -34,6 +34,12 @@
 # model.py and torch, and one task against three. They need the shard
 # (-Data; README: Training data).
 #
+# The "gpu" piece runs llamada's GPU matmul (Llamada.GPU, PTX through the
+# CUDA driver) on the kernels piece's matmul cases and two built ones, and
+# must give run.c's matmul's bits (ref_dump gpu); then the CPU matmul again,
+# with the GPU open. Without an NVIDIA GPU or driver it is skipped, saying
+# why (the user's choice), rather than failed.
+#
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
 # Llamada.Kernels (the Natural instances), and on Llamada.Optimizer's
@@ -52,7 +58,7 @@ param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
                  'forward', 'sequence', 'loss', 'backward', 'gradients',
                  'optimizer', 'stories', 'validation', 'training', 'generate',
-                 'sample', 'decode', 'encode', 'text')]
+                 'sample', 'decode', 'encode', 'text', 'gpu')]
     [string]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     # the token sequences "loss" and "gradients" run
@@ -69,7 +75,7 @@ Set-Location (Join-Path $PSScriptRoot '..')
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
        'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'stories',
        'validation', 'training', 'generate', 'sample', 'decode', 'encode',
-       'text'
+       'text', 'gpu'
 # The training pieces' files (60 MB a tensor set) go outside OneDrive.
 $scratchDir = Join-Path $env:TEMP 'llamada-check'
 $pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
@@ -933,6 +939,44 @@ function Test-Training {
 }
 
 foreach ($p in $pieces) {
+    if ($p -eq 'gpu') {
+        New-Item -ItemType Directory -Force out | Out-Null
+        cmd /c "bin\llamada_dump.exe gpu $Checkpoint > out\gpu_ada.txt 2> out\gpu_ada.err"
+        $code = $LASTEXITCODE
+        if ($code -eq 3) {
+            # llamada_dump's status for "no GPU": its message says why
+            Write-Host ("SKIP {0,-8} {1}" -f $p, ((Get-Content out\gpu_ada.err) -join ' '))
+            continue
+        }
+        if ($code) {
+            Get-Content out\gpu_ada.err | ForEach-Object { Write-Host "  $_" }
+            Write-Host ("FAIL {0,-8} llamada_dump gpu failed" -f $p)
+            $failed++
+            continue
+        }
+        $c = @(& bin/ref_dump.exe gpu $Checkpoint)
+        if ($LASTEXITCODE) { throw 'ref_dump gpu failed' }
+        $ada = @(Get-Content out\gpu_ada.txt)
+        $n = [Math]::Max($c.Count, $ada.Count)
+        $bad = 0
+        for ($i = 0; $i -lt $n; $i++) {
+            if ($c[$i] -cne $ada[$i]) {
+                if ($bad -lt $Show) {
+                    Write-Host "  line $($i + 1)"
+                    Write-Host "    run.c   : $($c[$i])"
+                    Write-Host "    llamada : $($ada[$i])"
+                }
+                $bad++
+            }
+        }
+        if ($bad) {
+            Write-Host ("FAIL {0,-8} {1} of {2} lines differ" -f $p, $bad, $n)
+            $failed++
+        } else {
+            Write-Host ("OK   {0,-8} {1} lines match run.c bit for bit, the GPU's matmul and the CPU's after it" -f $p, $n)
+        }
+        continue
+    }
     if ($p -eq 'training') {
         $bad, $n, $worst, $moved = Test-Training
         if ($bad -and -not $n) {

@@ -1440,8 +1440,95 @@ static int pretokenize(const char *checkpoint, const char *tokenizer_file,
 
 /* ------------------------------------------------------------------ main */
 
+/* The "gpu" piece: run.c's matmul on the cases llamada_dump gpu runs with
+ * its GPU matmul, under the kernels piece's names: both tokens' embedding
+ * rows through every weight shape (layer 1, as dump_kernels takes), the
+ * attention norm's output into wq, wq on slices away from index 0, and
+ * w2 on its own row 0; then two built cases real weights don't give:
+ * "fused", whose bits change if a multiply and the add after it are fused
+ * into one fma (w1 x1 = 1 + 2^-11 + 2^-24 rounds, a tie to even, to
+ * 1 + 2^-11, which the running sum -(1 + 2^-11) cancels: 0, where an fma
+ * gives 2^-24), and "subnormal", dim products each below float's smallest
+ * normal (2^-126), exact, whose sum crosses into the normal range (an fma
+ * or a flush to zero shows). Prefix: "" for the GPU's run, "cpu." for
+ * llamada's CPU matmul after the GPU is opened, which must not change. */
+static void gpu_cases(Transformer *t, const char *prefix) {
+    Config *p = &t->config;
+    TransformerWeights *w = &t->weights;
+    int dim = p->dim;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int hidden_dim = p->hidden_dim;
+    unsigned long long l = p->n_layers > 1 ? 1 : 0;
+
+    float *x = calloc(dim, sizeof(float));
+    float *xb = calloc(dim, sizeof(float));
+    float *q = calloc(dim, sizeof(float));
+    float *k = calloc(kv_dim, sizeof(float));
+    float *hb = calloc(hidden_dim, sizeof(float));
+    float *xh = calloc(hidden_dim, sizeof(float));
+    float *y = calloc(dim, sizeof(float));
+    float *logits = calloc(p->vocab_size, sizeof(float));
+    float *big_x = calloc(dim + 10, sizeof(float));
+    float *big_out = calloc(dim + 12, sizeof(float));
+    float *sub_w = calloc(dim, sizeof(float));
+    float *sub_x = calloc(dim, sizeof(float));
+    int tokens[2] = {1, p->vocab_size - 1};
+    char name[96];
+
+    for (int i = 0; i < 2; i++) {
+        int token = tokens[i];
+        memcpy(x, w->token_embedding_table + (size_t)token * dim, dim * sizeof(*x));
+        rmsnorm(xb, x, w->rms_att_weight + l*dim, dim);
+#define CASE(what, out, n) \
+        (snprintf(name, sizeof name, "%stok%d.%s", prefix, token, what), vec(name, out, n))
+        matmul(q, x, w->wq + l*dim*dim, dim, dim);
+        CASE("matmul_wq", q, dim);
+        matmul(k, x, w->wk + l*dim*kv_dim, dim, kv_dim);
+        CASE("matmul_wk", k, kv_dim);
+        matmul(hb, x, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
+        CASE("matmul_w1", hb, hidden_dim);
+        matmul(logits, x, w->wcls, p->dim, p->vocab_size);
+        CASE("matmul_wcls", logits, p->vocab_size);
+        matmul(q, xb, w->wq + l*dim*dim, dim, dim);
+        CASE("chain_wq", q, dim);
+        memcpy(big_x + 5, x, dim * sizeof(*x));
+        matmul(big_out + 7, big_x + 5, w->wq + l*dim*dim, dim, dim);
+        CASE("slice_wq", big_out + 7, dim);
+#undef CASE
+    }
+
+    /* w2 takes hidden_dim inputs: its own row 0 */
+    memcpy(xh, w->w2 + l*dim*hidden_dim, hidden_dim * sizeof(*xh));
+    matmul(y, xh, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
+    snprintf(name, sizeof name, "%smatmul_w2", prefix);
+    vec(name, y, dim);
+
+    float fused_w[2] = {-(1.0f + 0x1p-11f), 1.0f + 0x1p-12f};
+    float fused_x[2] = {1.0f, 1.0f + 0x1p-12f};
+    float one[1];
+    matmul(one, fused_x, fused_w, 2, 1);
+    snprintf(name, sizeof name, "%sfused", prefix);
+    vec(name, one, 1);
+
+    for (int j = 0; j < dim; j++) {
+        sub_w[j] = (1.0f + (float)(j % 7) * 0.125f) * 0x1p-67f;
+        sub_x[j] = (1.0f + (float)(j % 5) * 0.25f) * 0x1p-67f;
+    }
+    matmul(one, sub_x, sub_w, dim, 1);
+    snprintf(name, sizeof name, "%ssubnormal", prefix);
+    vec(name, one, 1);
+
+    free(x); free(xb); free(q); free(k); free(hb); free(xh); free(y);
+    free(logits); free(big_x); free(big_out); free(sub_w); free(sub_x);
+}
+
+static void dump_gpu(Transformer *t) {
+    gpu_cases(t, "");
+    gpu_cases(t, "cpu.");
+}
+
 int main(int argc, char *argv[]) {
-    const char *usage = "usage: ref_dump <weights|math|kernels|forward|sequence|generate|sample|decode|encode"
+    const char *usage = "usage: ref_dump <weights|math|kernels|gpu|forward|sequence|generate|sample|decode|encode"
                         "|rope_coefficients> <checkpoint.bin> [tokenizer.bin]\n"
                         "       ref_dump pretokenize <checkpoint.bin> <tokenizer.bin> <stories> <shard.bin>\n";
     if (argc == 6 && strcmp(argv[1], "pretokenize") == 0)
@@ -1455,6 +1542,7 @@ int main(int argc, char *argv[]) {
         strcmp(argv[1], "weights") == 0 ? dump_weights :
         strcmp(argv[1], "math") == 0    ? dump_math :
         strcmp(argv[1], "kernels") == 0 ? dump_kernels :
+        strcmp(argv[1], "gpu") == 0     ? dump_gpu :
         strcmp(argv[1], "forward") == 0 ? dump_forward :
         strcmp(argv[1], "sequence") == 0 ? dump_sequence :
         strcmp(argv[1], "generate") == 0 ? dump_generate :

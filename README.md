@@ -72,8 +72,12 @@ batch of windows (its micro-steps, the loss divided by
 result is the same bits for any number of tasks, then clipping, the rate
 and the AdamW step, with `train.py`'s settings and its command line;
 two iterations are within bounds of `model.py` and torch in float64 (the
-`training` check). Next: saving checkpoints and evaluating during a run,
-then the long runs, and the GPU.
+`training` check). And the GPU has begun: llamada drives the laptop's
+RTX 4080 through NVIDIA's CUDA driver (`nvcuda.dll`, loaded at run time,
+nothing to install) with kernels written in PTX, and its first, a matmul
+summing in `run.c`'s order, gives `run.c`'s bits (the `gpu` check). Next:
+the training forward and backward passes on the GPU, then saving
+checkpoints, evaluating during a run, and the long runs.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -103,6 +107,7 @@ OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
+OK   gpu      17036 lines match run.c bit for bit, the GPU's matmul and the CPU's after it
 ```
 
 The release build runs this in about half an hour, nearly all of it
@@ -180,8 +185,11 @@ loaded in   24 ms
    - [x] `train.py`'s training loop: `llamada_train train`, its iterations
      within bounds of `model.py` and torch in float64, the same bits with
      any number of tasks (both builds)
-   - [ ] Training runs on TinyStories (checkpoints saved, evaluation
-     during the run); then the GPU
+   - [x] The GPU, first piece: the CUDA driver API from Ada (`nvcuda.dll`
+     loaded at run time) and a PTX matmul, bit-identical to `run.c`'s
+     (both builds; skipped without a GPU)
+   - [ ] Training runs on TinyStories on the GPU (its forward and
+     backward passes, checkpoints saved, evaluation during the run)
 
 ## How it is checked
 
@@ -396,6 +404,22 @@ loaded in   24 ms
   sum doesn't depend on which task finished first. The piece passes on
   stories15M and, once, on an untied copy whose classifier is a copy of
   the embedding (592 comparisons, the classifier's among them).
+- **The GPU, against run.c.** The `gpu` piece runs `Llamada.GPU`'s matmul
+  on the `kernels` piece's matmul cases (both tokens' embedding rows
+  through every weight shape, the attention norm's output into Wq, Wq on
+  slices that don't start at 0, W2 on its own row 0) and on two built
+  ones real weights don't give: "fused", a sum whose bits an fma would
+  change (w1 x1 = 1 + 2^-11 + 2^-24 rounds, a tie to even, to
+  1 + 2^-11, which the running sum -(1 + 2^-11) cancels: 0, where an fma
+  gives 2^-24), and "subnormal", 288 exact products below float's
+  smallest normal whose sum crosses into the normal range. `ref_dump gpu`
+  runs `run.c`'s own `matmul` on the same cases, and every line must
+  match, bit for bit: one GPU thread a row adds the products in `run.c`'s
+  order, each rounded on its own (PTX's `mul.rn` and `add.rn`). Then
+  llamada's CPU matmul runs again on every case with the GPU open, and
+  must match too. Without an NVIDIA GPU or driver the piece is skipped,
+  saying why (the user's choice); hiding every device
+  (`CUDA_VISIBLE_DEVICES=-1`) shows it does.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -627,7 +651,13 @@ loaded in   24 ms
   pass, failed only the one-task run's bits (all five files differ). A
   window failing mid-batch, the first of three with an id the vocabulary
   lacks while the others waited for its turn, stopped the run with a
-  message and exit code 1, after 13 seconds, rather than hanging.
+  message and exit code 1, after 13 seconds, rather than hanging. For
+  `gpu`: one `fma.rn` instead of `mul.rn` then `add.rn` failed 8,310 of
+  the 17,036 lines, every GPU case but "subnormal" (whose products are
+  exact, so fused or not gives the same), "fused" among them; each row
+  read from row d - 1 - i failed 8,516, every case from real weights; and
+  subnormals flushed to zero (`.ftz`) failed exactly one line,
+  "subnormal".
 - **Text alone would not have caught those.** With keys cached unrotated,
   65 of the 255 broken positions still predicted the same top token; with
   the projections swapped, position 0 still predicted `' Once'`. Hence
@@ -804,7 +834,10 @@ submodule pinned to the `run.c` that the port is checked against. The
 and numpy (developed with Python 3.14.10, torch 2.15.0 for the CPU, numpy
 2.5.5); without them it fails, it doesn't skip. The `stories` and
 `validation` checks read TinyStories' validation shard (see "Training
-data"), and fail without it too.
+data"), and fail without it too. The `gpu` check needs an NVIDIA GPU and
+driver (developed with an RTX 4080 Laptop GPU, compute capability 8.9,
+driver 621.40, CUDA driver API 13.5) and nothing else: no CUDA toolkit,
+as the driver compiles PTX itself. Without them it is skipped.
 
 ## Training data
 
@@ -927,6 +960,8 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, `Backward`, and `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
 | `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
 | `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss, in tasks |
+| `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory, launches |
+| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX: `Matmul`, one thread a row, `run.c`'s order and rounding |
 | `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order), clipping, the rate and the AdamW step, with `train.py`'s settings |
 | `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
@@ -1146,6 +1181,14 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   from the project keeps its results in `obj/<profile>/gnatprove`, and
   `gnatprove.out` adds them in: a deleted probe once turned 0 unproved
   checks into 15. The `prove` piece clears the directory first.
+- **A GPU fuses unless told not to.** PTX's plain `mul.f32` and
+  `add.f32` may be fused into one `fma` by the driver's compiler, whose
+  single rounding gives other bits than C's multiply then add. With an
+  explicit rounding mode (`mul.rn.f32`, `add.rn.f32`) they never are: on
+  this driver, measured once on 1,000,000 inputs, the pair matched the
+  CPU's `a * b + c` every time, while `fma.rn` differed on 121,795. That
+  is what lets a GPU matmul give `run.c`'s bits; the `gpu` check's
+  "fused" case would show a driver that fused them anyway.
 - **Without `-f`, GNATprove replays.** It keeps each prover's earlier
   attempts per check and reuses them, so a quick `--limit-lines` run
   without `-f`, after earlier runs, reported trivial checks (an index

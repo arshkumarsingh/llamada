@@ -13,11 +13,19 @@ it, then stop for the user's review before starting the next.
   Show the check can fail with a mutation that touches every element.
 - Build Ada with `alr build`; build the C side with
   `scripts/build-ref.ps1`. Never `-Ofast` or `-ffast-math` on either side.
-  Run `scripts/check.ps1` under both `alr build` and `alr build --release`.
-  The development build is slow (`forward`, `generate` and `text` run
-  hundreds of positions with every check on); for mutation runs, iterate
-  with `--release` and `-Piece <name>`, then do the final full check in
-  development. Wall-clock time on this laptop has varied about 4x for the
+  Checks are scoped to what a change can affect (the user's choice): for
+  each piece, run its new or changed pieces and the pieces whose programs
+  it touched (`llamada_dump` or `Diagnostics`: the dump pieces;
+  `llamada_train`, `Trainer` or `Data`: `stories`, `validation`,
+  `training`; `Engine`, `Forward` or the kernels: nearly all), with
+  `-Piece`, under both `alr build` and `alr build --release`; `prove`
+  only when a SPARK unit or `Math`'s contracts change. Say in the commit
+  which ran. Before closing a milestone, or every few pieces, run the
+  whole `scripts/check.ps1`, `prove` included, in both builds, to catch
+  what the scoping missed. The development build is slow (`forward`,
+  `generate` and `text` run hundreds of positions with every check on);
+  for mutation runs, iterate with `--release` and `-Piece <name>`, then
+  do the final check in development. Wall-clock time on this laptop has varied about 4x for the
   same compiled code (cause unknown): confirm which build is in `bin/` by
   contents, not by how long it takes (a development `llamada_dump.exe`
   contains "failed precondition" strings, a release one none), and don't
@@ -133,8 +141,12 @@ it, then stop for the user's review before starting the next.
   on llamada's own inputs, each step from llamada's state before it; its
   big files go under `$env:TEMP\llamada-check`, outside OneDrive. Ask before
   installing torch, numpy or sentencepiece, or downloading TinyStories.
-  GPU code is checked against the CPU path within a tolerance, never
-  instead of it.
+  GPU code is checked against `run.c` bit for bit where a thread keeps
+  `run.c`'s order (PTX's `mul.rn` then `add.rn`, never `fma`), otherwise
+  against the CPU path within a tolerance, never instead of it. The GPU
+  goes through `nvcuda.dll`, loaded at run time (`Llamada.CUDA`): no
+  program may need it to start, and the `gpu` piece skips without it
+  (the user's choice).
 - TinyStories lives in `C:\llamada-data` (outside OneDrive; only the
   shards in use unpacked, `data00.json` being train.py's validation
   split). `tools/tinystories_ref.py` lifts what needs Python's own

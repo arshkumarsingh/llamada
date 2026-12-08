@@ -28,6 +28,12 @@ package Llamada.Diagnostics is
    --  procedure on inputs taken from the (already verified) weights.
    procedure Dump_Kernels (CP : Llamada.Model.Checkpoint);
 
+   --  Piece "gpu": Llamada.GPU's matmul on the kernels piece's matmul
+   --  cases and two built ones (a sum an fma would change, products all
+   --  subnormal), then Llamada.Kernels' matmul on the same cases, now that
+   --  the GPU is open, under "cpu.".  Raises CUDA.No_GPU without a GPU.
+   procedure Dump_GPU (CP : Llamada.Model.Checkpoint);
+
    --  Piece "forward": the full forward pass over every position of a
    --  fixed token sequence.  Per position, the argmax and an
    --  order-sensitive hash of all the logits' bits; every logit for

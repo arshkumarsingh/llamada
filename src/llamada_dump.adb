@@ -4,6 +4,7 @@ with Ada.IO_Exceptions;
 with Ada.Real_Time;
 with Ada.Text_IO;
 
+with Llamada.CUDA;
 with Llamada.Diagnostics;
 with Llamada.Model;
 with Llamada.Tokenizer;
@@ -18,15 +19,19 @@ procedure Llamada_Dump is
 
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
-     (Info, Weights, Math, Kernels, Forward, Sequence, Loss, Backward,
+     (Info, Weights, Math, Kernels, GPU, Forward, Sequence, Loss, Backward,
       Gradients, Optimizer, Generate, Sample, Decode, Encode);
+
+   --  The exit status of "gpu" where there is no GPU, which
+   --  scripts/check.ps1 reports as skipped rather than failed.
+   No_GPU_Status : constant Exit_Status := 3;
 
    procedure Usage is
    begin
       Put_Line
         (Standard_Error,
          "usage: llamada_dump"
-         & " <info|weights|math|kernels|forward|sequence|backward|generate"
+         & " <info|weights|math|kernels|gpu|forward|sequence|backward|generate"
          & "|sample|decode|encode>"
          & " <checkpoint.bin> [tokenizer.bin]"
          & ASCII.LF
@@ -72,6 +77,7 @@ begin
       when Weights  => Llamada.Diagnostics.Dump_Weights (Argument (2), CP);
       when Math     => Llamada.Diagnostics.Dump_Math (CP);
       when Kernels  => Llamada.Diagnostics.Dump_Kernels (CP);
+      when GPU      => Llamada.Diagnostics.Dump_GPU (CP);
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);
@@ -108,6 +114,16 @@ exception
    when E : Llamada.Model.Format_Error
           | Llamada.Tokenizer.Format_Error
           | Ada.IO_Exceptions.Name_Error =>
+      Put_Line
+        (Standard_Error,
+         "llamada_dump: " & Ada.Exceptions.Exception_Message (E));
+      Set_Exit_Status (Failure);
+   when E : Llamada.CUDA.No_GPU =>
+      Put_Line
+        (Standard_Error,
+         "llamada_dump: no GPU: " & Ada.Exceptions.Exception_Message (E));
+      Set_Exit_Status (No_GPU_Status);
+   when E : Llamada.CUDA.CUDA_Error =>
       Put_Line
         (Standard_Error,
          "llamada_dump: " & Ada.Exceptions.Exception_Message (E));
