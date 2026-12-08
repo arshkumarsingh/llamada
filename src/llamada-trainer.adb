@@ -7,14 +7,25 @@ package body Llamada.Trainer is
    use T.E.S;
 
    procedure Allocate
-     (W : T.E.Weights; Workers : Positive; Space : out Workspace_Ref) is
+     (W       : T.E.Weights;
+      Workers : Positive;
+      Space   : out Workspace_Ref;
+      On_GPU  : Boolean := False) is
    begin
-      Space := new Workspace (1 .. Workers);
-      for TS of Space.all loop
+      Space := new Workspace (Workers);
+      Space.On_GPU := On_GPU;
+      for TS of Space.Tasks loop
          T.Allocate (TS.A);
          T.Allocate (TS.B);
          T.Allocate_Gradients (W, TS.G);
+         if On_GPU then
+            Llamada.GPU.Create (TS.A.Device);
+            T.Allocate (W, TS.DG);
+         end if;
       end loop;
+      if On_GPU then
+         T.Allocate (W, Space.Sum);
+      end if;
    end Allocate;
 
    --  The windows' gradients go into G in window order: Wait (K) returns
@@ -78,7 +89,8 @@ package body Llamada.Trainer is
       Workers : Positive;
       G       : T.E.Weights;
       Losses  : out Loss_Array;
-      Spent   : out Times)
+      Spent   : out Times;
+      On      : access constant T.Device_Weights := null)
    is
       use Ada.Real_Time;
 
@@ -95,7 +107,7 @@ package body Llamada.Trainer is
       procedure Work (Item : Positive; Worker : Positive) is
          K       : constant Positive := Starts'First + (Item - 1);
          Start   : constant Natural := Starts (K);
-         TS      : Task_Space renames Space (Worker);
+         TS      : Task_Space renames Space.Tasks (Worker);
          Inputs  : T.Token_Sequence (Position);
          Targets : T.Token_Sequence (Position);
          Each    : T.Position_Values (Position);
@@ -125,14 +137,22 @@ package body Llamada.Trainer is
                Targets (P) := Vocab_Index (Y);
             end;
          end loop;
-         T.Forward (W, TS.A, Inputs);
+         T.Forward (W, TS.A, Inputs, On);
          T.Loss (TS.A, Targets, Each, Mean);
          Losses (K) := Mean;
          Forward_Times (K) := To_Duration (Clock - Began);
 
          Began := Clock;
-         T.Zero_Gradients (TS.G);
-         T.Backward (W, TS.A, Inputs, Targets, TS.G, TS.B, Count);
+         if On = null then
+            T.Zero_Gradients (TS.G);
+            T.Backward (W, TS.A, Inputs, Targets, TS.G, TS.B, Count);
+         else
+            T.Zero_Norms (TS.G);
+            T.Zero (TS.DG, TS.A.Device);
+            T.Backward
+              (W, TS.A, Inputs, Targets, TS.G, TS.B, Count, On,
+               TS.DG'Access);
+         end if;
          Backward_Times (K) := To_Duration (Clock - Began);
 
          Turn.Wait (Item);
@@ -140,7 +160,14 @@ package body Llamada.Trainer is
             return;  --  another window failed; Parallel_For raises its error
          end if;
          Began := Clock;
-         T.Add_Gradients (G, TS.G);
+         if On = null then
+            T.Add_Gradients (G, TS.G);
+         else
+            --  On this task's stream, which Add waits for: done before
+            --  the next window's turn.
+            T.Add (Space.Sum, TS.DG, TS.A.Device);
+            T.Add_Norms (G, TS.G);
+         end if;
          Backward_Times (K) :=
            Backward_Times (K) + To_Duration (Clock - Began);
          Turn.Pass;
@@ -153,7 +180,14 @@ package body Llamada.Trainer is
       procedure Run_All is new Llamada.Parallel_For (Work);
    begin
       T.Zero_Gradients (G);
+      if On /= null then
+         T.Zero (Space.Sum, Space.Tasks (1).A.Device);
+      end if;
       Run_All (Starts'Length, Tasks);
+      if On /= null then
+         --  The matrices' sums; the norms' are in G already.
+         T.Download (Space.Sum, G, Space.Tasks (1).A.Device);
+      end if;
       Spent := (others => 0.0);
       for K in Starts'Range loop
          Spent.Forward := Spent.Forward + Forward_Times (K);

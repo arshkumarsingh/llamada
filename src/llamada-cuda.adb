@@ -55,12 +55,28 @@ package body Llamada.CUDA is
    type Free_Access is access function (P : Device_Pointer) return Result
      with Convention => C;
    type To_Device_Access is access function
-     (Destination : Device_Pointer; Source : Address; Bytes : size_t)
-      return Result
+     (Destination : Device_Pointer;
+      Source      : Address;
+      Bytes       : size_t;
+      On          : Address) return Result
      with Convention => C;
    type From_Device_Access is access function
-     (Destination : Address; Source : Device_Pointer; Bytes : size_t)
-      return Result
+     (Destination : Address;
+      Source      : Device_Pointer;
+      Bytes       : size_t;
+      On          : Address) return Result
+     with Convention => C;
+   type Memset_Access is access function
+     (Destination : Device_Pointer;
+      Value       : unsigned;
+      Count       : size_t;
+      On          : Address) return Result
+     with Convention => C;
+   type Stream_Create_Access is access function
+     (S : access Address; Flags : unsigned) return Result
+     with Convention => C;
+   type Stream_Synchronize_Access is access function
+     (S : Address) return Result
      with Convention => C;
    type Launch_Access is access function
      (F                                  : Address;
@@ -70,8 +86,6 @@ package body Llamada.CUDA is
       Stream                             : Address;
       Parameters                         : Address;
       Extra                              : Address) return Result
-     with Convention => C;
-   type Synchronize_Access is access function return Result
      with Convention => C;
    type Set_Current_Access is access function (C : Address) return Result
      with Convention => C;
@@ -104,10 +118,14 @@ package body Llamada.CUDA is
      (Address, To_Device_Access);
    function To_From_Device is new Ada.Unchecked_Conversion
      (Address, From_Device_Access);
+   function To_Memset is new Ada.Unchecked_Conversion
+     (Address, Memset_Access);
+   function To_Stream_Create is new Ada.Unchecked_Conversion
+     (Address, Stream_Create_Access);
+   function To_Stream_Synchronize is new Ada.Unchecked_Conversion
+     (Address, Stream_Synchronize_Access);
    function To_Launch is new Ada.Unchecked_Conversion
      (Address, Launch_Access);
-   function To_Synchronize is new Ada.Unchecked_Conversion
-     (Address, Synchronize_Access);
    function To_Set_Current is new Ada.Unchecked_Conversion
      (Address, Set_Current_Access);
    function To_Error_Name is new Ada.Unchecked_Conversion
@@ -125,8 +143,10 @@ package body Llamada.CUDA is
    Free_Memory    : Free_Access;
    To_Device      : To_Device_Access;
    From_Device    : From_Device_Access;
+   Memset         : Memset_Access;
+   Stream_Create  : Stream_Create_Access;
+   Stream_Sync    : Stream_Synchronize_Access;
    Launch_Kernel  : Launch_Access;
-   Synchronize    : Synchronize_Access;
    Set_Current    : Set_Current_Access;
    Error_Name     : Error_Name_Access;
 
@@ -183,10 +203,13 @@ package body Llamada.CUDA is
       Get_Function := To_Get_Function (Entry_Point ("cuModuleGetFunction"));
       Alloc := To_Alloc (Entry_Point ("cuMemAlloc_v2"));
       Free_Memory := To_Free (Entry_Point ("cuMemFree_v2"));
-      To_Device := To_To_Device (Entry_Point ("cuMemcpyHtoD_v2"));
-      From_Device := To_From_Device (Entry_Point ("cuMemcpyDtoH_v2"));
+      To_Device := To_To_Device (Entry_Point ("cuMemcpyHtoDAsync_v2"));
+      From_Device := To_From_Device (Entry_Point ("cuMemcpyDtoHAsync_v2"));
+      Memset := To_Memset (Entry_Point ("cuMemsetD32Async"));
+      Stream_Create := To_Stream_Create (Entry_Point ("cuStreamCreate"));
+      Stream_Sync :=
+        To_Stream_Synchronize (Entry_Point ("cuStreamSynchronize"));
       Launch_Kernel := To_Launch (Entry_Point ("cuLaunchKernel"));
-      Synchronize := To_Synchronize (Entry_Point ("cuCtxSynchronize"));
       Set_Current := To_Set_Current (Entry_Point ("cuCtxSetCurrent"));
       Error_Name := To_Error_Name (Entry_Point ("cuGetErrorName"));
 
@@ -208,7 +231,9 @@ package body Llamada.CUDA is
          raise No_GPU with "the NVIDIA driver finds no device";
       end if;
       Check (Device_Get (Device'Access, 0), "cuDeviceGet");
-      Check (Context_Create (Context'Access, 0, Device), "cuCtxCreate");
+      --  CU_CTX_SCHED_BLOCKING_SYNC: a task waiting for the device sleeps
+      --  rather than spinning on a processor the other tasks need.
+      Check (Context_Create (Context'Access, 4, Device), "cuCtxCreate");
       Opened := True;
    end Open;
 
@@ -300,28 +325,70 @@ package body Llamada.CUDA is
    function Pointer (B : Buffer) return Device_Pointer is (B.Pointer);
    function Size (B : Buffer) return Natural is (B.Bytes);
 
+   procedure Create (S : out Stream) is
+      Handle : aliased Address;
+   begin
+      --  CU_STREAM_NON_BLOCKING: no waiting on the default stream.
+      Check (Stream_Create (Handle'Access, 1), "cuStreamCreate");
+      S := Stream (Handle);
+   end Create;
+
+   --  Copies on a stream from pageable host memory: HtoD returns once the
+   --  host memory is staged, DtoH once the copy is done; either way the
+   --  stream runs them in order with its kernels.
    procedure Copy_To_Device
-     (B : Buffer; From : System.Address; Bytes : Natural) is
+     (B      : Buffer;
+      From   : System.Address;
+      Bytes  : Natural;
+      On     : Stream := Null_Stream;
+      Offset : Natural := 0) is
    begin
       if Bytes > 0 then
-         Check (To_Device (B.Pointer, From, size_t (Bytes)), "cuMemcpyHtoD");
+         Check
+           (To_Device
+              (B.Pointer + Device_Pointer (Offset), From, size_t (Bytes),
+               Address (On)),
+            "cuMemcpyHtoDAsync");
       end if;
    end Copy_To_Device;
 
    procedure Copy_From_Device
-     (To : System.Address; B : Buffer; Bytes : Natural) is
+     (To     : System.Address;
+      B      : Buffer;
+      Bytes  : Natural;
+      On     : Stream := Null_Stream;
+      Offset : Natural := 0) is
    begin
       if Bytes > 0 then
-         Check (From_Device (To, B.Pointer, size_t (Bytes)), "cuMemcpyDtoH");
+         Check
+           (From_Device
+              (To, B.Pointer + Device_Pointer (Offset), size_t (Bytes),
+               Address (On)),
+            "cuMemcpyDtoHAsync");
+         Check (Stream_Sync (Address (On)), "cuStreamSynchronize");
       end if;
    end Copy_From_Device;
+
+   procedure Zero (B : Buffer; Bytes : Natural; On : Stream := Null_Stream) is
+   begin
+      if Bytes > 0 then
+         Check (Memset (B.Pointer, 0, size_t (Bytes / 4), Address (On)),
+                "cuMemsetD32Async");
+      end if;
+   end Zero;
+
+   procedure Synchronize (On : Stream) is
+   begin
+      Check (Stream_Sync (Address (On)), "cuStreamSynchronize");
+   end Synchronize;
 
    procedure Launch
      (K         : Kernel;
       Blocks    : Positive;
       Threads   : Positive;
       Arguments : Argument_List;
-      Blocks_Y  : Positive := 1)
+      Blocks_Y  : Positive := 1;
+      On        : Stream := Null_Stream)
    is
       type Address_Array is array (Arguments'Range) of Address
         with Convention => C;
@@ -335,9 +402,9 @@ package body Llamada.CUDA is
            (Address (K),
             unsigned (Blocks), unsigned (Blocks_Y), 1,
             unsigned (Threads), 1, 1,
-            0, System.Null_Address, Parameters'Address, System.Null_Address),
+            0, Address (On), Parameters'Address, System.Null_Address),
          "cuLaunchKernel");
-      Check (Synchronize.all, "cuCtxSynchronize");
+      Check (Stream_Sync (Address (On)), "cuStreamSynchronize");
    end Launch;
 
 end Llamada.CUDA;

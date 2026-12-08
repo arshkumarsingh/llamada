@@ -34,6 +34,16 @@ package Llamada.Diagnostics is
    --  the GPU is open, under "cpu.".  Raises CUDA.No_GPU without a GPU.
    procedure Dump_GPU (CP : Llamada.Model.Checkpoint);
 
+   --  Piece "gpu": Llamada.GPU's backward kernels, each fed from the
+   --  weights, then the CPU's computation of the same, under "cpu.", for
+   --  the piece to compare bit for bit: the input gradient (every weight
+   --  shape, 37 positions and one, and "saturate", sums past float's
+   --  largest), the weights' gradient (every shape, from the weight itself
+   --  as a non-zero start), the embedding's rows (a token repeated, and
+   --  one position), and a gradient added to another.  Raises CUDA.No_GPU
+   --  without a GPU.
+   procedure Dump_GPU_Backward (CP : Llamada.Model.Checkpoint);
+
    --  Piece "forward": the full forward pass over every position of a
    --  fixed token sequence.  Per position, the argmax and an
    --  order-sensitive hash of all the logits' bits; every logit for
@@ -79,9 +89,16 @@ package Llamada.Diagnostics is
    --  the mean loss and the logits at the first and last position (in
    --  decimal), and every gradient so far written to Prefix.seq<n>.bin
    --  (float32, in the checkpoint's order).  Loaded from Path, whose
-   --  header is C.
+   --  header is C.  On_GPU: with the matmuls of the forward and backward
+   --  passes on the GPU, the weights' gradients kept there between
+   --  sequences (piece "gpu", which compares the bytes with the CPU's);
+   --  raises CUDA.No_GPU without one.
    procedure Dump_Gradients
-     (Path : String; C : Llamada.Model.Config; Sequences, Prefix : String);
+     (Path      : String;
+      C         : Llamada.Model.Config;
+      Sequences : String;
+      Prefix    : String;
+      On_GPU    : Boolean := False);
 
    --  Piece "optimizer", checked against torch.optim.AdamW and
    --  clip_grad_norm_ in float64 (tools/torch_ref.py) within per-element

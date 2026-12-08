@@ -19,9 +19,10 @@ procedure Llamada_Dump is
 
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
-     (Info, Weights, Math, Kernels, GPU, Forward, Sequence, GPU_Sequence,
-      Loss, Backward, Gradients, Optimizer, Generate, Sample, Decode,
-      Encode);
+     (Info, Weights, Math, Kernels, GPU, GPU_Backward, Forward, Sequence,
+      GPU_Sequence,
+      Loss, Backward, Gradients, GPU_Gradients, Optimizer, Generate, Sample,
+      Decode, Encode);
 
    --  The exit status of "gpu" where there is no GPU, which
    --  scripts/check.ps1 reports as skipped rather than failed.
@@ -32,15 +33,16 @@ procedure Llamada_Dump is
       Put_Line
         (Standard_Error,
          "usage: llamada_dump"
-         & " <info|weights|math|kernels|gpu|forward|sequence|gpu_sequence"
+         & " <info|weights|math|kernels|gpu|gpu_backward|forward|sequence"
+         & "|gpu_sequence"
          & "|backward|generate"
          & "|sample|decode|encode>"
          & " <checkpoint.bin> [tokenizer.bin]"
          & ASCII.LF
          & "       llamada_dump loss <checkpoint.bin> <sequences.txt>"
          & ASCII.LF
-         & "       llamada_dump gradients <checkpoint.bin> <sequences.txt>"
-         & " <output prefix>"
+         & "       llamada_dump <gradients|gpu_gradients> <checkpoint.bin>"
+         & " <sequences.txt> <output prefix>"
          & ASCII.LF
          & "       llamada_dump optimizer <checkpoint.bin> <sequences.txt>"
          & " <output directory>");
@@ -80,6 +82,7 @@ begin
       when Math     => Llamada.Diagnostics.Dump_Math (CP);
       when Kernels  => Llamada.Diagnostics.Dump_Kernels (CP);
       when GPU      => Llamada.Diagnostics.Dump_GPU (CP);
+      when GPU_Backward => Llamada.Diagnostics.Dump_GPU_Backward (CP);
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);
@@ -95,10 +98,11 @@ begin
          else
             Usage;
          end if;
-      when Gradients =>
+      when Gradients | GPU_Gradients =>
          if Argument_Count = 4 then
             Llamada.Diagnostics.Dump_Gradients
-              (Argument (2), CP.Cfg, Argument (3), Argument (4));
+              (Argument (2), CP.Cfg, Argument (3), Argument (4),
+               On_GPU => Which = GPU_Gradients);
          else
             Usage;
          end if;

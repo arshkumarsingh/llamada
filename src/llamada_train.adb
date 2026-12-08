@@ -51,11 +51,12 @@ with Llamada.Training;
 --  its configurator takes them (--learning_rate=5e-5), with its defaults:
 --  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
 --  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, and
---  device, which must be cpu for now (the backward pass doesn't run on the
---  GPU yet).  It runs
---  iterations 0 .. max_iters, as train.py does, or the first n with
---  -iters n.  Each iteration prints train.py's log line (its loss being
---  the last micro-step's batch mean), and its times to standard error.
+--  device: cpu (llamada's default) or cuda (train.py's), which runs the
+--  matmuls of the forward and backward passes on the GPU, with the same
+--  output.  It runs iterations 0 .. max_iters, as train.py does, or the
+--  first n with -iters n.  Each iteration prints train.py's log line
+--  (its loss being the last micro-step's batch mean), and its times to
+--  standard error.
 --  -dump writes, into <dir>, each window's loss and each iteration's
 --  exact learning rate and norm to standard output, and as float32 files
 --  in the checkpoint's order: iter<k>.g_raw.bin, the gradient before
@@ -262,7 +263,8 @@ procedure Llamada_Train is
       package Real_IO is new Ada.Text_IO.Float_IO (Llamada.Real);
       package Long_IO is new Ada.Text_IO.Float_IO (Long_Float);
 
-      Set : Loop_Of.Settings;
+      Set     : Loop_Of.Settings;
+      Use_GPU : Boolean := False;  --  --device=cuda
 
       --  One --name=value of the command line into Set.
       procedure Apply (S : String) is
@@ -300,11 +302,9 @@ procedure Llamada_Train is
             elsif Name = "decay_lr" then
                raise Setting_Error with S & ": decay_lr is True or False";
             elsif Name = "device" and then Value = "cpu" then
-               null;
+               Use_GPU := False;
             elsif Name = "device" and then Value = "cuda" then
-               raise Setting_Error with
-                 S & ": the backward pass doesn't run on the GPU yet (eval"
-                 & " takes it)";
+               Use_GPU := True;
             elsif Name = "device" then
                raise Setting_Error with S & ": device is cpu or cuda";
             else
@@ -339,6 +339,8 @@ procedure Llamada_Train is
       end Scientific;
 
       W, G        : Engine.Weights;
+      Device_W    : aliased Tr.Device_Weights;
+      On          : access constant Tr.Device_Weights := null;
       State       : Tr.Optimizer_State;
       Space       : Loop_Of.Workspace_Ref;
       Ids         : Llamada.Data.Id_Array_Ref;
@@ -384,7 +386,12 @@ procedure Llamada_Train is
          Engine.Load (Checkpoint, W);
          Tr.Allocate_Gradients (W, G);
          Tr.Allocate (W, State);
-         Loop_Of.Allocate (W, Tasks, Space);
+         if Use_GPU then
+            Llamada.GPU.Open;
+            Tr.Upload (W, Device_W);
+            On := Device_W'Access;
+         end if;
+         Loop_Of.Allocate (W, Tasks, Space, On_GPU => Use_GPU);
 
          for It in 0 .. Runs - 1 loop
             declare
@@ -404,7 +411,7 @@ procedure Llamada_Train is
             begin
                Loop_Of.Batch_Gradient
                  (W, Ids.all, Batch, Count, Space.all, Tasks, G, Losses,
-                  Spent);
+                  Spent, On);
                if Dumping then
                   for K in Batch'Range loop
                      Put ("iter " & Trim (It'Image) & " window "
@@ -421,6 +428,9 @@ procedure Llamada_Train is
                end if;
                LR := Loop_Of.Learning_Rate (Set, It);
                Loop_Of.Step (Set, W, G, State, LR);
+               if Use_GPU then
+                  Tr.Refresh (W, Device_W);  --  the next forward pass's
+               end if;
                if Dumping then
                   Engine.Write_Tensors (Name & ".p.bin", W);
                   Engine.Write_Tensors (Name & ".m.bin", State.M);

@@ -74,6 +74,8 @@ package Llamada.Training is
       K_Rows  : KV_Rows_Ref;
       V_Rows  : KV_Rows_Ref;
       Xb_Rows : Dim_Rows_Ref;
+      --  This task's room on the GPU, made when it first goes there.
+      Device  : GPU.Workspace;
    end record;
 
    --  Room for a whole context (every position), zero-filled.
@@ -152,21 +154,52 @@ package Llamada.Training is
 
    --  Backward's scratch: one layer's gradients at every position.
    type Backward_State is record
-      DX      : Dim_Rows_Ref;   --  the residual stream's, into a layer
-      DX_Mid  : Dim_Rows_Ref;   --  and after its attention block
-      DQ      : Dim_Rows_Ref;   --  the queries', rotated, then not
-      DKeys   : E.Cache_Ref;    --  the cached keys' and values', added
-      DValues : E.Cache_Ref;    --  over every position that reads them
-      DAtt    : E.Att_Ref;      --  Attention_Backward's scratch
-      DLogits : E.Vocab_Ref;    --  one position's vectors
-      D1, D2  : E.Dim_Ref;
-      DK, DV  : E.KV_Ref;
-      DH      : E.Hidden_Ref;
-      DHb     : E.Hidden_Ref;
-      DHb2    : E.Hidden_Ref;
+      DX         : Dim_Rows_Ref;     --  the residual stream's, into a layer
+      DX_Mid     : Dim_Rows_Ref;     --  and after its attention block
+      DQ         : Dim_Rows_Ref;     --  the queries', rotated, then not
+      DKeys      : E.Cache_Ref;      --  the cached keys' and values',
+      DValues    : E.Cache_Ref;      --  added over the positions reading
+      DAtt       : E.Att_Ref;        --  Attention_Backward's scratch
+      --  The rest a row a position, as each step runs for every position
+      --  before the next (as Forward's do).
+      DLogits    : Vocab_Rows_Ref;
+      D1, D2, D3 : Dim_Rows_Ref;
+      DK, DV     : KV_Rows_Ref;
+      DH         : Hidden_Rows_Ref;
+      DHb        : Hidden_Rows_Ref;
+      DHb2       : Hidden_Rows_Ref;
    end record;
 
    procedure Allocate (B : out Backward_State);
+
+   --  The matrices' gradients on the GPU, shaped as Device_Weights: the
+   --  layers', the embedding's and the classifier's, which is the
+   --  embedding's own when the model ties them.  A GPU Backward adds the
+   --  matrices' gradients here and the norms' into its host gradient.
+   type Device_Gradients is record
+      Layers     : Device_Layer_Array;
+      Embedding  : Vocab_Dim_Device;
+      Classifier : Vocab_Dim_Device;
+   end record;
+
+   --  Zero-filled, for a model shaped as W.
+   procedure Allocate (W : E.Weights; DG : out Device_Gradients)
+     with Pre => W.Layers /= null and then GPU.Is_Open;
+
+   --  DG := 0; Into := Into + DG; G's matrices := DG's, on Space's stream.
+   procedure Zero (DG : Device_Gradients; Space : GPU.Workspace)
+     with Pre => GPU.Is_Open and then GPU.Is_Created (Space);
+   procedure Add
+     (Into : Device_Gradients; DG : Device_Gradients; Space : GPU.Workspace)
+     with Pre => GPU.Is_Open and then GPU.Is_Created (Space);
+   procedure Download
+     (DG : Device_Gradients; G : E.Weights; Space : GPU.Workspace)
+     with Pre => GPU.Is_Open and then GPU.Is_Created (Space)
+                 and then G.Layers /= null;
+
+   --  W's matrices, copied again to D after W changed (an optimizer step).
+   procedure Refresh (W : E.Weights; D : Device_Weights)
+     with Pre => W.Layers /= null and then GPU.Is_Open;
 
    --  Add into G the gradient, with respect to every weight in W, of the
    --  mean of Loss over Targets'Range, after Forward's last run on
@@ -176,6 +209,10 @@ package Llamada.Training is
    --  model.py in float64.  Count, when not 0, is the number of positions
    --  the mean is over instead: a batch's, of which this sequence is a
    --  part (piece "training").
+   --  On and DG, when not null, run the matmuls' backward on the GPU with
+   --  On's matrices, which must be W's: the matrices' gradients are then
+   --  added into DG, the norms' into G, and G's matrices are left alone.
+   --  The same bits either way.
    procedure Backward
      (W       : E.Weights;
       A       : Activations;
@@ -183,8 +220,12 @@ package Llamada.Training is
       Targets : Token_Sequence;
       G       : E.Weights;
       B       : in out Backward_State;
-      Count   : Natural := 0)
+      Count   : Natural := 0;
+      On      : access constant Device_Weights := null;
+      DG      : access constant Device_Gradients := null)
      with Pre => Tokens'Length > 0
+                 and then (On = null) = (DG = null)
+                 and then (On = null or else GPU.Is_Created (A.Device))
                  and then Tokens'First = Position'First
                  and then Targets'First = Tokens'First
                  and then Targets'Last = Tokens'Last
@@ -197,6 +238,12 @@ package Llamada.Training is
    --  classifier is its embedding): what zero_grad () leaves.
    procedure Zero_Gradients (G : E.Weights)
      with Pre => G.Layers /= null;
+
+   --  The same for the norms' weights only (a GPU Backward's host part).
+   procedure Zero_Norms (G : E.Weights)
+     with Pre => G.Layers /= null;
+   procedure Add_Norms (Into : E.Weights; G : E.Weights)
+     with Pre => Into.Layers /= null and then G.Layers /= null;
 
    --  Into := Into + G, element by element, each tensor once: Into and G
    --  must both be tied or both untied.

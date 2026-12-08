@@ -1184,6 +1184,293 @@ package body Llamada.Diagnostics is
       CPU_Cases ("cpu.");
    end Dump_GPU;
 
+   procedure Dump_GPU_Backward (CP : Llamada.Model.Checkpoint) is
+      C  : Config renames CP.Cfg;
+      W  : Weights renames CP.W;
+      D  : constant Positive := C.Dim;
+      H  : constant Positive := C.Hidden_Dim;
+      KV : constant Positive := KV_Dim (C);
+      V  : constant Positive := C.Vocab_Size;
+      LW : Layer_Weights renames
+        W.Layers (if C.N_Layers > 1 then 1 else 0);
+      Count : constant Positive := 37;  --  positions, as in "sequence"
+      Space : Llamada.GPU.Workspace;
+
+      --  Rows from the weights, of each length a kernel takes: embedding
+      --  rows (of a token as "forward" picks them) for Dim, their first
+      --  KV_Dim elements for KV_Dim, W2's rows for Hidden_Dim, embedding
+      --  columns for Vocab_Size.
+      type Kind is (Of_Dim, Of_KV, Of_Hidden, Of_Vocab);
+
+      function Length (K : Kind) return Positive is
+        (case K is
+            when Of_Dim => D, when Of_KV => KV, when Of_Hidden => H,
+            when Of_Vocab => V);
+
+      function Token (T : Natural) return Natural is
+        ((T * 7919 + 1) mod V);
+
+      function Rows (K : Kind; N : Positive) return Matrix_Access is
+         M : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. Length (K) - 1);
+      begin
+         for T in M'Range (1) loop
+            for J in M'Range (2) loop
+               M (T, J) :=
+                 (case K is
+                     when Of_Dim | Of_KV => W.Token_Embedding (Token (T), J),
+                     when Of_Hidden      => LW.W2 (T mod D, J),
+                     when Of_Vocab       => W.Token_Embedding (J, T mod D));
+            end loop;
+         end loop;
+         return M;
+      end Rows;
+
+      function Row (M : Matrix; T : Natural) return Vector_Access is
+         R : constant Vector_Access := new Vector (M'Range (2));
+      begin
+         for J in M'Range (2) loop
+            R (J) := M (T, J);
+         end loop;
+         return R;
+      end Row;
+
+      --  A hash line for every 64 rows of M, in order.
+      procedure Put_Hashes (Label : String; M : Matrix) is
+         First : Natural := M'First (1);
+      begin
+         while First <= M'Last (1) loop
+            declare
+               Last : constant Natural :=
+                 Natural'Min (First + 63, M'Last (1));
+               Hash : Unsigned_64 := Fnv_Basis;
+            begin
+               for I in First .. Last loop
+                  for J in M'Range (2) loop
+                     Hash := (Hash xor Unsigned_64 (Bits (M (I, J))))
+                       * 16#0000_0100_0000_01B3#;
+                  end loop;
+               end loop;
+               Put_Line
+                 (Label & ".rows" & Img (First) & " fnv " & Hex (Hash));
+            end;
+            First := First + 64;
+         end loop;
+      end Put_Hashes;
+
+      function On_Device (M : Matrix) return Llamada.GPU.Device_Matrix is
+         R : Llamada.GPU.Device_Matrix;
+      begin
+         Llamada.GPU.Upload (R, M'Address, M'Length (1), M'Length (2));
+         return R;
+      end On_Device;
+
+      --  DX (t) := WM' DY (t) for N positions, DY's rows from the weights.
+      procedure Input_Case
+        (Label : String; WM : Matrix; DY : Matrix; On_GPU : Boolean)
+      is
+         N  : constant Positive := DY'Length (1);
+         DX : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. WM'Length (2) - 1);
+         X  : constant Vector_Access := new Vector (0 .. WM'Length (2) - 1);
+      begin
+         if On_GPU then
+            Llamada.GPU.Matmul_Backward_Input_Rows
+              (DX (0, 0)'Address, DY (DY'First (1), DY'First (2))'Address,
+               On_Device (WM), N, Space);
+         else
+            for T in 0 .. N - 1 loop
+               Matmul_Backward_Input
+                 (X.all, Row (DY, DY'First (1) + T).all, WM);
+               for J in X'Range loop
+                  DX (T, J) := X (J);
+               end loop;
+            end loop;
+         end if;
+         for T in 0 .. N - 1 loop
+            Put_Vector (Label & ".t" & Img (T), Row (DX.all, T).all);
+         end loop;
+      end Input_Case;
+
+      --  DW starts as WM itself, then += DY (t) X (t)' for t in order.
+      procedure Weights_Case
+        (Label : String; WM : Matrix; DY, X : Matrix; On_GPU : Boolean)
+      is
+         DW : constant Matrix_Access :=
+           new Matrix (WM'Range (1), WM'Range (2));
+         N  : constant Positive := DY'Length (1);
+      begin
+         DW.all := WM;
+         if On_GPU then
+            declare
+               Dev : constant Llamada.GPU.Device_Matrix := On_Device (DW.all);
+            begin
+               Llamada.GPU.Matmul_Backward_Weights_Rows
+                 (Dev, DY (DY'First (1), DY'First (2))'Address,
+                  X (X'First (1), X'First (2))'Address, N, Space);
+               Llamada.GPU.Download (DW.all'Address, Dev, Space);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               Matmul_Backward_Weights
+                 (DW.all, Row (DY, DY'First (1) + T).all,
+                  Row (X, X'First (1) + T).all);
+            end loop;
+         end if;
+         Put_Hashes (Label, DW.all);
+      end Weights_Case;
+
+      --  The embedding's gradient, starting as the embedding itself: row
+      --  Tokens (t) += DX (t) for t in order, as Training.Backward adds
+      --  them on the CPU.
+      procedure Embedding_Case
+        (Label : String; Tokens : Natural_List; On_GPU : Boolean)
+      is
+         N   : constant Positive := Tokens'Length;
+         DE  : constant Matrix_Access := new Matrix (0 .. V - 1, 0 .. D - 1);
+         DX  : constant Matrix_Access := new Matrix (0 .. N - 1, 0 .. D - 1);
+         Ids : array (0 .. N - 1) of Unsigned_32;
+         Seen : array (0 .. V - 1) of Boolean := (others => False);
+      begin
+         DE.all := W.Token_Embedding.all;
+         for T in 0 .. N - 1 loop
+            Ids (T) := Unsigned_32 (Tokens (Tokens'First + T));
+            for J in 0 .. D - 1 loop
+               DX (T, J) := LW.Wq (T mod D, J);
+            end loop;
+         end loop;
+         if On_GPU then
+            declare
+               Dev : constant Llamada.GPU.Device_Matrix := On_Device (DE.all);
+            begin
+               Llamada.GPU.Embedding_Backward
+                 (Dev, Ids'Address, DX (0, 0)'Address, N, Space);
+               Llamada.GPU.Download (DE.all'Address, Dev, Space);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               for J in 0 .. D - 1 loop
+                  DE (Natural (Ids (T)), J) :=
+                    DE (Natural (Ids (T)), J) + DX (T, J);
+               end loop;
+            end loop;
+         end if;
+         for T of Tokens loop
+            if not Seen (T) then
+               Seen (T) := True;
+               Put_Vector (Label & ".token" & Img (T), Row (DE.all, T).all);
+            end if;
+         end loop;
+         Put_Hashes (Label, DE.all);
+      end Embedding_Case;
+
+      --  Into := Into + From, element by element, as Add_Gradients adds.
+      procedure Add_Case
+        (Label : String; Into, From : Matrix; On_GPU : Boolean)
+      is
+         Sum : constant Matrix_Access :=
+           new Matrix (Into'Range (1), Into'Range (2));
+      begin
+         Sum.all := Into;
+         if On_GPU then
+            declare
+               Dev : constant Llamada.GPU.Device_Matrix := On_Device (Sum.all);
+            begin
+               Llamada.GPU.Add (Dev, On_Device (From), Space);
+               Llamada.GPU.Download (Sum.all'Address, Dev, Space);
+            end;
+         else
+            for I in Sum'Range (1) loop
+               for J in Sum'Range (2) loop
+                  Sum (I, J) := Sum (I, J) + From (I, J);
+               end loop;
+            end loop;
+         end if;
+         Put_Hashes (Label, Sum.all);
+      end Add_Case;
+
+      --  "saturate": sums past float's largest, which the input gradient
+      --  kernel takes in double, then to the largest float with the sign
+      --  (Math.To_Real): column 0 sums 2**101 at t = 0 and 2**201 at t = 1,
+      --  column 1 the same negated, column 2 cancels exactly; column 3 is
+      --  Real'Last + 2**103, halfway to 2**128, which rounds to even:
+      --  infinity, so the largest float; column 4 is Real'Last + 2**102,
+      --  which rounds down to it; column 5 is column 3 negated.
+      Sat_W  : constant Matrix_Access := new Matrix (0 .. 1, 0 .. 5);
+      Sat_DY : constant Matrix_Access := new Matrix (0 .. 1, 0 .. 1);
+
+      procedure Cases (Prefix : String; On_GPU : Boolean) is
+         Dim_Rows    : constant Matrix_Access := Rows (Of_Dim, Count);
+         KV_Rows     : constant Matrix_Access := Rows (Of_KV, Count);
+         Hidden_Rows : constant Matrix_Access := Rows (Of_Hidden, Count);
+         Vocab_Rows  : constant Matrix_Access := Rows (Of_Vocab, Count);
+         First_Row   : constant Matrix_Access := Rows (Of_Dim, 1);
+         Repeated    : Natural_List (1 .. Count);
+      begin
+         --  Every weight shape; Wq also for one position.
+         Input_Case (Prefix & "mbi_wq", LW.Wq.all, Dim_Rows.all, On_GPU);
+         Input_Case (Prefix & "mbi_wq_one", LW.Wq.all, First_Row.all,
+                     On_GPU);
+         Input_Case (Prefix & "mbi_wk", LW.Wk.all, KV_Rows.all, On_GPU);
+         Input_Case (Prefix & "mbi_w1", LW.W1.all, Hidden_Rows.all, On_GPU);
+         Input_Case (Prefix & "mbi_w2", LW.W2.all, Dim_Rows.all, On_GPU);
+         Input_Case (Prefix & "mbi_wcls", W.Classifier.all, Vocab_Rows.all,
+                     On_GPU);
+         Input_Case (Prefix & "saturate", Sat_W.all, Sat_DY.all, On_GPU);
+
+         Weights_Case (Prefix & "mbw_wq", LW.Wq.all, Dim_Rows.all,
+                       Dim_Rows.all, On_GPU);
+         Weights_Case (Prefix & "mbw_wq_one", LW.Wq.all, First_Row.all,
+                       First_Row.all, On_GPU);
+         Weights_Case (Prefix & "mbw_wk", LW.Wk.all, KV_Rows.all,
+                       Dim_Rows.all, On_GPU);
+         Weights_Case (Prefix & "mbw_w1", LW.W1.all, Hidden_Rows.all,
+                       Dim_Rows.all, On_GPU);
+         Weights_Case (Prefix & "mbw_w2", LW.W2.all, Dim_Rows.all,
+                       Hidden_Rows.all, On_GPU);
+         Weights_Case (Prefix & "mbw_wcls", W.Classifier.all, Vocab_Rows.all,
+                       Dim_Rows.all, On_GPU);
+
+         --  Token 5 every third position, the last token last: rows added
+         --  to more than once, in position order.
+         for T in Repeated'Range loop
+            Repeated (T) := (if T mod 3 = 1 then 5 else Token (T));
+         end loop;
+         Repeated (Repeated'Last) := V - 1;
+         Embedding_Case (Prefix & "embedding", Repeated, On_GPU);
+         Embedding_Case (Prefix & "embedding_one", (1 => V - 1), On_GPU);
+
+         Add_Case (Prefix & "add_wq", LW.Wq.all, LW.Wo.all, On_GPU);
+         Add_Case (Prefix & "add_wcls", W.Classifier.all,
+                   W.Token_Embedding.all, On_GPU);
+      end Cases;
+
+      Big : constant Real := 2#1.0#E100;
+   begin
+      for Sign in 0 .. 1 loop
+         declare
+            S : constant Real := (if Sign = 0 then 1.0 else -1.0);
+         begin
+            Sat_W (Sign, 0) := Big;
+            Sat_W (Sign, 1) := -Big;
+            Sat_W (Sign, 2) := S * Big;
+            Sat_DY (0, Sign) := 1.0;
+            Sat_DY (1, Sign) := Big;
+         end;
+      end loop;
+      Sat_W (0, 3) := Real'Last;
+      Sat_W (1, 3) := 2#1.0#E103;
+      Sat_W (0, 4) := Real'Last;
+      Sat_W (1, 4) := 2#1.0#E102;
+      Sat_W (0, 5) := -Real'Last;
+      Sat_W (1, 5) := -2#1.0#E103;
+
+      Llamada.GPU.Open;
+      Llamada.GPU.Create (Space);
+      Cases ("", On_GPU => True);
+      Cases ("cpu.", On_GPU => False);
+   end Dump_GPU_Backward;
+
    procedure Dump_Forward (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);
       package Engine is new Llamada.Engine (Shape);
@@ -1576,17 +1863,24 @@ package body Llamada.Diagnostics is
    end Dump_Loss;
 
    procedure Dump_Gradients
-     (Path : String; C : Config; Sequences, Prefix : String)
+     (Path      : String;
+      C         : Config;
+      Sequences : String;
+      Prefix    : String;
+      On_GPU    : Boolean := False)
    is
       package Shape is new Llamada.Shapes (C);
       package Engine is new Llamada.Engine (Shape);
       package Train is new Llamada.Training (Engine);
       use Shape;
 
-      W : Engine.Weights;
-      G : Engine.Weights;
-      A : Train.Activations;
-      B : Train.Backward_State;
+      W      : Engine.Weights;
+      G      : Engine.Weights;
+      A      : Train.Activations;
+      B      : Train.Backward_State;
+      Device : aliased Train.Device_Weights;
+      DG     : aliased Train.Device_Gradients;  --  the matrices' gradients
+      On     : access constant Train.Device_Weights := null;
 
       procedure Put_Vocab is new Put_Case (Vocab_Index, Vocab_Array);
 
@@ -1607,9 +1901,15 @@ package body Llamada.Diagnostics is
             Inputs (T) := Vocab_Index (Ids (Ids'First + Natural (T)));
             Targets (T) := Vocab_Index (Ids (Ids'First + Natural (T) + 1));
          end loop;
-         Train.Forward (W, A, Inputs);
+         Train.Forward (W, A, Inputs, On);
          Train.Loss (A, Targets, Losses, Mean);
-         Train.Backward (W, A, Inputs, Targets, G, B);
+         if On = null then
+            Train.Backward (W, A, Inputs, Targets, G, B);
+         else
+            Train.Backward
+              (W, A, Inputs, Targets, G, B, On => On, DG => DG'Access);
+            Train.Download (DG, G, A.Device);  --  the norms' are in G
+         end if;
          Put_Line ("seq " & Img (Seq) & " length " & Img (N)
                    & " loss " & Dec (Mean));
          Put_Vocab ("logits." & Name & ".p0", A.Logits (Position'First));
@@ -1623,6 +1923,12 @@ package body Llamada.Diagnostics is
       Train.Allocate (A);
       Train.Allocate (B);
       Train.Allocate_Gradients (W, G);
+      if On_GPU then
+         Llamada.GPU.Open;
+         Train.Upload (W, Device);
+         Train.Allocate (W, DG);
+         On := Device'Access;
+      end if;
       Read_Sequences (Sequences, C.Vocab_Size, C.Seq_Len + 1);
    end Dump_Gradients;
 

@@ -108,7 +108,8 @@ it, then stop for the user's review before starting the next.
   loaded through its own typed loader from the file; both loaders share
   `Model.Read_Tensors`. Wrong-shaped statements go into `$shapeCases` in
   `check.ps1`, each one statement away from the real `Forward` (or its
-  caller in `Generation`, or `Llamada.Training`'s `Forward`).
+  caller in `Generation`, or `Llamada.Training`'s `Forward` and
+  `Backward`).
 - Training (milestone 6) starts from the released stories15M, the user's
   choice. `ref/llama2.c` has no training code, so what `run.c` computes
   stays bit for bit (`Llamada.Training.Forward` against a copy of
@@ -143,10 +144,17 @@ it, then stop for the user's review before starting the next.
   installing torch, numpy or sentencepiece, or downloading TinyStories.
   GPU code is checked against `run.c` bit for bit where a thread keeps
   `run.c`'s order (PTX's `mul.rn` then `add.rn`, never `fma`), otherwise
-  against the CPU path within a tolerance, never instead of it. The GPU
-  goes through `nvcuda.dll`, loaded at run time (`Llamada.CUDA`): no
-  program may need it to start, and the `gpu` piece skips without it
-  (the user's choice).
+  against the CPU path within a tolerance, never instead of it. A GPU
+  kernel that keeps the CPU's order where `run.c` has none (the backward
+  pass's) is checked against the CPU's kernel bit for bit, each fed from
+  the weights (`llamada_dump gpu_backward`, the CPU's lines under
+  "cpu."), and a whole pass or training run with it must write the CPU
+  run's bytes (`gpu_gradients`, `train --device=cuda`), tied and untied.
+  Each task that uses the GPU has its own `GPU.Workspace` (a stream and
+  scratch kept between calls); a device buffer several tasks add into
+  is added to in turn, as on the CPU. The GPU goes through `nvcuda.dll`,
+  loaded at run time (`Llamada.CUDA`): no program may need it to start,
+  and the `gpu` piece skips without it (the user's choice).
 - TinyStories lives in `C:\llamada-data` (outside OneDrive; only the
   shards in use unpacked, `data00.json` being train.py's validation
   split). `tools/tinystories_ref.py` lifts what needs Python's own

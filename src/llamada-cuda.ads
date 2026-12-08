@@ -64,28 +64,57 @@ package Llamada.CUDA is
    function Pointer (B : Buffer) return Device_Pointer;
    function Size (B : Buffer) return Natural;
 
-   --  Copy Bytes bytes from host memory at From to the start of B, or
-   --  from the start of B to host memory at To.
+   --  A queue of work on the device, as a task uses one: what is put on a
+   --  stream runs in order, and apart from other streams.  The null
+   --  stream is the driver's default one, shared by everything.
+   type Stream is private;
+   Null_Stream : constant Stream;
+
+   procedure Create (S : out Stream)
+     with Pre => Is_Open;
+
+   --  Copy Bytes bytes from host memory at From to B at byte Offset, or
+   --  from B at Offset to host memory at To, on stream On; both return
+   --  once the host memory may be used again.
    procedure Copy_To_Device
-     (B : Buffer; From : System.Address; Bytes : Natural)
-     with Pre => Is_Open and then Bytes <= Size (B);
+     (B      : Buffer;
+      From   : System.Address;
+      Bytes  : Natural;
+      On     : Stream := Null_Stream;
+      Offset : Natural := 0)
+     with Pre => Is_Open and then Offset <= Size (B)
+                 and then Bytes <= Size (B) - Offset;
    procedure Copy_From_Device
-     (To : System.Address; B : Buffer; Bytes : Natural)
-     with Pre => Is_Open and then Bytes <= Size (B);
+     (To     : System.Address;
+      B      : Buffer;
+      Bytes  : Natural;
+      On     : Stream := Null_Stream;
+      Offset : Natural := 0)
+     with Pre => Is_Open and then Offset <= Size (B)
+                 and then Bytes <= Size (B) - Offset;
+
+   --  Set the first Bytes / 4 floats of B to 0.0, on stream On.
+   procedure Zero (B : Buffer; Bytes : Natural; On : Stream := Null_Stream)
+     with Pre => Is_Open and then Bytes <= Size (B) and then Bytes mod 4 = 0;
+
+   --  Wait until everything put on stream On has run.
+   procedure Synchronize (On : Stream)
+     with Pre => Is_Open;
 
    --  A launch's arguments: the address of each argument's value, in the
    --  order the kernel declares its parameters (a Device_Pointer for a
    --  .u64 address, an Interfaces.Unsigned_32 for a .u32).
    type Argument_List is array (Positive range <>) of System.Address;
 
-   --  Run K on Blocks by Blocks_Y blocks of Threads threads, and wait for
-   --  it to finish.
+   --  Run K on Blocks by Blocks_Y blocks of Threads threads, on stream
+   --  On, and wait for it to finish.
    procedure Launch
      (K         : Kernel;
       Blocks    : Positive;
       Threads   : Positive;
       Arguments : Argument_List;
-      Blocks_Y  : Positive := 1)
+      Blocks_Y  : Positive := 1;
+      On        : Stream := Null_Stream)
      with Pre => Is_Open;
 
 private
@@ -97,5 +126,8 @@ private
       Pointer : Device_Pointer := 0;
       Bytes   : Natural := 0;
    end record;
+
+   type Stream is new System.Address;
+   Null_Stream : constant Stream := Stream (System.Null_Address);
 
 end Llamada.CUDA;

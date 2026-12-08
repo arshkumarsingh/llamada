@@ -1,4 +1,5 @@
 with Llamada.Data;
+with Llamada.GPU;
 with Llamada.Training;
 
 --  train.py's training loop (lines 263-301), an iteration at a time: the
@@ -40,19 +41,34 @@ package Llamada.Trainer is
      (S.Batch_Size * S.Gradient_Accumulation_Steps);
 
    --  Each task's own scratch: its activations, its backward pass's state
-   --  and one window's gradient.
+   --  and one window's gradient: in G, or with the GPU, the matrices' in
+   --  DG and the norms' in G.
    type Task_Space is record
-      A : T.Activations;
-      B : T.Backward_State;
-      G : T.E.Weights;
+      A  : T.Activations;
+      B  : T.Backward_State;
+      G  : T.E.Weights;
+      DG : aliased T.Device_Gradients;
    end record;
-   type Workspace is array (Positive range <>) of Task_Space;
+   type Task_Array is array (Positive range <>) of Task_Space;
+
+   --  Room for Workers tasks, and with the GPU, the batch's gradient on
+   --  the device, the windows' added into it in turn.
+   type Workspace (Workers : Positive) is record
+      Tasks  : Task_Array (1 .. Workers);
+      On_GPU : Boolean := False;
+      Sum    : T.Device_Gradients;
+   end record;
    type Workspace_Ref is access Workspace;
 
-   --  Room for Workers tasks, for a model shaped as W.
+   --  Room for Workers tasks, for a model shaped as W, on the CPU or with
+   --  the GPU (open already).
    procedure Allocate
-     (W : T.E.Weights; Workers : Positive; Space : out Workspace_Ref)
-     with Pre => W.Layers /= null;
+     (W       : T.E.Weights;
+      Workers : Positive;
+      Space   : out Workspace_Ref;
+      On_GPU  : Boolean := False)
+     with Pre => W.Layers /= null
+                 and then (not On_GPU or else Llamada.GPU.Is_Open);
 
    type Loss_Array is array (Positive range <>) of Real;
 
@@ -72,8 +88,10 @@ package Llamada.Trainer is
    --  y its last.  Up to Workers tasks at once, each with Space's room of
    --  its own; the windows' gradients are added in their order, so G is
    --  the same whatever Workers is.  Losses (K) is window K's mean loss.
-   --  Raises Data.Format_Error for a window that runs past the shard or
-   --  an id the model's vocabulary lacks.
+   --  With On, the device's copy of W, the matmuls run on the GPU (Space
+   --  allocated for it), with the same G.  Raises Data.Format_Error for a
+   --  window that runs past the shard or an id the model's vocabulary
+   --  lacks.
    procedure Batch_Gradient
      (W       : T.E.Weights;
       Ids     : Data.Id_Array;
@@ -83,10 +101,11 @@ package Llamada.Trainer is
       Workers : Positive;
       G       : T.E.Weights;
       Losses  : out Loss_Array;
-      Spent   : out Times)
+      Spent   : out Times;
+      On      : access constant T.Device_Weights := null)
      with Pre => Starts'Length > 0
-                 and then Workers <= Space'Length
-                 and then Space'First = 1
+                 and then Workers <= Space.Workers
+                 and then (On = null) = (not Space.On_GPU)
                  and then Losses'First = Starts'First
                  and then Losses'Last = Starts'Last
                  and then W.Layers /= null
