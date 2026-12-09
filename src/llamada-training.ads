@@ -12,12 +12,13 @@ with Llamada.Optimizer;
 --  operations in the same order, but layer by layer over the whole
 --  sequence rather than position by position: position T of a layer needs
 --  only that layer's keys and values at positions 0 .. T, which are
---  computed by then.  Within a layer, each matmul runs for every position
---  at once (one call a weight), on the CPU (the typed kernel a position at
---  a time) or on the GPU (Llamada.GPU), each output summed as run.c sums
---  it either way.  scripts/check.ps1, piece "sequence", compares the
---  logits with run.c's forward () and every stored activation with a copy
---  of it that records them; piece "gpu" does the same on the GPU.
+--  computed by then.  Each step runs for every position before the next,
+--  on the CPU (the typed kernel a position at a time) or, given the
+--  weights' copy on the GPU, wholly on the GPU (Llamada.GPU), the
+--  activations kept there; each value is computed as run.c computes it
+--  either way, bit for bit.  scripts/check.ps1, piece "sequence", compares
+--  the logits with run.c's forward () and every stored activation with a
+--  copy of it that records them; piece "gpu" does the same on the GPU.
 generic
    with package E is new Llamada.Engine (<>);
 package Llamada.Training is
@@ -42,6 +43,72 @@ package Llamada.Training is
    type Hidden_Rows_Ref is access Hidden_Rows;
    type Att_Rows_Ref is access Att_Rows;
    type Vocab_Rows_Ref is access Vocab_Rows;
+
+   --  Matrices on the GPU, typed by shape as the host's are, so that a
+   --  kernel call with the wrong ones does not compile.  Records, not
+   --  types derived from GPU.Device_Matrix, which would inherit every GPU
+   --  operation with all its matrices of one type (an activation passed
+   --  as a weight would compile).
+   type Dim_Dim_Device is record     --  Wq, Wo
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type KV_Dim_Device is record      --  Wk, Wv
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Hidden_Dim_Device is record  --  W1, W3
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Dim_Hidden_Device is record  --  W2
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Vocab_Dim_Device is record   --  the classifier, the embedding
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Dim_Device is record         --  a norm's weights, one row
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Rope_Device is record        --  RoPE's cosines and sines
+      Matrix : GPU.Device_Matrix;
+   end record;
+
+   --  Rows on the GPU, one a position, as the host's rows below.
+   type Dim_Rows_Device is record
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type KV_Rows_Device is record     --  also the key and value caches
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Hidden_Rows_Device is record
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Vocab_Rows_Device is record
+      Matrix : GPU.Device_Matrix;
+   end record;
+   type Att_Rows_Device is record
+      Matrix : GPU.Device_Matrix;
+   end record;
+
+   --  A layer's activations on the GPU, as Layer_Activations.
+   type Device_Layer_Activations is record
+      X, Xb_Att, Q          : Dim_Rows_Device;
+      Keys, Values          : KV_Rows_Device;
+      Att                   : Att_Rows_Device;
+      Xb_Out, X_Mid, Xb_FFN : Dim_Rows_Device;
+      Hb, Hb2, H            : Hidden_Rows_Device;
+   end record;
+
+   type Device_Layer_Activations_Array is
+     array (Layer_Index) of Device_Layer_Activations;
+
+   --  All of them, with the last layer's output, its norm, the logits,
+   --  scratch for Wo's and W2's outputs, and E: the loss's exponentials,
+   --  which Backward turns into the logits' gradient.
+   type Device_Activations is record
+      Layers        : Device_Layer_Activations_Array;
+      X_Out, X_Norm : Dim_Rows_Device;
+      Xb            : Dim_Rows_Device;
+      Logits, E     : Vocab_Rows_Device;
+   end record;
 
    --  One layer's activations at every position, in the order Forward
    --  computes them.  Types don't tell the same-shaped fields apart (the
@@ -74,46 +141,50 @@ package Llamada.Training is
       K_Rows  : KV_Rows_Ref;
       V_Rows  : KV_Rows_Ref;
       Xb_Rows : Dim_Rows_Ref;
-      --  This task's room on the GPU, made when it first goes there.
-      Device  : GPU.Workspace;
+      --  This task's room on the GPU and its activations there, made when
+      --  it first goes there; On_Device says where the last Forward ran.
+      Device    : GPU.Workspace;
+      Dev       : Device_Activations;
+      On_Device : Boolean := False;
    end record;
 
    --  Room for a whole context (every position), zero-filled.
    procedure Allocate (A : out Activations);
 
-   --  Run Tokens through the model, Tokens (T) at position T, keeping every
-   --  activation at positions Tokens'Range; later rows keep what they
-   --  held.  A.Logits (T) is then what Engine.Forward leaves for
-   --  Tokens (T) at T after positions 0 .. T - 1.
-   --  The model's matrices on the GPU, typed by shape as E.Weights' are,
-   --  so a matmul with the wrong ones does not compile.
-   type Dim_Dim_Device is new GPU.Device_Matrix;     --  Wq, Wo
-   type KV_Dim_Device is new GPU.Device_Matrix;      --  Wk, Wv
-   type Hidden_Dim_Device is new GPU.Device_Matrix;  --  W1, W3
-   type Dim_Hidden_Device is new GPU.Device_Matrix;  --  W2
-   type Vocab_Dim_Device is new GPU.Device_Matrix;   --  the classifier
-
+   --  One layer's weights on the GPU, as E.Layer_Weights.
    type Device_Layer is record
-      Wq, Wo : Dim_Dim_Device;
-      Wk, Wv : KV_Dim_Device;
-      W1, W3 : Hidden_Dim_Device;
-      W2     : Dim_Hidden_Device;
+      RMS_Att, RMS_FFN : Dim_Device;
+      Wq, Wo           : Dim_Dim_Device;
+      Wk, Wv           : KV_Dim_Device;
+      W1, W3           : Hidden_Dim_Device;
+      W2               : Dim_Hidden_Device;
    end record;
 
    type Device_Layer_Array is array (Layer_Index) of Device_Layer;
 
+   --  The model on the GPU, with RoPE's cosines and sines (Math.Cos and
+   --  Math.Sin of Math.Rope_Angle, computed on the CPU, as Rope takes
+   --  them).  The classifier is the embedding when the model ties them.
    type Device_Weights is record
       Layers     : Device_Layer_Array;
+      Embedding  : Vocab_Dim_Device;
+      RMS_Final  : Dim_Device;
       Classifier : Vocab_Dim_Device;
+      Rope       : Rope_Device;
    end record;
 
-   --  W's matrices, copied to the GPU (GPU.Open first).  They don't follow
-   --  later changes to W: upload again after an optimizer step.
+   --  W, copied to the GPU (GPU.Open first).  It doesn't follow later
+   --  changes to W: Refresh after an optimizer step.
    procedure Upload (W : E.Weights; D : out Device_Weights)
      with Pre => W.Layers /= null and then GPU.Is_Open;
 
-   --  On, when not null, runs the matmuls on the GPU with its matrices,
-   --  which must be W's (Upload).
+   --  Run Tokens through the model, Tokens (T) at position T, keeping every
+   --  activation at positions Tokens'Range; later rows keep what they
+   --  held.  A.Logits (T) is then what Engine.Forward leaves for
+   --  Tokens (T) at T after positions 0 .. T - 1.  On, when not null, runs
+   --  the whole pass on the GPU with its copy of W (Upload), the
+   --  activations kept there (A.Dev), A's own left alone: Download copies
+   --  them back.
    procedure Forward
      (W      : E.Weights;
       A      : in out Activations;
@@ -125,6 +196,11 @@ package Llamada.Training is
                  and then A.Layers /= null
                  and then (On = null or else GPU.Is_Open);
 
+   --  Copy every activation of a Forward on the GPU into A's own, as a
+   --  Forward on the CPU would have left them (for the checks).
+   procedure Download (A : Activations)
+     with Pre => A.On_Device and then A.Layers /= null;
+
    type Position_Values is array (Position range <>) of Real;
 
    --  The loss of Forward's last run against Targets, Targets (T) being
@@ -133,7 +209,8 @@ package Llamada.Training is
    --  (Losses), and their mean (Mean, summed in Long_Float).  Not
    --  implemented: model.py's ignore_index (-1), which train.py's windows
    --  never produce.  scripts/check.ps1, piece "loss", checks it against
-   --  model.py.
+   --  model.py.  After a Forward on the GPU, on the GPU (each position's
+   --  log on the host), with the same bits.
    procedure Loss
      (A       : Activations;
       Targets : Token_Sequence;
@@ -152,6 +229,14 @@ package Llamada.Training is
    procedure Allocate_Gradients (W : E.Weights; G : out E.Weights)
      with Pre => W.Layers /= null;
 
+   --  Backward's scratch on the GPU, as Backward_State's.
+   type Device_Backward_State is record
+      DX, DM, D1, D2, D3, DQ : Dim_Rows_Device;
+      DKeys, DValues         : KV_Rows_Device;
+      DS                     : Att_Rows_Device;
+      DH, DHb, DHb2          : Hidden_Rows_Device;
+   end record;
+
    --  Backward's scratch: one layer's gradients at every position.
    type Backward_State is record
       DX         : Dim_Rows_Ref;     --  the residual stream's, into a layer
@@ -168,17 +253,21 @@ package Llamada.Training is
       DH         : Hidden_Rows_Ref;
       DHb        : Hidden_Rows_Ref;
       DHb2       : Hidden_Rows_Ref;
+      --  The same on the GPU, made when a Backward first runs there (the
+      --  logits' gradient is A.Dev.E's).
+      Dev        : Device_Backward_State;
+      On_Device  : Boolean := False;
    end record;
 
    procedure Allocate (B : out Backward_State);
 
-   --  The matrices' gradients on the GPU, shaped as Device_Weights: the
-   --  layers', the embedding's and the classifier's, which is the
-   --  embedding's own when the model ties them.  A GPU Backward adds the
-   --  matrices' gradients here and the norms' into its host gradient.
+   --  The gradients on the GPU, shaped as Device_Weights (no RoPE
+   --  table): the classifier's is the embedding's own when the model ties
+   --  them.  A Backward on the GPU adds into them.
    type Device_Gradients is record
       Layers     : Device_Layer_Array;
       Embedding  : Vocab_Dim_Device;
+      RMS_Final  : Dim_Device;
       Classifier : Vocab_Dim_Device;
    end record;
 
@@ -186,7 +275,7 @@ package Llamada.Training is
    procedure Allocate (W : E.Weights; DG : out Device_Gradients)
      with Pre => W.Layers /= null and then GPU.Is_Open;
 
-   --  DG := 0; Into := Into + DG; G's matrices := DG's, on Space's stream.
+   --  DG := 0; Into := Into + DG; G := DG, on Space's stream.
    procedure Zero (DG : Device_Gradients; Space : GPU.Workspace)
      with Pre => GPU.Is_Open and then GPU.Is_Created (Space);
    procedure Add
@@ -197,7 +286,7 @@ package Llamada.Training is
      with Pre => GPU.Is_Open and then GPU.Is_Created (Space)
                  and then G.Layers /= null;
 
-   --  W's matrices, copied again to D after W changed (an optimizer step).
+   --  W, copied again to D after W changed (an optimizer step).
    procedure Refresh (W : E.Weights; D : Device_Weights)
      with Pre => W.Layers /= null and then GPU.Is_Open;
 
@@ -209,10 +298,9 @@ package Llamada.Training is
    --  model.py in float64.  Count, when not 0, is the number of positions
    --  the mean is over instead: a batch's, of which this sequence is a
    --  part (piece "training").
-   --  On and DG, when not null, run the matmuls' backward on the GPU with
-   --  On's matrices, which must be W's: the matrices' gradients are then
-   --  added into DG, the norms' into G, and G's matrices are left alone.
-   --  The same bits either way.
+   --  On and DG, when not null, run it on the GPU, after a Forward there,
+   --  with On's copy of W: the gradients are then added into DG, and G is
+   --  left alone.  The same bits either way.
    procedure Backward
      (W       : E.Weights;
       A       : Activations;
@@ -225,7 +313,7 @@ package Llamada.Training is
       DG      : access constant Device_Gradients := null)
      with Pre => Tokens'Length > 0
                  and then (On = null) = (DG = null)
-                 and then (On = null or else GPU.Is_Created (A.Device))
+                 and then (On = null or else A.On_Device)
                  and then Tokens'First = Position'First
                  and then Targets'First = Tokens'First
                  and then Targets'Last = Tokens'Last
@@ -238,12 +326,6 @@ package Llamada.Training is
    --  classifier is its embedding): what zero_grad () leaves.
    procedure Zero_Gradients (G : E.Weights)
      with Pre => G.Layers /= null;
-
-   --  The same for the norms' weights only (a GPU Backward's host part).
-   procedure Zero_Norms (G : E.Weights)
-     with Pre => G.Layers /= null;
-   procedure Add_Norms (Into : E.Weights; G : E.Weights)
-     with Pre => Into.Layers /= null and then G.Layers /= null;
 
    --  Into := Into + G, element by element, each tensor once: Into and G
    --  must both be tied or both untied.

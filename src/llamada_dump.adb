@@ -19,8 +19,8 @@ procedure Llamada_Dump is
 
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
-     (Info, Weights, Math, Kernels, GPU, GPU_Backward, Forward, Sequence,
-      GPU_Sequence,
+     (Info, Weights, Math, Kernels, GPU, GPU_Backward, GPU_Exp, GPU_Step,
+      Forward, Sequence, GPU_Sequence,
       Loss, Backward, Gradients, GPU_Gradients, Optimizer, Generate, Sample,
       Decode, Encode);
 
@@ -33,7 +33,9 @@ procedure Llamada_Dump is
       Put_Line
         (Standard_Error,
          "usage: llamada_dump"
-         & " <info|weights|math|kernels|gpu|gpu_backward|forward|sequence"
+         & " <info|weights|math|kernels|gpu|gpu_backward|gpu_exp|gpu_step"
+         & "|forward"
+         & "|sequence"
          & "|gpu_sequence"
          & "|backward|generate"
          & "|sample|decode|encode>"
@@ -83,6 +85,8 @@ begin
       when Kernels  => Llamada.Diagnostics.Dump_Kernels (CP);
       when GPU      => Llamada.Diagnostics.Dump_GPU (CP);
       when GPU_Backward => Llamada.Diagnostics.Dump_GPU_Backward (CP);
+      when GPU_Exp  => Llamada.Diagnostics.Dump_GPU_Exp;
+      when GPU_Step => Llamada.Diagnostics.Dump_GPU_Step (CP);
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);

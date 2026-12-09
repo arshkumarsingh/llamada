@@ -37,8 +37,8 @@ with Llamada.Training;
 --  train.py's estimate_loss on the windows listed (Llamada.Evaluation):
 --  "window <k> start <s> loss <loss>" for each, then their mean and its
 --  standard error.  --device=cuda (train.py's setting; llamada's default
---  is cpu, train.py's cuda) runs the forward passes' matmuls on the GPU,
---  with the same output; without a GPU it stops with a message.
+--  is cpu, train.py's cuda) runs the forward passes and the loss on the
+--  GPU, with the same output; without a GPU it stops with a message.
 --
 --    llamada_train train <checkpoint.bin> <shard.bin> <windows.txt>
 --                        [--<setting>=<value> ...] [-iters <n>]
@@ -52,8 +52,8 @@ with Llamada.Training;
 --  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
 --  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, and
 --  device: cpu (llamada's default) or cuda (train.py's), which runs the
---  matmuls of the forward and backward passes on the GPU, with the same
---  output.  It runs iterations 0 .. max_iters, as train.py does, or the
+--  whole step (forward pass, loss, backward pass) on the GPU, with the
+--  same output.  It runs iterations 0 .. max_iters, as train.py does, or the
 --  first n with -iters n.  Each iteration prints train.py's log line
 --  (its loss being the last micro-step's batch mean), and its times to
 --  standard error.

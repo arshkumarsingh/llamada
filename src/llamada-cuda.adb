@@ -388,7 +388,8 @@ package body Llamada.CUDA is
       Threads   : Positive;
       Arguments : Argument_List;
       Blocks_Y  : Positive := 1;
-      On        : Stream := Null_Stream)
+      On        : Stream := Null_Stream;
+      Wait      : Boolean := True)
    is
       type Address_Array is array (Arguments'Range) of Address
         with Convention => C;
@@ -404,7 +405,9 @@ package body Llamada.CUDA is
             unsigned (Threads), 1, 1,
             0, Address (On), Parameters'Address, System.Null_Address),
          "cuLaunchKernel");
-      Check (Stream_Sync (Address (On)), "cuStreamSynchronize");
+      if Wait then
+         Check (Stream_Sync (Address (On)), "cuStreamSynchronize");
+      end if;
    end Launch;
 
 end Llamada.CUDA;

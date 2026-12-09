@@ -146,13 +146,28 @@ it, then stop for the user's review before starting the next.
   `run.c`'s order (PTX's `mul.rn` then `add.rn`, never `fma`), otherwise
   against the CPU path within a tolerance, never instead of it. A GPU
   kernel that keeps the CPU's order where `run.c` has none (the backward
-  pass's) is checked against the CPU's kernel bit for bit, each fed from
-  the weights (`llamada_dump gpu_backward`, the CPU's lines under
-  "cpu."), and a whole pass or training run with it must write the CPU
-  run's bytes (`gpu_gradients`, `train --device=cuda`), tied and untied.
-  Each task that uses the GPU has its own `GPU.Workspace` (a stream and
-  scratch kept between calls); a device buffer several tasks add into
-  is added to in turn, as on the CPU. The GPU goes through `nvcuda.dll`,
+  pass's, the loss's) is checked against the CPU's kernel bit for bit,
+  each fed from the weights or built (`llamada_dump gpu_backward` and
+  `gpu_step`, the CPU's lines under "cpu."), and a whole pass or training
+  run with it must write the CPU run's bytes (`gpu_sequence` against
+  `run.c`, `gpu_gradients`, `train --device=cuda`), tied and untied.
+  Ordered sums stay in order (one thread a sum, or a thread adding a
+  tile of values others computed); nothing adds with atomics. The step's
+  `exp` (`Step_PTX`'s `expf_cpu`) is this CPU's `expf`, MinGW's through
+  the x87: double-double inside (`fma` allowed there, as it mirrors no
+  CPU operation), equal to `Math.Exp` on every non-NaN float
+  (`gpu_exp`, run every time, the reference being this CPU's `f2xm1`; it
+  also checks the x87 control word in the main task before and after
+  `GPU.Open` and in its worker tasks, which make no GPU calls). What the GPU can't
+  round as libm does (`cos`, `sin`, `pow`, `log`) is computed on the CPU:
+  RoPE's table at `Upload`, each position's loss on the host. Each task
+  that uses the GPU has its own `GPU.Workspace` (a stream, scratch kept
+  between calls, the window's tokens); launches return at once, and a
+  task waits for its stream before taking its turn; a device buffer
+  several tasks add into is added to in turn, as on the CPU. Device
+  matrices in `Training` are records around `GPU.Device_Matrix`, not
+  types derived from it, which would inherit every GPU operation with
+  matrices of one type. The GPU goes through `nvcuda.dll`,
   loaded at run time (`Llamada.CUDA`): no program may need it to start,
   and the `gpu` piece skips without it (the user's choice).
 - TinyStories lives in `C:\llamada-data` (outside OneDrive; only the

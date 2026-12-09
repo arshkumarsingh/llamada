@@ -1,3 +1,4 @@
+with Interfaces;
 with System;
 
 private with Llamada.CUDA;
@@ -57,56 +58,6 @@ package Llamada.GPU is
    procedure Create (Space : out Workspace)
      with Pre => Is_Open, Post => Is_Created (Space);
 
-   --  Matmul for Count positions at once: for each position t, the Rows
-   --  floats at Xout + t * Rows * 4 are M times the Cols floats at
-   --  X + t * Cols * 4, each summed as Matmul sums (run.c's order and
-   --  rounding), a block a row of M and 64 positions.
-   procedure Matmul_Rows
-     (Xout  : System.Address;
-      X     : System.Address;
-      M     : Device_Matrix;
-      Count : Positive;
-      Space : Workspace)
-     with Pre => Is_Open and then Rows (M) > 0 and then Is_Created (Space);
-
-   --  Kernels.Matmul_Backward_Input for Count positions at once: for each
-   --  position t, the Cols floats at DX + t * Cols * 4 are M's transpose
-   --  times the Rows floats at DY + t * Rows * 4, each a sum in double
-   --  over M's rows in order, clamped to +-1e300 after each term as the
-   --  CPU's is, then rounded to float, to the largest float where C gives
-   --  an infinity (Math.To_Real).  A block a position and 64 columns.
-   procedure Matmul_Backward_Input_Rows
-     (DX    : System.Address;
-      DY    : System.Address;
-      M     : Device_Matrix;
-      Count : Positive;
-      Space : Workspace)
-     with Pre => Is_Open and then Cols (M) > 0 and then Is_Created (Space);
-
-   --  Kernels.Matmul_Backward_Weights for Count positions in turn: DW
-   --  (i, j) += the Rows (DW) floats at DY + t * Rows * 4, element i,
-   --  times the Cols (DW) floats at X + t * Cols * 4, element j, for
-   --  t = 0, 1, ... in order, each term rounded and added as the CPU adds
-   --  it.  A block a row of DW and 64 columns.
-   procedure Matmul_Backward_Weights_Rows
-     (DW    : Device_Matrix;
-      DY    : System.Address;
-      X     : System.Address;
-      Count : Positive;
-      Space : Workspace)
-     with Pre => Is_Open and then Cols (DW) > 0 and then Is_Created (Space);
-
-   --  For t = 0, 1, ..., Count - 1 in order: row Tokens (t) of DE +=
-   --  the Cols (DE) floats at DX + t * Cols * 4.  Tokens is Count 32-bit
-   --  unsigned row numbers, each below Rows (DE).
-   procedure Embedding_Backward
-     (DE     : Device_Matrix;
-      Tokens : System.Address;
-      DX     : System.Address;
-      Count  : Positive;
-      Space  : Workspace)
-     with Pre => Is_Open and then Cols (DE) > 0 and then Is_Created (Space);
-
    --  Into := Into + From, element by element; the same shape.
    procedure Add (Into, From : Device_Matrix; Space : Workspace)
      with Pre => Is_Open and then Is_Created (Space)
@@ -122,6 +73,270 @@ package Llamada.GPU is
      (To : System.Address; M : Device_Matrix; Space : Workspace)
      with Pre => Is_Open and then Is_Created (Space);
 
+   --  The training step's exp: what this CPU's expf gives (MinGW's, through
+   --  the x87), computed on the GPU; Llamada.GPU.Step_PTX says how.  For
+   --  the floats whose bits are First, First + 1, ..., First + Count - 1,
+   --  the bits of their exp go to the Count 32-bit words at To ("gpu_exp"
+   --  compares every float's with the CPU's).
+   procedure Exp_All
+     (To    : System.Address;
+      First : Interfaces.Unsigned_32;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space);
+
+   --  run.c's matmul for Count positions at once, on rows of positions on
+   --  the device: Xout's row t := M times X's row t, each output summed
+   --  as Matmul sums it (run.c's order and rounding), a block a row of M
+   --  and 64 positions.  The backward pass's: DX's row t := M' times DY's
+   --  row t, as Kernels.Matmul_Backward_Input computes it (a sum in
+   --  double over M's rows in order, clamped to +-1e300 after each term,
+   --  then rounded to float, to the largest float where C gives an
+   --  infinity: Math.To_Real), a block a position and 64 columns; and
+   --  DW (i, j) += DY's element i times X's element j for each row t in
+   --  order, as Kernels.Matmul_Backward_Weights adds them, a block a row
+   --  of DW and 64 columns.  Embedding_Backward: for t = 0, 1, ... in
+   --  order, row Tokens (t) of DE += DX's row t, Space's tokens.
+   procedure Matmul_Rows
+     (Xout  : Device_Matrix;
+      X     : Device_Matrix;
+      M     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (X) = Cols (M) and then Cols (Xout) = Rows (M)
+                 and then Rows (X) >= Count and then Rows (Xout) >= Count;
+   procedure Matmul_Backward_Input_Rows
+     (DX    : Device_Matrix;
+      DY    : Device_Matrix;
+      M     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (DY) = Rows (M) and then Cols (DX) = Cols (M)
+                 and then Rows (DY) >= Count and then Rows (DX) >= Count;
+   procedure Matmul_Backward_Weights_Rows
+     (DW    : Device_Matrix;
+      DY    : Device_Matrix;
+      X     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (DY) = Rows (DW) and then Cols (X) = Cols (DW)
+                 and then Rows (DY) >= Count and then Rows (X) >= Count;
+
+   --  For t = 0, 1, ... in order, row Tokens (t) of DE += DX's row t,
+   --  Space's tokens.
+   procedure Embedding_Backward
+     (DE    : Device_Matrix;
+      DX    : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (DX) = Cols (DE) and then Rows (DX) >= Count;
+
+   --  X's row t := E's row Tokens (t), Space's tokens.
+   procedure Embed_Rows
+     (X     : Device_Matrix;
+      E     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (X) = Cols (E) and then Rows (X) >= Count;
+
+   --  Kernels.RMS_Norm (O (t), X (t), Weight) for each row, Weight one row.
+   procedure RMS_Norm_Rows
+     (O      : Device_Matrix;
+      X      : Device_Matrix;
+      Weight : Device_Matrix;
+      Count  : Positive;
+      Space  : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (O) = Cols (X) and then Cols (Weight) = Cols (X)
+                 and then Rows (X) >= Count and then Rows (O) >= Count;
+
+   --  Kernels.Rope (Q (t), K (t), t, Head_Size) for each row, or with
+   --  Backward, Kernels.Rope_Backward.  Table's row t holds, for each
+   --  pair of a head, the cosine and sine Rope takes at position t
+   --  (Head_Size floats a row).
+   procedure Rope_Rows
+     (Q         : Device_Matrix;
+      K         : Device_Matrix;
+      Table     : Device_Matrix;
+      Head_Size : Positive;
+      Count     : Positive;
+      Backward  : Boolean;
+      Space     : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (K) <= Cols (Q)
+                 and then Cols (Table) = Head_Size
+                 and then Rows (Table) >= Count
+                 and then Rows (Q) >= Count and then Rows (K) >= Count;
+
+   --  Kernels.Attention (Xb (t), Att (t), Q (t), Keys, Values, t,
+   --  Head_Size) for t = 0 .. Count - 1: Keys and Values one row a
+   --  position (the cache), Att's rows a span of Rows (Keys) a head.
+   procedure Attention_Rows
+     (Xb        : Device_Matrix;
+      Att       : Device_Matrix;
+      Q         : Device_Matrix;
+      Keys      : Device_Matrix;
+      Values    : Device_Matrix;
+      Head_Size : Positive;
+      Count     : Positive;
+      Space     : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (Xb) = Cols (Q)
+                 and then Cols (Q) mod Head_Size = 0
+                 and then Cols (Keys) mod Head_Size = 0
+                 and then Cols (Values) = Cols (Keys)
+                 and then Cols (Att) = (Cols (Q) / Head_Size) * Rows (Keys)
+                 and then Rows (Keys) >= Count;
+
+   --  Into's rows := A's + B's, element by element (Into may be A).
+   procedure Add_Rows
+     (Into  : Device_Matrix;
+      A     : Device_Matrix;
+      B     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (A) = Cols (Into)
+                 and then Cols (B) = Cols (Into)
+                 and then Rows (Into) >= Count;
+
+   --  H's rows := Kernels.SwiGLU of Hb's (copied) with Hb2's.
+   procedure SwiGLU_Rows
+     (H     : Device_Matrix;
+      Hb    : Device_Matrix;
+      Hb2   : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (Hb) = Cols (H) and then Cols (Hb2) = Cols (H)
+                 and then Rows (H) >= Count;
+
+   --  Kernels.RMS_Norm_Backward (DX (t), DWeight, DOut (t), X (t), Weight)
+   --  for t = 0 .. Count - 1 in order: DWeight (one row) added into.
+   procedure RMS_Norm_Backward_Rows
+     (DX      : Device_Matrix;
+      DWeight : Device_Matrix;
+      DOut    : Device_Matrix;
+      X       : Device_Matrix;
+      Weight  : Device_Matrix;
+      Count   : Positive;
+      Space   : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (DX) = Cols (X)
+                 and then Cols (DOut) = Cols (X)
+                 and then Cols (Weight) = Cols (X)
+                 and then Cols (DWeight) = Cols (X)
+                 and then Rows (X) >= Count and then Rows (DX) >= Count;
+
+   --  Kernels.SwiGLU_Backward for each row.
+   procedure SwiGLU_Backward_Rows
+     (DHb   : Device_Matrix;
+      DHb2  : Device_Matrix;
+      DH    : Device_Matrix;
+      Hb    : Device_Matrix;
+      Hb2   : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (DHb2) = Cols (DHb)
+                 and then Cols (DH) = Cols (DHb)
+                 and then Cols (Hb) = Cols (DHb)
+                 and then Cols (Hb2) = Cols (DHb)
+                 and then Rows (DHb) >= Count;
+
+   --  Kernels.Attention_Backward (DQ (t), DKeys, DValues, DS (t),
+   --  DXb (t), Att (t), Q (t), Keys, Values, t, Head_Size) for t = 0 ..
+   --  Count - 1 in order, as Attention_Rows lays them out: DKeys and
+   --  DValues are added into (zero them first); DS, shaped as Att, gets
+   --  each position's ds.
+   procedure Attention_Backward_Rows
+     (DQ        : Device_Matrix;
+      DKeys     : Device_Matrix;
+      DValues   : Device_Matrix;
+      DS        : Device_Matrix;
+      DXb       : Device_Matrix;
+      Att       : Device_Matrix;
+      Q         : Device_Matrix;
+      Keys      : Device_Matrix;
+      Values    : Device_Matrix;
+      Head_Size : Positive;
+      Count     : Positive;
+      Space     : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Cols (DQ) = Cols (Q) and then Cols (DXb) = Cols (Q)
+                 and then Cols (Q) mod Head_Size = 0
+                 and then Cols (Keys) mod Head_Size = 0
+                 and then Cols (Values) = Cols (Keys)
+                 and then Cols (DKeys) = Cols (Keys)
+                 and then Cols (DValues) = Cols (Keys)
+                 and then Cols (Att) = (Cols (Q) / Head_Size) * Rows (Keys)
+                 and then Cols (DS) = Cols (Att)
+                 and then Rows (Keys) >= Count;
+
+   --  The rest of the training step, its data kept on the device: rows of
+   --  positions in Device_Matrix's (row t is position t), and the window's
+   --  tokens in Space.  Each kernel keeps the CPU's order and rounding, so
+   --  each gives the CPU's bits ("gpu_step" compares them).  These put
+   --  their work on Space's stream and return without waiting for it: the
+   --  stream runs it in order, and what copies to the host waits.
+
+   --  Wait until everything put on Space's stream has run.
+   procedure Synchronize (Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space);
+
+   --  The window's input tokens, or its targets, Count 32-bit words.
+   procedure Upload_Tokens
+     (Tokens : System.Address;
+      Count  : Positive;
+      Space  : Workspace)
+     with Pre => Is_Open and then Is_Created (Space);
+   procedure Upload_Targets
+     (Targets : System.Address;
+      Count   : Positive;
+      Space   : Workspace)
+     with Pre => Is_Open and then Is_Created (Space);
+
+   --  Kernels.Cross_Entropy's work for Count rows of Logits against
+   --  Space's targets: each row's largest logit, the sum in double of
+   --  E (t, j) := exp (Logits (t, j) - largest) in the vocabulary's order,
+   --  and the target's logit minus the largest.  E keeps the exponentials
+   --  for Cross_Entropy_Backward_Rows.
+   procedure Cross_Entropy_Rows
+     (E      : Device_Matrix;
+      Logits : Device_Matrix;
+      Count  : Positive;
+      Space  : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Rows (Logits) >= Count
+                 and then Rows (E) = Rows (Logits)
+                 and then Cols (E) = Cols (Logits);
+
+   --  Copy Cross_Entropy_Rows' sums (Count doubles) and shifted target
+   --  logits (Count floats) to the host, once it has run: Training ends
+   --  each position's loss there, with Math.Log, as Cross_Entropy does.
+   procedure Loss_Values
+     (Sums    : System.Address;
+      Shifted : System.Address;
+      Count   : Positive;
+      Space   : Workspace)
+     with Pre => Is_Open and then Is_Created (Space);
+
+   --  Kernels.Cross_Entropy_Backward for Count rows, N the positions the
+   --  mean is over: D holds Cross_Entropy_Rows' exponentials and becomes
+   --  the logits' gradient.
+   procedure Cross_Entropy_Backward_Rows
+     (D     : Device_Matrix;
+      Count : Positive;
+      N     : Positive;
+      Space : Workspace)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then Rows (D) >= Count;
+
 private
 
    type Device_Matrix is record
@@ -132,7 +347,12 @@ private
 
    type Workspace_Record is record
       On      : CUDA.Stream;
-      A, B, C : CUDA.Buffer;   --  scratch, each grown to fit
+      A       : CUDA.Buffer;   --  Exp_All's scratch, grown to fit
+      --  The window's tokens and targets, and per position of the loss,
+      --  the largest logit, the sum and the shifted target logit.
+      Tokens, Targets      : CUDA.Buffer;
+      Max, Sums, Shifted   : CUDA.Buffer;
+      Scales               : CUDA.Buffer;  --  RMS_Norm_Backward_Rows'
    end record;
 
    type Workspace is access Workspace_Record;

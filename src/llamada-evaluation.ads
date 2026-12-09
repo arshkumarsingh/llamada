@@ -18,7 +18,8 @@ package Llamada.Evaluation is
    --  activations; a window's loss is the same whatever Workers is.
    --  Raises Data.Format_Error for a window that runs past the shard or an
    --  id the model's vocabulary lacks.  On, when not null, runs the forward
-   --  passes' matmuls on the GPU (T.Forward), with the same bits.
+   --  passes and the loss on the GPU (T.Forward, T.Loss), with the same
+   --  bits.
    --  scripts/check.ps1, piece "validation", checks it against model.py,
    --  and piece "gpu" the GPU's against the CPU's.
    procedure Window_Losses

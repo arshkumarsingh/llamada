@@ -72,17 +72,17 @@ batch of windows (its micro-steps, the loss divided by
 result is the same bits for any number of tasks, then clipping, the rate
 and the AdamW step, with `train.py`'s settings and its command line;
 two iterations are within bounds of `model.py` and torch in float64 (the
-`training` check). And the GPU has begun: llamada drives the laptop's
-RTX 4080 through NVIDIA's CUDA driver (`nvcuda.dll`, loaded at run time,
-nothing to install) with kernels written in PTX: a matmul summing in
-`run.c`'s order gives `run.c`'s bits, and so does `Training`'s forward
-pass with every matmul of a layer on the GPU at once, the weights kept
-there (the `gpu` check). `llamada_train eval --device=cuda` runs on it,
-with the CPU's output, and so does `train --device=cuda`: the backward
-pass's matmuls run there too, each kernel giving the CPU's bits, and one
-iteration of `train.py`'s 512 windows took 100 seconds instead of 607
-(each run once), writing the same bytes. Next: the rest of the step on the GPU (the
-loss, attention, the norms) within tolerances, then tensor cores, then
+`training` check). And the training step runs on the GPU: llamada drives
+the laptop's RTX 4080 through NVIDIA's CUDA driver (`nvcuda.dll`, loaded
+at run time, nothing to install) with kernels written in PTX, the whole
+step there, its activations kept on the device, each kernel computing
+what the CPU's computes in the same order with the same roundings, down
+to an `exp` that is this CPU's `expf` on every float. So `Training`'s
+forward pass on the GPU gives `run.c`'s bits, and `llamada_train eval
+--device=cuda` and `train --device=cuda` print and write the CPU's bytes
+(the `gpu` check); one iteration of `train.py`'s 512 windows took 71
+seconds instead of 607 (each run once). Next: tensor cores for the
+matmuls, by their operation counts most of the GPU's time now, then
 saving checkpoints, evaluating during a run, and the long runs.
 
 ```text
@@ -97,7 +97,7 @@ achieved tok/s: ...
 OK   weights  42 lines match run.c bit for bit
 OK   math     3469 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
-OK   shapes   the engine compiles; all 25 wrong statements are type errors on their own line
+OK   shapes   the engine compiles; all 29 wrong statements are type errors on their own line
 OK   prove    2048 checks: 1815 proved, 233 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
@@ -113,7 +113,7 @@ OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
-OK   gpu      49479 lines match run.c bit for bit (matmuls; the GPU's forward pass); 11927 lines of the backward kernels match the CPU's; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the backward pass's matmuls on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
+OK   gpu      49479 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU); 17129 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
 ```
 
 The release build runs this in about half an hour, nearly all of it
@@ -203,8 +203,13 @@ loaded in   24 ms
      windows' gradients added there in window order; every backward
      kernel the CPU's bits, and `train --device=cuda` the CPU run's bytes
      (both builds)
-   - [ ] Training runs on TinyStories on the GPU (the rest of the step
-     there, tensor cores, checkpoints saved, evaluation during the run)
+   - [x] The GPU, fourth piece: the whole training step on the GPU, the
+     activations kept there: the norms, RoPE, attention, SwiGLU, the loss
+     and their backward kernels, each the CPU's bits, through one `exp`
+     that is this CPU's `expf` on every float; the forward pass `run.c`'s
+     bits, and `train --device=cuda` the CPU run's bytes (both builds)
+   - [ ] Training runs on TinyStories on the GPU (tensor cores,
+     checkpoints saved, evaluation during the run)
 
 ## How it is checked
 
@@ -432,13 +437,26 @@ loaded in   24 ms
   match, bit for bit: one GPU thread a row adds the products in `run.c`'s
   order, each rounded on its own (PTX's `mul.rn` and `add.rn`). Then
   llamada's CPU matmul runs again on every case with the GPU open, and
-  must match too. Then `Training`'s forward pass with its matmuls on the
-  GPU (`llamada_dump gpu_sequence`): each layer's matmuls run for every
-  position at once, one launch a weight, its blocks 64 positions each so
-  that the 256-position sequence takes four and the 37-position one a
-  part of one, and every activation's hash and the logits must be
-  `ref_dump sequence`'s, bit for bit. Then the backward pass's kernels,
-  which `run.c` doesn't have: `llamada_dump gpu_backward` runs each on
+  must match too. Then `Training`'s forward pass on the GPU
+  (`llamada_dump gpu_sequence`), every step there, the activations kept
+  on the device: the matmuls run for every position at once, one launch
+  a weight, their blocks 64 positions each so that the 256-position
+  sequence takes four and the 37-position one a part of one; the norms,
+  RoPE, attention, SwiGLU and the residual adds each in one launch too;
+  and every activation's hash and the logits, copied back, must be
+  `ref_dump sequence`'s, bit for bit. The rest of the step's kernels
+  (`llamada_dump gpu_step`) are each compared with the CPU's computation
+  of the same in the same run, bit for bit: RMS norm, RoPE (on all 256
+  positions, and backward), attention (37 positions, all 256, and with
+  key/value heads shared by two query heads, which stories15M doesn't
+  have), the residual add, SwiGLU (with built inputs past +-89, where
+  `exp` overflows), the loss (on logits from the weights, and built rows:
+  a largest value tied between +0 and -0, a spread so wide that nearly
+  every exponential underflows, the largest in the last column), and the
+  backward kernels of each. They share one `exp`, which must be this
+  CPU's `expf` on every float (`llamada_dump gpu_exp`, all 4,278,190,082
+  that aren't NaNs; see "Things that bite"). Then the backward pass's
+  matmuls, also not in `run.c`: `llamada_dump gpu_backward` runs each on
   the GPU and then the CPU's computation of the same, and every line must
   match, bit for bit: the input gradient DX = W'g for every weight shape
   (37 positions, and one), the weights' gradient added from the weight
@@ -455,7 +473,8 @@ loaded in   24 ms
   same gradient, parameter and moment files, as the CPU's run. Both on
   stories15M and on an untied copy the piece makes (its classifier a
   copy of the embedding, a tensor of its own, kept, added and copied
-  back apart on the device). And `llamada_train eval --device=cuda`, with
+  back apart on the device), with the whole step on the GPU. And
+  `llamada_train eval --device=cuda`, with
   one task and with three, must print the bytes the CPU's `eval` prints,
   on 4 windows of the `validation` piece's stories.
   Without an NVIDIA GPU or driver the piece is skipped, saying why (the
@@ -470,18 +489,23 @@ loaded in   24 ms
   on K, SwiGLU on a `Dim` vector, FFN-sized RMS norm weights, Q into the
   key cache, the FFN's hidden state into the residual, the embedding row
   looked up by position, a cache row indexed by token, and `Forward`
-  called with token and position swapped), six in the training forward
-  pass (`W2` as the gate, keys from Wq, queries through the GPU's copy of
-  Wk, the FFN norm over hidden rows, a query row into the key cache,
-  logits rows as the classifier's input), and six in its backward pass
-  (W2's gradient into W1's, W1's gradient into W2's on the device,
-  the gate's gradient back through W2, the logits' gradient back into
-  hidden rows, RoPE's backward with the query and key gradients swapped,
-  attention's backward into a key gradient), each of which must fail with
-  a type error on its own line and nowhere else. These are generic
-  bodies, compiled with no dimension known, so only the types can reject
-  them. They can't reject a swap between two weights of one shape (W1's
-  gradient into W3's on the GPU): the `gpu` piece's byte comparisons
+  called with token and position swapped), and sixteen in `Training`'s.
+  On the CPU, five in the forward pass (`W2` as the gate, keys from Wq,
+  the FFN norm over hidden rows, a query row into the key cache, logits
+  rows as the classifier's input) and five in the backward pass (W2's
+  gradient into W1's, the gate's gradient back through W2, the logits'
+  gradient back into hidden rows, RoPE's backward with the query and key
+  gradients swapped, attention's backward into a key gradient); on the
+  GPU, six (queries from Wk, an activation passed as the weight, the FFN
+  norm over hidden rows, Wk as attention's keys, W1's gradient into
+  W2's, the embedding's gradient from hidden rows). Each must fail with a
+  type error on its own line and nowhere else. These are generic bodies,
+  compiled with no dimension known, so only the types can reject them.
+  The GPU's matrices are records around `GPU.Device_Matrix`, not types
+  derived from it: a derived type would inherit every GPU operation with
+  all its matrices of one type, under which the activation passed as a
+  weight would compile. The types can't reject a swap between two weights of one
+  shape (W1's gradient into W3's): the `gpu` piece's byte comparisons
   catch that one (a mutation showed it).
 - **By proof.** The `prove` piece runs GNATprove (all three provers, a
   step limit rather than a time limit, so the result doesn't depend on
@@ -877,7 +901,8 @@ result):
 | Device | Iteration | Per window, task time: forward | backward |
 | --- | ---: | ---: | ---: |
 | CPU | 607 s | 7.7 s | 26.8 s |
-| GPU (`--device=cuda`) | 100 s | 1.7 s | 3.9 s |
+| GPU, the matmuls only | 100 s | 1.7 s | 3.9 s |
+| GPU, the whole step | 71 s | 0.13 s | 0.73 s |
 
 Both wrote the same bytes: every gradient, parameter and moment file,
 and all 514 lines of output, each window's loss among them. (At
@@ -890,11 +915,21 @@ added on the device in window order. In one more GPU run, without
 `-dump` (92 s), `nvidia-smi` sampled every 5 seconds: the device's
 memory in use rose from 695 MiB to a peak of 5,050 MiB of 12,282 (each
 task keeps a window's gradients, 58 MB, and its scratch), and its
-utilization averaged 64% over 19 readings. The rest of each step (the
-loss, attention, the norms, RoPE, SwiGLU) still runs on the CPU between
-the calls. How a window's 5.6 seconds divide between the
-GPU's calls and that work hasn't been measured for training; for `eval`
-(see "Training data") it was about a third in the GPU's calls.
+utilization averaged 64% over 19 readings. That was with only the
+matmuls on the GPU (the second row, 9 December); the rest of each step
+(the loss, attention, the norms, RoPE, SwiGLU) ran on the CPU between
+the calls. With the whole step on the GPU (the third row, 10 December,
+a dumped run, the same bytes again), a run without `-dump` took 67
+seconds, the device's memory peaked at 6,265 MiB and its utilization
+averaged 93% over 14 readings: the GPU is now nearly always busy,
+about 130 ms a window. The kernels weren't timed one by one in that run;
+alone, the loss's took about 4.7 ms a window for one forward and one
+backward (most of it the double-precision `exp`, as this GPU runs
+doubles at 1/64 of the rate of floats, and the vocabulary's ordered
+sum), and training runs the forward part twice (`Loss`, then again in
+`Backward`), so about 9 ms of a window. By their operation counts the
+matmuls are most of the rest: their kernels are simple, one thread an
+output, nothing shared between threads.
 
 ## Setup (Windows)
 
@@ -954,9 +989,10 @@ their mean, as `train.py`'s `estimate_loss` does. Both run in Ada tasks,
 one per processor unless `-j` says otherwise, with the same output
 whatever the number.
 
-With `--device=cuda`, `eval` runs every matmul on the GPU and prints the
-same bytes: once, on those 12,800 windows, every window's loss and the
-mean matched the CPU run's, in 817 seconds with 32 tasks against its 87
+With `--device=cuda`, `eval` runs its forward passes and the loss on the
+GPU and prints the same bytes. When only the matmuls ran there, it ran
+once on those 12,800 windows: every window's loss and the mean matched
+the CPU run's, in 817 seconds with 32 tasks against its 87
 minutes with 24 (one rough figure). Where a window's time went, timed
 afterwards in a copy with timers (32 tasks, a release build): about a
 third in the GPU's calls, a third in the forward pass's other kernels on
@@ -967,7 +1003,8 @@ of the time was the CPU's own work. Since then each task has its own
 stream and scratch on the device, kept between calls, and a run on 9
 December printed the same bytes in 729 seconds: single runs a day
 apart, on a laptop whose timings have varied fourfold, so no gain is
-claimed from it.
+claimed from it. With the whole forward pass and the loss on the GPU,
+it printed them again, on 10 December, in 400 seconds (run once).
 
 On stories15M, `eval` gives 1.0718 for those 12,800 windows (standard
 error 0.0022; the mean of the 100 batches of 128 is the same), against
@@ -1052,11 +1089,12 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-shapes.ads` | One index type per dimension of a model, typed arrays, typed kernels |
 | `src/llamada-kernel_proofs.ad[sb]` | Never called: instantiates `Shapes` for any valid `Config`, so GNATprove proves the typed kernels |
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights` and their loader, `Run_State`, `Forward` |
-| `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, and `Backward`, each a step for every position before the next, their matmuls for every position at once on the CPU or on the GPU (`Device_Weights` and `Device_Gradients`, typed by shape); `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
+| `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, and `Backward`, each a step for every position before the next, on the CPU or wholly on the GPU, the activations kept there (`Device_Weights`, `Device_Activations`, `Device_Gradients`, typed by shape as records, so that no GPU operation is inherited with matrices of one type); `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
 | `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
 | `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss, in tasks |
 | `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory, streams, copies and launches on them |
-| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream and scratch); for every position at once, `Matmul_Rows` and the backward pass's matmuls (`Matmul_Backward_Input_Rows`, `Matmul_Backward_Weights_Rows`), `Embedding_Backward`, `Add` |
+| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, and the window's tokens); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting |
+| `src/llamada-gpu-step_ptx.ads` | The PTX of the training step's kernels other than the matmuls, one module, as they share `expf_cpu`: this CPU's `expf`, in double-double arithmetic |
 | `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order, on the GPU too), clipping, the rate and the AdamW step, with `train.py`'s settings |
 | `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
@@ -1097,6 +1135,22 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   build demotes that one error to a warning rather than patching upstream.
 - **A checksum can't see a transpose.** The loader check also probes
   elements on both sides of each matrix's diagonal.
+- **`expf` goes through the x87.** MinGW's `expf`, which GNAT's `Exp`
+  calls and `run.c` links, is `(float) exp ((double) x)`, and its `exp`
+  computes on the x87 in 80-bit precision (`f2xm1`, `fscale`), so each
+  result is rounded twice: to a double, then to a float. A GPU has no
+  x87, and a fast float `exp` rounds otherwise. The training step's `exp`
+  on the GPU (`Llamada.GPU.Step_PTX`) computes `exp` to about 2^-65 in
+  double-double arithmetic and rounds it the same two ways, and it gives
+  this CPU's bits on all 4,278,190,082 floats that aren't NaNs: checked
+  every time, since the reference is this CPU's own `f2xm1` (a polynomial
+  cut after r^5, an error of 2^-49, differs on two of them; dropping the
+  table's low halves, 2^-54, on none). The x87's precision is set by its
+  control word, per thread: 16#037F# (64 bits) in the main task before
+  and after the CUDA driver loads, and in the check's worker tasks,
+  which call nothing on the GPU, as the check confirms; that a task's
+  word survives its own GPU calls (training's tasks make them, then take
+  each position's log on the host) is not checked.
 - **"More accurate" is still wrong.** Accumulating `matmul` in
   `Long_Float` changed 88% of the outputs in their last bits. Matching
   `run.c` means float32 accumulators in the same order, and even the

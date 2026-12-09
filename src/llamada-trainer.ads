@@ -41,8 +41,7 @@ package Llamada.Trainer is
      (S.Batch_Size * S.Gradient_Accumulation_Steps);
 
    --  Each task's own scratch: its activations, its backward pass's state
-   --  and one window's gradient: in G, or with the GPU, the matrices' in
-   --  DG and the norms' in G.
+   --  and one window's gradient: in G, or with the GPU, in DG.
    type Task_Space is record
       A  : T.Activations;
       B  : T.Backward_State;
@@ -88,10 +87,10 @@ package Llamada.Trainer is
    --  y its last.  Up to Workers tasks at once, each with Space's room of
    --  its own; the windows' gradients are added in their order, so G is
    --  the same whatever Workers is.  Losses (K) is window K's mean loss.
-   --  With On, the device's copy of W, the matmuls run on the GPU (Space
-   --  allocated for it), with the same G.  Raises Data.Format_Error for a
-   --  window that runs past the shard or an id the model's vocabulary
-   --  lacks.
+   --  With On, the device's copy of W, the whole step runs on the GPU
+   --  (Space allocated for it), with the same G.  Raises
+   --  Data.Format_Error for a window that runs past the shard or an id
+   --  the model's vocabulary lacks.
    procedure Batch_Gradient
      (W       : T.E.Weights;
       Ids     : Data.Id_Array;

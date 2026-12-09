@@ -44,6 +44,22 @@ package Llamada.Diagnostics is
    --  without a GPU.
    procedure Dump_GPU_Backward (CP : Llamada.Model.Checkpoint);
 
+   --  Piece "gpu": the GPU's exp against Math.Exp (this CPU's expf) on
+   --  every float that is not a NaN, in tasks: each difference (at most
+   --  20 printed), then the count; and the x87 control word, on which
+   --  MinGW's expf depends, in the main task, after GPU.Open and in every
+   --  worker task.  Raises CUDA.No_GPU without a GPU.
+   procedure Dump_GPU_Exp;
+
+   --  Piece "gpu": the training step's other kernels on the GPU (RMS
+   --  norm, RoPE, attention, the residual add, SwiGLU, the embedding, the
+   --  loss, and their backward kernels), each fed from the weights or
+   --  from built inputs, then the CPU's computation of the same, under
+   --  "cpu.", for the piece to compare bit for bit; the loss's kernels
+   --  timed on a whole window, on standard error.  Raises CUDA.No_GPU
+   --  without a GPU.
+   procedure Dump_GPU_Step (CP : Llamada.Model.Checkpoint);
+
    --  Piece "forward": the full forward pass over every position of a
    --  fixed token sequence.  Per position, the argmax and an
    --  order-sensitive hash of all the logits' bits; every logit for
@@ -57,7 +73,7 @@ package Llamada.Diagnostics is
    --  keeps, per layer in the order they are computed (attention weights
    --  only at positions 0 .. T, per head), then the "forward" piece's lines
    --  for the logits.  Loaded from Path, whose header is C.  On_GPU: with
-   --  Forward's matmuls on the GPU (piece "gpu"); raises CUDA.No_GPU
+   --  Forward wholly on the GPU (piece "gpu"); raises CUDA.No_GPU
    --  without one.
    procedure Dump_Sequence
      (Path : String; C : Llamada.Model.Config; On_GPU : Boolean := False);
@@ -89,8 +105,8 @@ package Llamada.Diagnostics is
    --  the mean loss and the logits at the first and last position (in
    --  decimal), and every gradient so far written to Prefix.seq<n>.bin
    --  (float32, in the checkpoint's order).  Loaded from Path, whose
-   --  header is C.  On_GPU: with the matmuls of the forward and backward
-   --  passes on the GPU, the weights' gradients kept there between
+   --  header is C.  On_GPU: with the forward pass, the loss and the
+   --  backward pass on the GPU, the gradients kept there between
    --  sequences (piece "gpu", which compares the bytes with the CPU's);
    --  raises CUDA.No_GPU without one.
    procedure Dump_Gradients

@@ -107,14 +107,17 @@ package Llamada.CUDA is
    type Argument_List is array (Positive range <>) of System.Address;
 
    --  Run K on Blocks by Blocks_Y blocks of Threads threads, on stream
-   --  On, and wait for it to finish.
+   --  On, and wait for it to finish, or with Wait false, return once it
+   --  is queued (the arguments' values are taken then): the stream runs
+   --  it after what was put on it before, and before what comes after.
    procedure Launch
      (K         : Kernel;
       Blocks    : Positive;
       Threads   : Positive;
       Arguments : Argument_List;
       Blocks_Y  : Positive := 1;
-      On        : Stream := Null_Stream)
+      On        : Stream := Null_Stream;
+      Wait      : Boolean := True)
      with Pre => Is_Open;
 
 private

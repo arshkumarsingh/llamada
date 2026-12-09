@@ -210,18 +210,22 @@ $shapeCases = @(
     @('engine', 'embedding row by position', 'X (J) := W.Token_Embedding (Token, J);', 'X (J) := W.Token_Embedding (Pos, J);'),
     @('engine', 'cache row by token', 'Values (Pos, J) := V (J);', 'Values (Token, J) := V (J);'),
     @('generation', 'Forward with token and position swapped', 'E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));', 'E.Forward (W, St, E.S.Position (Pos), E.S.Vocab_Index (Token));'),
-    @('training', 'stored gate from W2', "Matmul_Rows`n              (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W1.all, LD.W1,`n               On_GPU, A.Device);", "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W2.all, LD.W1, On_GPU, A.Device);"),
-    @('training', 'keys from Wq, rows of every position', "Matmul_Rows`n              (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wk.all, LD.Wk,`n               On_GPU, A.Device);", "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wq, On_GPU, A.Device);"),
-    @('training', "queries with the GPU's copy of Wk", "Matmul_Rows`n              (LA.Q (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wq, On_GPU,`n               A.Device);", "Matmul_Rows (LA.Q (R'Range), LA.Xb_Att (R'Range), LW.Wq.all, LD.Wk, On_GPU, A.Device);"),
+    @('training', 'stored gate from W2', "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W1.all);", "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W2.all);"),
+    @('training', 'keys from Wq, rows of every position', "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wk.all);", "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wq.all);"),
     @('training', 'FFN norm over hidden rows', 'RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);', 'RMS_Norm (LA.Xb_FFN (T), LA.Hb2 (T), LW.RMS_FFN.all);'),
     @('training', 'a query row into the key cache', 'Keys (T, J) := K_Rows (T) (J);', 'Keys (T, J) := LA.Q (T) (J);'),
-    @('training', 'logits from logits rows', "Matmul_Rows`n        (A.Logits (R'Range), A.X_Norm (R'Range), W.Classifier.all,`n         Dev.Classifier, On_GPU, A.Device);", "Matmul_Rows (A.Logits (R'Range), A.Logits (R'Range), W.Classifier.all, Dev.Classifier, On_GPU, A.Device);"),
-    @('training', "W2's gradient into W1's", "Backward_Weights_Rows`n              (LG.W2.all, LDG.W2, DX (R'Range), LA.H (R'Range), On_GPU,`n               Space);", "Backward_Weights_Rows (LG.W1.all, LDG.W2, DX (R'Range), LA.H (R'Range), On_GPU, Space);"),
-    @('training', "W1's gradient into W2's on the device", "Backward_Weights_Rows`n              (LG.W1.all, LDG.W1, B.DHb (R'Range), LA.Xb_FFN (R'Range),`n               On_GPU, Space);", "Backward_Weights_Rows (LG.W1.all, LDG.W2, B.DHb (R'Range), LA.Xb_FFN (R'Range), On_GPU, Space);"),
-    @('training', "the gate's gradient back through W2", "Backward_Input_Rows`n              (D1 (R'Range), B.DHb (R'Range), LW.W1.all, LD.W1, On_GPU,`n               Space);", "Backward_Input_Rows (D1 (R'Range), B.DHb (R'Range), LW.W2.all, LD.W1, On_GPU, Space);"),
-    @('training', "the logits' gradient back into hidden rows", "Backward_Input_Rows`n        (D1 (R'Range), B.DLogits (R'Range), W.Classifier.all,`n         Dev.Classifier, On_GPU, Space);", "Backward_Input_Rows (B.DH (R'Range), B.DLogits (R'Range), W.Classifier.all, Dev.Classifier, On_GPU, Space);"),
+    @('training', 'logits from logits rows', "Matmul_Rows (A.Logits (R'Range), A.X_Norm (R'Range), W.Classifier.all);", "Matmul_Rows (A.Logits (R'Range), A.Logits (R'Range), W.Classifier.all);"),
+    @('training', "W2's gradient into W1's", "Backward_Weights_Rows (LG.W2.all, DX (R'Range), LA.H (R'Range));", "Backward_Weights_Rows (LG.W1.all, DX (R'Range), LA.H (R'Range));"),
+    @('training', "the gate's gradient back through W2", "Backward_Input_Rows (D1 (R'Range), B.DHb (R'Range), LW.W1.all);", "Backward_Input_Rows (D1 (R'Range), B.DHb (R'Range), LW.W2.all);"),
+    @('training', "the logits' gradient back into hidden rows", "Backward_Input_Rows`n        (D1 (R'Range), B.DLogits (R'Range), W.Classifier.all);", "Backward_Input_Rows (B.DH (R'Range), B.DLogits (R'Range), W.Classifier.all);"),
     @('training', "RoPE's backward with the query and key gradients swapped", 'Rope_Backward (B.DQ (T), B.DK (T), Natural (T), Head_Size);', 'Rope_Backward (B.DK (T), B.DQ (T), Natural (T), Head_Size);'),
-    @('training', "attention's backward into a key gradient", '(B.DQ (T), B.DKeys.all, B.DValues.all, B.DAtt.all, D1 (T),', '(B.DK (T), B.DKeys.all, B.DValues.all, B.DAtt.all, D1 (T),')
+    @('training', "attention's backward into a key gradient", '(B.DQ (T), B.DKeys.all, B.DValues.all, B.DAtt.all, D1 (T),', '(B.DK (T), B.DKeys.all, B.DValues.all, B.DAtt.all, D1 (T),'),
+    @('training', "on the GPU, queries from Wk", 'Matmul_Rows (LA.Q, LA.Xb_Att, LD.Wq, Count, Space);', 'Matmul_Rows (LA.Q, LA.Xb_Att, LD.Wk, Count, Space);'),
+    @('training', "on the GPU, an activation as the weight", 'Matmul_Rows (LA.Q, LA.Xb_Att, LD.Wq, Count, Space);', 'Matmul_Rows (LA.Q, LA.Xb_Att, LA.X, Count, Space);'),
+    @('training', "on the GPU, the FFN norm over hidden rows", 'RMS_Norm_Rows (LA.Xb_FFN, LA.X_Mid, LD.RMS_FFN, Count, Space);', 'RMS_Norm_Rows (LA.Xb_FFN, LA.Hb2, LD.RMS_FFN, Count, Space);'),
+    @('training', "on the GPU, Wk as attention's keys", '(LA.Xb_Out, LA.Att, LA.Q, LA.Keys, LA.Values, Count, Space);', '(LA.Xb_Out, LA.Att, LA.Q, LD.Wk, LA.Values, Count, Space);'),
+    @('training', "on the GPU, W1's gradient into W2's", 'Backward_Weights_Rows (LDG.W1, BD.DHb, LA.Xb_FFN, Count, Space);', 'Backward_Weights_Rows (LDG.W2, BD.DHb, LA.Xb_FFN, Count, Space);'),
+    @('training', "on the GPU, the embedding's gradient from hidden rows", 'Embedding_Backward (DG.Embedding, BD.DX, Count, Space);', 'Embedding_Backward (DG.Embedding, BD.DH, Count, Space);')
 )
 $shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb'
                    training = 'llamada-training.adb' }
@@ -1065,28 +1069,50 @@ foreach ($p in $pieces) {
             }
             $n += $m
         }
-        # The backward kernels, each on the GPU and then on the CPU in the
-        # same run (its "cpu." lines), fed from the weights: bit for bit.
+        # The GPU's other kernels, each on the GPU and then on the CPU in
+        # the same run (its "cpu." lines), fed from the weights or built:
+        # bit for bit. gpu_backward: the backward pass's matmuls; gpu_step:
+        # the rest of the training step (norms, RoPE, attention, SwiGLU,
+        # the loss, and their backward kernels).
         $kernBad = 0; $kernN = 0
-        cmd /c "bin\llamada_dump.exe gpu_backward $Checkpoint > out\gpu_backward_ada.txt 2> out\gpu_ada.err"
-        if ($LASTEXITCODE) { Get-Content out\gpu_ada.err | ForEach-Object { Write-Host "  $_" }; $kernBad++ } else {
-            $lines = @(Get-Content out\gpu_backward_ada.txt)
+        foreach ($dump in 'gpu_backward', 'gpu_step') {
+            cmd /c "bin\llamada_dump.exe $dump $Checkpoint > out\$($dump)_ada.txt 2> out\gpu_ada.err"
+            if ($LASTEXITCODE) { Get-Content out\gpu_ada.err | ForEach-Object { Write-Host "  $_" }; $kernBad++; continue }
+            $lines = @(Get-Content "out\$($dump)_ada.txt")
             $onGpu = @($lines | Where-Object { -not $_.StartsWith('cpu.') })
             $onCpu = @($lines | Where-Object { $_.StartsWith('cpu.') } | ForEach-Object { $_.Substring(4) })
             if ($onGpu.Count -ne $onCpu.Count -or $onGpu.Count -eq 0) {
-                Write-Host "  gpu_backward: $($onGpu.Count) GPU lines, $($onCpu.Count) CPU lines"; $kernBad++
+                Write-Host "  ${dump}: $($onGpu.Count) GPU lines, $($onCpu.Count) CPU lines"; $kernBad++
             }
-            $kernN = [Math]::Max($onGpu.Count, $onCpu.Count)
-            for ($i = 0; $i -lt $kernN; $i++) {
+            $m = [Math]::Max($onGpu.Count, $onCpu.Count)
+            for ($i = 0; $i -lt $m; $i++) {
                 if ($onGpu[$i] -cne $onCpu[$i]) {
                     if ($kernBad -lt $Show) {
-                        Write-Host "  gpu_backward, line $($i + 1)"
+                        Write-Host "  $dump, line $($i + 1)"
                         Write-Host "    CPU : $($onCpu[$i])"
                         Write-Host "    GPU : $($onGpu[$i])"
                     }
                     $kernBad++
                 }
             }
+            $kernN += $m
+        }
+        # The GPU's exp, which those kernels share, against this CPU's expf
+        # (MinGW's, through the x87) on every float that is not a NaN; and
+        # the x87 control word, which decides expf's precision, the same in
+        # the main task, after GPU.Open and in every worker task.
+        $expBad = 0; $expN = 0
+        cmd /c "bin\llamada_dump.exe gpu_exp $Checkpoint > out\gpu_exp_ada.txt 2> out\gpu_ada.err"
+        if ($LASTEXITCODE) { Get-Content out\gpu_ada.err | ForEach-Object { Write-Host "  $_" }; $expBad++ } else {
+            $lines = @(Get-Content out\gpu_exp_ada.txt)
+            $last = $lines[-1]
+            if ($last -match '^exp (\d+) floats compared, (\d+) differ$') {
+                $expN = [long]$Matches[1]; $expBad = [long]$Matches[2]
+            } else { Write-Host "  gpu_exp: $last"; $expBad++ }
+            if (-not ($lines -match ' the same in \d+ worker tasks$')) {
+                Write-Host "  gpu_exp: $($lines | Where-Object { $_ -like 'x87*' })"; $expBad++
+            }
+            if ($expBad) { $lines | Select-Object -First $Show | ForEach-Object { Write-Host "  $_" } }
         }
         # eval with the forward passes on the GPU, one task and three: the
         # CPU's bytes, on 4 windows of the stories the "validation" piece reads.
@@ -1117,18 +1143,19 @@ foreach ($p in $pieces) {
             }
         }
         $backBad, $backN, $backModels = Test-GPUBackward
-        if ($bad -or $kernBad -or $evalBad -or $backBad -or -not $backN) {
-            $message = "FAIL {0,-8} {1} of {2} lines differ from run.c's; {3} of {4} backward kernel lines from the CPU's;" +
-                       " eval on the GPU {5}; {6} of {7} gradient and training outputs differ from the CPU's"
-            Write-Host ($message -f $p, $bad, $n, $kernBad, $kernN, $(if ($evalBad) { 'differs or failed' } else { 'matches' }),
-                        $backBad, $backN)
+        if ($bad -or $kernBad -or $expBad -or -not $expN -or $evalBad -or $backBad -or -not $backN) {
+            $message = "FAIL {0,-8} {1} of {2} lines differ from run.c's; {3} of {4} kernel lines from the CPU's; exp" +
+                       " differs on {5} of {6} floats (or its control words); eval on the GPU {7}; {8} of {9} gradient" +
+                       " and training outputs differ from the CPU's"
+            Write-Host ($message -f $p, $bad, $n, $kernBad, $kernN, $expBad, $expN,
+                        $(if ($evalBad) { 'differs or failed' } else { 'matches' }), $backBad, $backN)
             $failed++
         } else {
-            $message = "OK   {0,-8} {1} lines match run.c bit for bit (matmuls; the GPU's forward pass); {2} lines of" +
-                       " the backward kernels match the CPU's; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks;" +
-                       " with the backward pass's matmuls on the GPU, {3} gradient and training outputs are the CPU's" +
-                       " bytes ({4} models; 1 and 3 tasks)"
-            Write-Host ($message -f $p, $n, $kernN, $backN, $backModels)
+            $message = "OK   {0,-8} {1} lines match run.c bit for bit (matmuls; the training step's forward pass, all" +
+                       " on the GPU); {2} lines of the other kernels match the CPU's; exp matches expf on all {3}" +
+                       " floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the" +
+                       " GPU, {4} gradient and training outputs are the CPU's bytes ({5} models; 1 and 3 tasks)"
+            Write-Host ($message -f $p, $n, $kernN, $expN, $backN, $backModels)
         }
         continue
     }

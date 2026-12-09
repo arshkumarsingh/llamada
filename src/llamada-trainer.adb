@@ -147,11 +147,13 @@ package body Llamada.Trainer is
             T.Zero_Gradients (TS.G);
             T.Backward (W, TS.A, Inputs, Targets, TS.G, TS.B, Count);
          else
-            T.Zero_Norms (TS.G);
             T.Zero (TS.DG, TS.A.Device);
             T.Backward
               (W, TS.A, Inputs, Targets, TS.G, TS.B, Count, On,
                TS.DG'Access);
+            --  Its kernels queued on this task's stream: done before the
+            --  window's turn, so that the turn holds no one up.
+            Llamada.GPU.Synchronize (TS.A.Device);
          end if;
          Backward_Times (K) := To_Duration (Clock - Began);
 
@@ -166,7 +168,6 @@ package body Llamada.Trainer is
             --  On this task's stream, which Add waits for: done before
             --  the next window's turn.
             T.Add (Space.Sum, TS.DG, TS.A.Device);
-            T.Add_Norms (G, TS.G);
          end if;
          Backward_Times (K) :=
            Backward_Times (K) + To_Duration (Clock - Began);
@@ -185,7 +186,6 @@ package body Llamada.Trainer is
       end if;
       Run_All (Starts'Length, Tasks);
       if On /= null then
-         --  The matrices' sums; the norms' are in G already.
          T.Download (Space.Sum, G, Space.Tasks (1).A.Device);
       end if;
       Spent := (others => 0.0);

@@ -1,4 +1,5 @@
-with Interfaces;
+with Llamada.GPU.Step_PTX;
+with Llamada.Math;
 
 package body Llamada.GPU is
 
@@ -362,6 +363,15 @@ package body Llamada.GPU is
    K_Weights : CUDA.Kernel;
    K_Embed   : CUDA.Kernel;
    K_Add     : CUDA.Kernel;
+   Step      : CUDA.Module;      --  Step_PTX's kernels
+   K_Exp_All : CUDA.Kernel;
+   K_CE_Max  : CUDA.Kernel;
+   K_CE_Sum  : CUDA.Kernel;
+   K_CE_Back : CUDA.Kernel;
+   K_Embed_Rows, K_RMS_Norm, K_Rope, K_Scores, K_Values, K_Add_Rows,
+   K_SwiGLU  : CUDA.Kernel;
+   K_RMS_Back, K_RMS_DW, K_SwiGLU_Back, K_Back_DS, K_Back_DQ,
+   K_Back_DKV : CUDA.Kernel;
 
    procedure Open is
    begin
@@ -376,6 +386,24 @@ package body Llamada.GPU is
       K_Weights := CUDA.Get (Kernels, "mbw_rows");
       K_Embed := CUDA.Get (Kernels, "emb_backward");
       K_Add := CUDA.Get (Kernels, "add_into");
+      CUDA.Load (Step_PTX.Text, Step);
+      K_Exp_All := CUDA.Get (Step, "exp_all");
+      K_CE_Max := CUDA.Get (Step, "ce_max");
+      K_CE_Sum := CUDA.Get (Step, "ce_sum");
+      K_CE_Back := CUDA.Get (Step, "ce_backward");
+      K_Embed_Rows := CUDA.Get (Step, "embed_rows");
+      K_RMS_Norm := CUDA.Get (Step, "rmsnorm_rows");
+      K_Rope := CUDA.Get (Step, "rope_rows");
+      K_Scores := CUDA.Get (Step, "attn_scores");
+      K_Values := CUDA.Get (Step, "attn_values");
+      K_Add_Rows := CUDA.Get (Step, "add_rows");
+      K_SwiGLU := CUDA.Get (Step, "swiglu_rows");
+      K_RMS_Back := CUDA.Get (Step, "rmsnorm_back_rows");
+      K_RMS_DW := CUDA.Get (Step, "rmsnorm_dweight");
+      K_SwiGLU_Back := CUDA.Get (Step, "swiglu_back_rows");
+      K_Back_DS := CUDA.Get (Step, "attn_back_ds");
+      K_Back_DQ := CUDA.Get (Step, "attn_back_dq");
+      K_Back_DKV := CUDA.Get (Step, "attn_back_dkv");
       Opened := True;
    end Open;
 
@@ -485,135 +513,6 @@ package body Llamada.GPU is
       end if;
    end Fit;
 
-   procedure Matmul_Rows
-     (Xout  : System.Address;
-      X     : System.Address;
-      M     : Device_Matrix;
-      Count : Positive;
-      Space : Workspace)
-   is
-      In_Bytes  : constant Natural := Bytes_Of (Count, M.Cols, "matmul_rows");
-      Out_Bytes : constant Natural := Bytes_Of (Count, M.Rows, "matmul_rows");
-      Out_P, X_P, W_P : aliased CUDA.Device_Pointer;
-      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Cols);
-      D_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Rows);
-      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
-   begin
-      CUDA.Attach;
-      Fit (Space.A, In_Bytes);
-      Fit (Space.B, Out_Bytes);
-      CUDA.Copy_To_Device (Space.A, X, In_Bytes, Space.On);
-      Out_P := CUDA.Pointer (Space.B);
-      X_P := CUDA.Pointer (Space.A);
-      W_P := CUDA.Pointer (M.Data);
-      CUDA.Launch
-        (K_Rows,
-         Blocks    => M.Rows,
-         Blocks_Y  => (Count + Rows_Threads - 1) / Rows_Threads,
-         Threads   => Rows_Threads,
-         Arguments =>
-           (Out_P'Address, X_P'Address, W_P'Address,
-            N_32'Address, D_32'Address, Count_32'Address),
-         On        => Space.On);
-      CUDA.Copy_From_Device (Xout, Space.B, Out_Bytes, Space.On);
-   end Matmul_Rows;
-
-   procedure Matmul_Backward_Input_Rows
-     (DX    : System.Address;
-      DY    : System.Address;
-      M     : Device_Matrix;
-      Count : Positive;
-      Space : Workspace)
-   is
-      In_Bytes  : constant Natural := Bytes_Of (Count, M.Rows, "mbi_rows");
-      Out_Bytes : constant Natural := Bytes_Of (Count, M.Cols, "mbi_rows");
-      DX_P, DY_P, W_P : aliased CUDA.Device_Pointer;
-      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Cols);
-      D_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Rows);
-      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
-   begin
-      CUDA.Attach;
-      Fit (Space.A, In_Bytes);
-      Fit (Space.B, Out_Bytes);
-      CUDA.Copy_To_Device (Space.A, DY, In_Bytes, Space.On);
-      DX_P := CUDA.Pointer (Space.B);
-      DY_P := CUDA.Pointer (Space.A);
-      W_P := CUDA.Pointer (M.Data);
-      CUDA.Launch
-        (K_Input,
-         Blocks    => (M.Cols + Rows_Threads - 1) / Rows_Threads,
-         Blocks_Y  => Count,
-         Threads   => Rows_Threads,
-         Arguments =>
-           (DX_P'Address, DY_P'Address, W_P'Address,
-            N_32'Address, D_32'Address, Count_32'Address),
-         On        => Space.On);
-      CUDA.Copy_From_Device (DX, Space.B, Out_Bytes, Space.On);
-   end Matmul_Backward_Input_Rows;
-
-   procedure Matmul_Backward_Weights_Rows
-     (DW    : Device_Matrix;
-      DY    : System.Address;
-      X     : System.Address;
-      Count : Positive;
-      Space : Workspace)
-   is
-      DY_Bytes : constant Natural := Bytes_Of (Count, DW.Rows, "mbw_rows");
-      X_Bytes  : constant Natural := Bytes_Of (Count, DW.Cols, "mbw_rows");
-      DW_P, DY_P, X_P : aliased CUDA.Device_Pointer;
-      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (DW.Cols);
-      D_32     : aliased constant Interfaces.Unsigned_32 := U32 (DW.Rows);
-      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
-   begin
-      CUDA.Attach;
-      Fit (Space.A, DY_Bytes);
-      Fit (Space.C, X_Bytes);
-      CUDA.Copy_To_Device (Space.A, DY, DY_Bytes, Space.On);
-      CUDA.Copy_To_Device (Space.C, X, X_Bytes, Space.On);
-      DW_P := CUDA.Pointer (DW.Data);
-      DY_P := CUDA.Pointer (Space.A);
-      X_P := CUDA.Pointer (Space.C);
-      CUDA.Launch
-        (K_Weights,
-         Blocks    => (DW.Cols + Rows_Threads - 1) / Rows_Threads,
-         Blocks_Y  => DW.Rows,
-         Threads   => Rows_Threads,
-         Arguments =>
-           (DW_P'Address, DY_P'Address, X_P'Address,
-            N_32'Address, D_32'Address, Count_32'Address),
-         On        => Space.On);
-   end Matmul_Backward_Weights_Rows;
-
-   procedure Embedding_Backward
-     (DE     : Device_Matrix;
-      Tokens : System.Address;
-      DX     : System.Address;
-      Count  : Positive;
-      Space  : Workspace)
-   is
-      DX_Bytes : constant Natural := Bytes_Of (Count, DE.Cols, "emb");
-      DE_P, Tok_P, DX_P : aliased CUDA.Device_Pointer;
-      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (DE.Cols);
-      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
-   begin
-      CUDA.Attach;
-      Fit (Space.A, Count * 4);
-      Fit (Space.B, DX_Bytes);
-      CUDA.Copy_To_Device (Space.A, Tokens, Count * 4, Space.On);
-      CUDA.Copy_To_Device (Space.B, DX, DX_Bytes, Space.On);
-      DE_P := CUDA.Pointer (DE.Data);
-      Tok_P := CUDA.Pointer (Space.A);
-      DX_P := CUDA.Pointer (Space.B);
-      CUDA.Launch
-        (K_Embed,
-         Blocks    => (DE.Cols + Rows_Threads - 1) / Rows_Threads,
-         Threads   => Rows_Threads,
-         Arguments =>
-           (DE_P'Address, Tok_P'Address, DX_P'Address,
-            N_32'Address, Count_32'Address),
-         On        => Space.On);
-   end Embedding_Backward;
-
    procedure Add (Into, From : Device_Matrix; Space : Workspace) is
       Count    : constant Natural := Into.Rows * Into.Cols;
       Into_P, From_P : aliased CUDA.Device_Pointer;
@@ -646,5 +545,561 @@ package body Llamada.GPU is
       CUDA.Attach;
       CUDA.Copy_From_Device (To, M.Data, M.Rows * M.Cols * 4, Space.On);
    end Download;
+
+   procedure Exp_All
+     (To    : System.Address;
+      First : Interfaces.Unsigned_32;
+      Count : Positive;
+      Space : Workspace)
+   is
+      Bytes    : constant Natural := Bytes_Of (Count, 1, "exp_all");
+      Out_P    : aliased CUDA.Device_Pointer;
+      First_32 : aliased constant Interfaces.Unsigned_32 := First;
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+   begin
+      CUDA.Attach;
+      Fit (Space.A, Bytes);
+      Out_P := CUDA.Pointer (Space.A);
+      CUDA.Launch
+        (K_Exp_All,
+         Blocks    => (Count + Threads - 1) / Threads,
+         Threads   => Threads,
+         Arguments => (Out_P'Address, First_32'Address, Count_32'Address),
+         On        => Space.On);
+      CUDA.Copy_From_Device (To, Space.A, Bytes, Space.On);
+   end Exp_All;
+
+   --  A matrix's device address.
+   function Ptr (M : Device_Matrix) return CUDA.Device_Pointer is
+     (CUDA.Pointer (M.Data));
+
+   --  Blocks of Threads threads for Total threads' work.
+   function Blocks_For (Total : Positive) return Positive is
+     ((Total + Threads - 1) / Threads);
+
+   procedure Matmul_Rows
+     (Xout  : Device_Matrix;
+      X     : Device_Matrix;
+      M     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+   is
+      Out_P    : aliased constant CUDA.Device_Pointer := Ptr (Xout);
+      X_P      : aliased constant CUDA.Device_Pointer := Ptr (X);
+      W_P      : aliased constant CUDA.Device_Pointer := Ptr (M);
+      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Cols);
+      D_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Rows);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_Rows,
+         Blocks    => M.Rows,
+         Blocks_Y  => (Count + Rows_Threads - 1) / Rows_Threads,
+         Threads   => Rows_Threads,
+         Arguments =>
+           (Out_P'Address, X_P'Address, W_P'Address,
+            N_32'Address, D_32'Address, Count_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Matmul_Rows;
+
+   procedure Matmul_Backward_Input_Rows
+     (DX    : Device_Matrix;
+      DY    : Device_Matrix;
+      M     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+   is
+      DX_P     : aliased constant CUDA.Device_Pointer := Ptr (DX);
+      DY_P     : aliased constant CUDA.Device_Pointer := Ptr (DY);
+      W_P      : aliased constant CUDA.Device_Pointer := Ptr (M);
+      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Cols);
+      D_32     : aliased constant Interfaces.Unsigned_32 := U32 (M.Rows);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_Input,
+         Blocks    => (M.Cols + Rows_Threads - 1) / Rows_Threads,
+         Blocks_Y  => Count,
+         Threads   => Rows_Threads,
+         Arguments =>
+           (DX_P'Address, DY_P'Address, W_P'Address,
+            N_32'Address, D_32'Address, Count_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Matmul_Backward_Input_Rows;
+
+   procedure Matmul_Backward_Weights_Rows
+     (DW    : Device_Matrix;
+      DY    : Device_Matrix;
+      X     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+   is
+      DW_P     : aliased constant CUDA.Device_Pointer := Ptr (DW);
+      DY_P     : aliased constant CUDA.Device_Pointer := Ptr (DY);
+      X_P      : aliased constant CUDA.Device_Pointer := Ptr (X);
+      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (DW.Cols);
+      D_32     : aliased constant Interfaces.Unsigned_32 := U32 (DW.Rows);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_Weights,
+         Blocks    => (DW.Cols + Rows_Threads - 1) / Rows_Threads,
+         Blocks_Y  => DW.Rows,
+         Threads   => Rows_Threads,
+         Arguments =>
+           (DW_P'Address, DY_P'Address, X_P'Address,
+            N_32'Address, D_32'Address, Count_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Matmul_Backward_Weights_Rows;
+
+   procedure Embedding_Backward
+     (DE    : Device_Matrix;
+      DX    : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+   is
+      DE_P     : aliased constant CUDA.Device_Pointer := Ptr (DE);
+      Tok_P    : aliased CUDA.Device_Pointer;
+      DX_P     : aliased constant CUDA.Device_Pointer := Ptr (DX);
+      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (DE.Cols);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+   begin
+      CUDA.Attach;
+      Tok_P := CUDA.Pointer (Space.Tokens);
+      CUDA.Launch
+        (K_Embed,
+         Blocks    => (DE.Cols + Rows_Threads - 1) / Rows_Threads,
+         Threads   => Rows_Threads,
+         Arguments =>
+           (DE_P'Address, Tok_P'Address, DX_P'Address,
+            N_32'Address, Count_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Embedding_Backward;
+
+   procedure Embed_Rows
+     (X     : Device_Matrix;
+      E     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+   is
+      X_P   : aliased constant CUDA.Device_Pointer := Ptr (X);
+      E_P   : aliased constant CUDA.Device_Pointer := Ptr (E);
+      Tok_P : aliased CUDA.Device_Pointer;
+      N_32  : aliased constant Interfaces.Unsigned_32 := U32 (X.Cols);
+   begin
+      CUDA.Attach;
+      Tok_P := CUDA.Pointer (Space.Tokens);
+      CUDA.Launch
+        (K_Embed_Rows,
+         Blocks    => Blocks_For (X.Cols),
+         Blocks_Y  => Count,
+         Threads   => Threads,
+         Arguments =>
+           (X_P'Address, E_P'Address, Tok_P'Address, N_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Embed_Rows;
+
+   procedure RMS_Norm_Rows
+     (O      : Device_Matrix;
+      X      : Device_Matrix;
+      Weight : Device_Matrix;
+      Count  : Positive;
+      Space  : Workspace)
+   is
+      O_P  : aliased constant CUDA.Device_Pointer := Ptr (O);
+      X_P  : aliased constant CUDA.Device_Pointer := Ptr (X);
+      W_P  : aliased constant CUDA.Device_Pointer := Ptr (Weight);
+      N_32 : aliased constant Interfaces.Unsigned_32 := U32 (X.Cols);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_RMS_Norm,
+         Blocks    => Count,
+         Threads   => Threads,
+         Arguments =>
+           (O_P'Address, X_P'Address, W_P'Address, N_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end RMS_Norm_Rows;
+
+   procedure Rope_Rows
+     (Q         : Device_Matrix;
+      K         : Device_Matrix;
+      Table     : Device_Matrix;
+      Head_Size : Positive;
+      Count     : Positive;
+      Backward  : Boolean;
+      Space     : Workspace)
+   is
+      Q_P     : aliased constant CUDA.Device_Pointer := Ptr (Q);
+      K_P     : aliased constant CUDA.Device_Pointer := Ptr (K);
+      Table_P : aliased constant CUDA.Device_Pointer := Ptr (Table);
+      DQ_32   : aliased constant Interfaces.Unsigned_32 := U32 (Q.Cols);
+      DK_32   : aliased constant Interfaces.Unsigned_32 := U32 (K.Cols);
+      HS_32   : aliased constant Interfaces.Unsigned_32 := U32 (Head_Size);
+      Sign    : aliased constant Interfaces.Integer_32 :=
+        (if Backward then Interfaces.Integer_32'First else 1);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_Rope,
+         Blocks    => Blocks_For (Positive'Max (1, Q.Cols / 2)),
+         Blocks_Y  => Count,
+         Threads   => Threads,
+         Arguments =>
+           (Q_P'Address, K_P'Address, Table_P'Address, DQ_32'Address,
+            DK_32'Address, HS_32'Address, Sign'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Rope_Rows;
+
+   procedure Attention_Rows
+     (Xb        : Device_Matrix;
+      Att       : Device_Matrix;
+      Q         : Device_Matrix;
+      Keys      : Device_Matrix;
+      Values    : Device_Matrix;
+      Head_Size : Positive;
+      Count     : Positive;
+      Space     : Workspace)
+   is
+      N_Heads  : constant Positive := Q.Cols / Head_Size;
+      KV_Heads : constant Positive := Keys.Cols / Head_Size;
+      Xb_P     : aliased constant CUDA.Device_Pointer := Ptr (Xb);
+      Att_P    : aliased constant CUDA.Device_Pointer := Ptr (Att);
+      Q_P      : aliased constant CUDA.Device_Pointer := Ptr (Q);
+      K_P      : aliased constant CUDA.Device_Pointer := Ptr (Keys);
+      V_P      : aliased constant CUDA.Device_Pointer := Ptr (Values);
+      HS_32    : aliased constant Interfaces.Unsigned_32 := U32 (Head_Size);
+      Dim_32   : aliased constant Interfaces.Unsigned_32 := U32 (Q.Cols);
+      KV_32    : aliased constant Interfaces.Unsigned_32 := U32 (Keys.Cols);
+      Seq_32   : aliased constant Interfaces.Unsigned_32 := U32 (Keys.Rows);
+      Mul_32   : aliased constant Interfaces.Unsigned_32 :=
+        U32 (N_Heads / KV_Heads);
+      --  sqrtf (head_size), as Kernels.Attention takes it.
+      Root     : aliased constant Real := Math.Sqrt (Real (Head_Size));
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_Scores,
+         Blocks    => Count,
+         Blocks_Y  => N_Heads,
+         Threads   => Threads,
+         Arguments =>
+           (Att_P'Address, Q_P'Address, K_P'Address, HS_32'Address,
+            Dim_32'Address, KV_32'Address, Seq_32'Address, Mul_32'Address,
+            Root'Address),
+         On        => Space.On,
+         Wait      => False);
+      CUDA.Launch
+        (K_Values,
+         Blocks    => Count,
+         Blocks_Y  => N_Heads,
+         Threads   => Positive'Min (Head_Size, Threads),
+         Arguments =>
+           (Xb_P'Address, Att_P'Address, V_P'Address, HS_32'Address,
+            Dim_32'Address, KV_32'Address, Seq_32'Address, Mul_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Attention_Rows;
+
+   --  An element-by-element kernel of three matrices over Count rows.
+   procedure Elementwise
+     (K       : CUDA.Kernel;
+      R, A, B : Device_Matrix;
+      Count   : Positive;
+      Space   : Workspace)
+   is
+      Total    : constant Positive :=
+        Bytes_Of (Count, R.Cols, "elementwise") / 4;
+      R_P      : aliased constant CUDA.Device_Pointer := Ptr (R);
+      A_P      : aliased constant CUDA.Device_Pointer := Ptr (A);
+      B_P      : aliased constant CUDA.Device_Pointer := Ptr (B);
+      Total_32 : aliased constant Interfaces.Unsigned_32 := U32 (Total);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K,
+         Blocks    => Blocks_For (Total),
+         Threads   => Threads,
+         Arguments =>
+           (R_P'Address, A_P'Address, B_P'Address, Total_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Elementwise;
+
+   procedure Add_Rows
+     (Into  : Device_Matrix;
+      A     : Device_Matrix;
+      B     : Device_Matrix;
+      Count : Positive;
+      Space : Workspace) is
+   begin
+      Elementwise (K_Add_Rows, Into, A, B, Count, Space);
+   end Add_Rows;
+
+   procedure SwiGLU_Rows
+     (H     : Device_Matrix;
+      Hb    : Device_Matrix;
+      Hb2   : Device_Matrix;
+      Count : Positive;
+      Space : Workspace) is
+   begin
+      Elementwise (K_SwiGLU, H, Hb, Hb2, Count, Space);
+   end SwiGLU_Rows;
+
+   procedure RMS_Norm_Backward_Rows
+     (DX      : Device_Matrix;
+      DWeight : Device_Matrix;
+      DOut    : Device_Matrix;
+      X       : Device_Matrix;
+      Weight  : Device_Matrix;
+      Count   : Positive;
+      Space   : Workspace)
+   is
+      DX_P     : aliased constant CUDA.Device_Pointer := Ptr (DX);
+      DW_P     : aliased constant CUDA.Device_Pointer := Ptr (DWeight);
+      DOut_P   : aliased constant CUDA.Device_Pointer := Ptr (DOut);
+      X_P      : aliased constant CUDA.Device_Pointer := Ptr (X);
+      W_P      : aliased constant CUDA.Device_Pointer := Ptr (Weight);
+      S_P      : aliased CUDA.Device_Pointer;
+      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (X.Cols);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+   begin
+      CUDA.Attach;
+      Fit (Space.Scales, Count * 4);
+      S_P := CUDA.Pointer (Space.Scales);
+      CUDA.Launch
+        (K_RMS_Back,
+         Blocks    => Count,
+         Threads   => Threads,
+         Arguments =>
+           (DX_P'Address, S_P'Address, DOut_P'Address, X_P'Address,
+            W_P'Address, N_32'Address),
+         On        => Space.On,
+         Wait      => False);
+      CUDA.Launch
+        (K_RMS_DW,
+         Blocks    => Blocks_For (X.Cols),
+         Threads   => Threads,
+         Arguments =>
+           (DW_P'Address, S_P'Address, DOut_P'Address, X_P'Address,
+            N_32'Address, Count_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end RMS_Norm_Backward_Rows;
+
+   procedure SwiGLU_Backward_Rows
+     (DHb   : Device_Matrix;
+      DHb2  : Device_Matrix;
+      DH    : Device_Matrix;
+      Hb    : Device_Matrix;
+      Hb2   : Device_Matrix;
+      Count : Positive;
+      Space : Workspace)
+   is
+      Total    : constant Positive :=
+        Bytes_Of (Count, DHb.Cols, "swiglu_back") / 4;
+      DHb_P    : aliased constant CUDA.Device_Pointer := Ptr (DHb);
+      DHb2_P   : aliased constant CUDA.Device_Pointer := Ptr (DHb2);
+      DH_P     : aliased constant CUDA.Device_Pointer := Ptr (DH);
+      Hb_P     : aliased constant CUDA.Device_Pointer := Ptr (Hb);
+      Hb2_P    : aliased constant CUDA.Device_Pointer := Ptr (Hb2);
+      Total_32 : aliased constant Interfaces.Unsigned_32 := U32 (Total);
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_SwiGLU_Back,
+         Blocks    => Blocks_For (Total),
+         Threads   => Threads,
+         Arguments =>
+           (DHb_P'Address, DHb2_P'Address, DH_P'Address, Hb_P'Address,
+            Hb2_P'Address, Total_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end SwiGLU_Backward_Rows;
+
+   procedure Attention_Backward_Rows
+     (DQ        : Device_Matrix;
+      DKeys     : Device_Matrix;
+      DValues   : Device_Matrix;
+      DS        : Device_Matrix;
+      DXb       : Device_Matrix;
+      Att       : Device_Matrix;
+      Q         : Device_Matrix;
+      Keys      : Device_Matrix;
+      Values    : Device_Matrix;
+      Head_Size : Positive;
+      Count     : Positive;
+      Space     : Workspace)
+   is
+      N_Heads  : constant Positive := Q.Cols / Head_Size;
+      KV_Heads : constant Positive := Keys.Cols / Head_Size;
+      DQ_P     : aliased constant CUDA.Device_Pointer := Ptr (DQ);
+      DK_P     : aliased constant CUDA.Device_Pointer := Ptr (DKeys);
+      DV_P     : aliased constant CUDA.Device_Pointer := Ptr (DValues);
+      DS_P     : aliased constant CUDA.Device_Pointer := Ptr (DS);
+      DXb_P    : aliased constant CUDA.Device_Pointer := Ptr (DXb);
+      Att_P    : aliased constant CUDA.Device_Pointer := Ptr (Att);
+      Q_P      : aliased constant CUDA.Device_Pointer := Ptr (Q);
+      K_P      : aliased constant CUDA.Device_Pointer := Ptr (Keys);
+      V_P      : aliased constant CUDA.Device_Pointer := Ptr (Values);
+      HS_32    : aliased constant Interfaces.Unsigned_32 := U32 (Head_Size);
+      Dim_32   : aliased constant Interfaces.Unsigned_32 := U32 (Q.Cols);
+      KV_32    : aliased constant Interfaces.Unsigned_32 := U32 (Keys.Cols);
+      Seq_32   : aliased constant Interfaces.Unsigned_32 := U32 (Keys.Rows);
+      Mul_32   : aliased constant Interfaces.Unsigned_32 :=
+        U32 (N_Heads / KV_Heads);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
+      Heads_32 : aliased constant Interfaces.Unsigned_32 := U32 (N_Heads);
+      Root     : aliased constant Real := Math.Sqrt (Real (Head_Size));
+   begin
+      CUDA.Attach;
+      CUDA.Launch
+        (K_Back_DS,
+         Blocks    => Count,
+         Blocks_Y  => N_Heads,
+         Threads   => Threads,
+         Arguments =>
+           (DS_P'Address, DXb_P'Address, Att_P'Address, V_P'Address,
+            HS_32'Address, Dim_32'Address, KV_32'Address, Seq_32'Address,
+            Mul_32'Address, Root'Address),
+         On        => Space.On,
+         Wait      => False);
+      CUDA.Launch
+        (K_Back_DQ,
+         Blocks    => Count,
+         Blocks_Y  => N_Heads,
+         Threads   => Positive'Min (Head_Size, Threads),
+         Arguments =>
+           (DQ_P'Address, DS_P'Address, K_P'Address, HS_32'Address,
+            Dim_32'Address, KV_32'Address, Seq_32'Address, Mul_32'Address),
+         On        => Space.On,
+         Wait      => False);
+      CUDA.Launch
+        (K_Back_DKV,
+         Blocks    => Blocks_For (Keys.Cols),
+         Blocks_Y  => Count,
+         Threads   => Threads,
+         Arguments =>
+           (DK_P'Address, DV_P'Address, DS_P'Address, Att_P'Address,
+            DXb_P'Address, Q_P'Address, HS_32'Address, Dim_32'Address,
+            KV_32'Address, Seq_32'Address, Mul_32'Address, Count_32'Address,
+            Heads_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Attention_Backward_Rows;
+
+   procedure Synchronize (Space : Workspace) is
+   begin
+      CUDA.Attach;
+      CUDA.Synchronize (Space.On);
+   end Synchronize;
+
+   procedure Upload_Tokens
+     (Tokens : System.Address;
+      Count  : Positive;
+      Space  : Workspace) is
+   begin
+      CUDA.Attach;
+      Fit (Space.Tokens, Count * 4);
+      CUDA.Copy_To_Device (Space.Tokens, Tokens, Count * 4, Space.On);
+   end Upload_Tokens;
+
+   procedure Upload_Targets
+     (Targets : System.Address;
+      Count   : Positive;
+      Space   : Workspace) is
+   begin
+      CUDA.Attach;
+      Fit (Space.Targets, Count * 4);
+      CUDA.Copy_To_Device (Space.Targets, Targets, Count * 4, Space.On);
+   end Upload_Targets;
+
+   procedure Cross_Entropy_Rows
+     (E      : Device_Matrix;
+      Logits : Device_Matrix;
+      Count  : Positive;
+      Space  : Workspace)
+   is
+      Logits_P, E_P, Max_P, Targets_P, Sums_P, Shifted_P :
+        aliased CUDA.Device_Pointer;
+      V_32 : aliased constant Interfaces.Unsigned_32 := U32 (Logits.Cols);
+   begin
+      CUDA.Attach;
+      Fit (Space.Max, Count * 4);
+      Fit (Space.Sums, Count * 8);
+      Fit (Space.Shifted, Count * 4);
+      Logits_P := CUDA.Pointer (Logits.Data);
+      E_P := CUDA.Pointer (E.Data);
+      Max_P := CUDA.Pointer (Space.Max);
+      Targets_P := CUDA.Pointer (Space.Targets);
+      Sums_P := CUDA.Pointer (Space.Sums);
+      Shifted_P := CUDA.Pointer (Space.Shifted);
+      CUDA.Launch
+        (K_CE_Max,
+         Blocks    => Count,
+         Threads   => Threads,
+         Arguments => (Logits_P'Address, Max_P'Address, V_32'Address),
+         On        => Space.On,
+         Wait      => False);
+      CUDA.Launch
+        (K_CE_Sum,
+         Blocks    => Count,
+         Threads   => Threads,
+         Arguments =>
+           (Logits_P'Address, E_P'Address, Max_P'Address,
+            Targets_P'Address, Sums_P'Address, Shifted_P'Address,
+            V_32'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Cross_Entropy_Rows;
+
+   procedure Loss_Values
+     (Sums    : System.Address;
+      Shifted : System.Address;
+      Count   : Positive;
+      Space   : Workspace) is
+   begin
+      CUDA.Attach;
+      CUDA.Copy_From_Device (Sums, Space.Sums, Count * 8, Space.On);
+      CUDA.Copy_From_Device (Shifted, Space.Shifted, Count * 4, Space.On);
+   end Loss_Values;
+
+   procedure Cross_Entropy_Backward_Rows
+     (D     : Device_Matrix;
+      Count : Positive;
+      N     : Positive;
+      Space : Workspace)
+   is
+      Total : constant Natural := Bytes_Of (Count, D.Cols, "ce_backward") / 4;
+      D_P, Sums_P, Targets_P : aliased CUDA.Device_Pointer;
+      V_32     : aliased constant Interfaces.Unsigned_32 := U32 (D.Cols);
+      Total_32 : aliased constant Interfaces.Unsigned_32 := U32 (Total);
+      --  Real (Count) in Cross_Entropy_Backward: exact below 2 ** 24.
+      N_Real   : aliased constant Real := Real (N);
+   begin
+      CUDA.Attach;
+      D_P := CUDA.Pointer (D.Data);
+      Sums_P := CUDA.Pointer (Space.Sums);
+      Targets_P := CUDA.Pointer (Space.Targets);
+      CUDA.Launch
+        (K_CE_Back,
+         Blocks    => (Total + Threads - 1) / Threads,
+         Threads   => Threads,
+         Arguments =>
+           (D_P'Address, Sums_P'Address, Targets_P'Address,
+            V_32'Address, Total_32'Address, N_Real'Address),
+         On        => Space.On,
+         Wait      => False);
+   end Cross_Entropy_Backward_Rows;
 
 end Llamada.GPU;

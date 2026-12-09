@@ -1,15 +1,19 @@
 with Ada.Characters.Handling;
+with Ada.Real_Time;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Ada.Unchecked_Conversion;
 with Interfaces.C;
+with System.Machine_Code;
+with System.Multiprocessors;
 
 with Llamada.Generation;
 with Llamada.GPU;
 with Llamada.Engine;
 with Llamada.Kernels;
 with Llamada.Math;
+with Llamada.Parallel_For;
 with Llamada.Sampling;
 with Llamada.Sampling.Untyped;
 with Llamada.Shapes;
@@ -1184,6 +1188,852 @@ package body Llamada.Diagnostics is
       CPU_Cases ("cpu.");
    end Dump_GPU;
 
+   --  The x87 control word of the calling task: MinGW's expf computes on
+   --  the x87, so its precision control (64 bits in 16#037F#) decides
+   --  what expf gives.
+   function Control_Word return Unsigned_16 is
+      W : Unsigned_16 := 0;
+   begin
+      System.Machine_Code.Asm
+        ("fnstcw %0",
+         Outputs  => Unsigned_16'Asm_Output ("=m", W),
+         Volatile => True);
+      return W;
+   end Control_Word;
+
+   function Hex_16 (U : Unsigned_16) return String is
+      Digits_16 : constant String := "0123456789ABCDEF";
+      R         : String (1 .. 4);
+      V         : Unsigned_16 := U;
+   begin
+      for I in reverse R'Range loop
+         R (I) := Digits_16 (Natural (V mod 16) + 1);
+         V := V / 16;
+      end loop;
+      return R;
+   end Hex_16;
+
+   procedure Dump_GPU_Exp is
+      Chunk   : constant := 2 ** 24;    --  floats a launch
+      Slices  : constant := 64;         --  a chunk's items, for the tasks
+      Slice   : constant := Chunk / Slices;
+      Workers : constant Positive :=
+        Positive (System.Multiprocessors.Number_Of_CPUs);
+      Shown   : constant := 20;         --  differences printed at most
+
+      type Word_Array is array (Natural range <>) of Unsigned_32;
+      type Word_Array_Ref is access Word_Array;
+      On_GPU  : constant Word_Array_Ref := new Word_Array (0 .. Chunk - 1);
+
+      --  Each slice's count and first differences, combined in order.
+      type Difference is record
+         Input, CPU, GPU : Unsigned_32 := 0;
+      end record;
+      type Difference_Array is array (1 .. 4) of Difference;
+      type Slice_Result is record
+         Compared, Differ : Natural := 0;
+         First            : Difference_Array;
+      end record;
+      type Slice_Results is array (1 .. Slices) of Slice_Result;
+      Results : Slice_Results;
+
+      type Word_List is array (1 .. Workers) of Unsigned_16;
+      Task_Words : Word_List := (others => 0);
+
+      Base     : Unsigned_32 := 0;
+      Space    : Llamada.GPU.Workspace;
+      Compared : Long_Long_Integer := 0;
+      Differ   : Long_Long_Integer := 0;
+      Printed  : Natural := 0;
+      Main     : constant Unsigned_16 := Control_Word;
+      Opened   : Unsigned_16;
+
+      procedure Work (Item : Positive; Worker : Positive) is
+         R : Slice_Result renames Results (Item);
+      begin
+         Task_Words (Worker) := Control_Word;
+         R := (others => <>);
+         for K in (Item - 1) * Slice .. Item * Slice - 1 loop
+            declare
+               Input : constant Unsigned_32 := Base + Unsigned_32 (K);
+               X     : constant Real := From_Bits (Input);
+            begin
+               if X = X then  --  not a NaN
+                  R.Compared := R.Compared + 1;
+                  declare
+                     CPU : constant Unsigned_32 := Bits (Math.Exp (X));
+                  begin
+                     if CPU /= On_GPU (K) then
+                        R.Differ := R.Differ + 1;
+                        if R.Differ <= R.First'Last then
+                           R.First (R.Differ) := (Input, CPU, On_GPU (K));
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+      end Work;
+
+      procedure Compare_All is new Llamada.Parallel_For (Work);
+   begin
+      Llamada.GPU.Open;
+      Opened := Control_Word;
+      Llamada.GPU.Create (Space);
+      for C in 0 .. 2 ** 32 / Chunk - 1 loop
+         Base := Unsigned_32 (C) * Chunk;
+         Llamada.GPU.Exp_All (On_GPU.all'Address, Base, Chunk, Space);
+         Compare_All (Slices, Workers);
+         for R of Results loop
+            Compared := Compared + Long_Long_Integer (R.Compared);
+            Differ := Differ + Long_Long_Integer (R.Differ);
+            for K in 1 .. Natural'Min (R.Differ, R.First'Last) loop
+               if Printed < Shown then
+                  Printed := Printed + 1;
+                  Put_Line
+                    ("exp " & Hex (R.First (K).Input)
+                     & " cpu " & Hex (R.First (K).CPU)
+                     & " gpu " & Hex (R.First (K).GPU));
+               end if;
+            end loop;
+         end loop;
+      end loop;
+
+      declare
+         Agree : Boolean := Opened = Main;
+      begin
+         for W of Task_Words loop
+            Agree := Agree and then (W = Main or else W = 0);
+         end loop;
+         Put_Line
+           ("x87 control word " & Hex_16 (Main) & " in the main task, "
+            & Hex_16 (Opened) & " after GPU.Open, "
+            & (if Agree then "the same" else "OTHERS") & " in "
+            & Img (Workers) & " worker tasks");
+      end;
+      Put_Line
+        ("exp " & Img (Compared) & " floats compared, " & Img (Differ)
+         & " differ");
+   end Dump_GPU_Exp;
+
+   procedure Dump_GPU_Step (CP : Llamada.Model.Checkpoint) is
+      C     : Config renames CP.Cfg;
+      W     : Weights renames CP.W;
+      D     : constant Positive := C.Dim;
+      V     : constant Positive := C.Vocab_Size;
+      Space : Llamada.GPU.Workspace;
+
+      type Word_Array is array (Natural range <>) of Unsigned_32;
+      type Long_Array is array (Natural range <>) of Long_Float;
+
+      function Token (T : Natural) return Natural is
+        ((T * 7919 + 1) mod V);
+
+      function Row (M : Matrix; T : Natural) return Vector_Access is
+         R : constant Vector_Access := new Vector (M'Range (2));
+      begin
+         for J in M'Range (2) loop
+            R (J) := M (T, J);
+         end loop;
+         return R;
+      end Row;
+
+      function On_Device (M : Matrix) return Llamada.GPU.Device_Matrix is
+         R : Llamada.GPU.Device_Matrix;
+      begin
+         Llamada.GPU.Upload (R, M'Address, M'Length (1), M'Length (2));
+         return R;
+      end On_Device;
+
+      --  The loss's kernels on Count rows of Logits, against Targets, the
+      --  mean's N: each position's loss (ended on the host, as Training
+      --  will), and the logits' gradient, a row a hash and its first eight.
+      procedure Loss_Case
+        (Label   : String;
+         Logits  : Matrix;
+         Targets : Word_Array;
+         N       : Positive;
+         On_GPU  : Boolean)
+      is
+         Count  : constant Positive := Logits'Length (1);
+         DL     : constant Matrix_Access :=
+           new Matrix (0 .. Count - 1, 0 .. V - 1);
+         Losses : Vector (0 .. Count - 1);
+      begin
+         if On_GPU then
+            declare
+               Dev     : constant Llamada.GPU.Device_Matrix :=
+                 On_Device (Logits);
+               E       : Llamada.GPU.Device_Matrix;
+               Sums    : Long_Array (0 .. Count - 1);
+               Shifted : Vector (0 .. Count - 1);
+            begin
+               Llamada.GPU.Allocate_Zero (E, Count, V);
+               Llamada.GPU.Upload_Targets (Targets'Address, Count, Space);
+               Llamada.GPU.Cross_Entropy_Rows (E, Dev, Count, Space);
+               Llamada.GPU.Loss_Values
+                 (Sums'Address, Shifted'Address, Count, Space);
+               for T in 0 .. Count - 1 loop
+                  --  Cross_Entropy's last lines, on the GPU's sum.
+                  Losses (T) :=
+                    -(Shifted (T)
+                      - Math.Log
+                          (Real (Long_Float'Min
+                                   (Sums (T), Long_Float (Real'Last)))));
+               end loop;
+               Llamada.GPU.Cross_Entropy_Backward_Rows (E, Count, N, Space);
+               Llamada.GPU.Download (DL.all'Address, E, Space);
+            end;
+         else
+            for T in 0 .. Count - 1 loop
+               declare
+                  L  : constant Vector_Access := Row (Logits, T);
+                  DX : constant Vector_Access := new Vector (0 .. V - 1);
+               begin
+                  Losses (T) := Cross_Entropy (L.all, Natural (Targets (T)));
+                  Cross_Entropy_Backward
+                    (DX.all, L.all, Natural (Targets (T)), N);
+                  for J in DX'Range loop
+                     DL (T, J) := DX (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Vector (Label & ".loss", Losses);
+         for T in 0 .. Count - 1 loop
+            declare
+               R : constant Vector_Access := Row (DL.all, T);
+            begin
+               Put_Line (Label & ".dlogits.t" & Img (T) & " fnv "
+                         & Hex (Fnv (R.all)));
+               Put_Vector (Label & ".dlogits.t" & Img (T),
+                           R (0 .. Natural'Min (7, V - 1)));
+            end;
+         end loop;
+      end Loss_Case;
+
+      --  Logits from the weights: the classifier times embedding rows (37
+      --  positions' tokens, as "forward" picks them); then built rows, for
+      --  paths real logits never take: a largest value tied between +0
+      --  and -0 (the first kept), a spread so wide that nearly every
+      --  exponential underflows, the largest in the last column, and the
+      --  target at the largest.
+      Count  : constant := 37;
+      Logits : constant Matrix_Access :=
+        new Matrix (0 .. Count - 1, 0 .. V - 1);
+      Built  : constant Matrix_Access := new Matrix (0 .. 3, 0 .. V - 1);
+      One    : constant Matrix_Access := new Matrix (0 .. 0, 0 .. V - 1);
+      Targets       : Word_Array (0 .. Count - 1);
+      Built_Targets : constant Word_Array (0 .. 3) :=
+        (0, 7, Unsigned_32 (V - 2), Unsigned_32 (V - 1));
+      X      : constant Vector_Access := new Vector (0 .. D - 1);
+      Y      : constant Vector_Access := new Vector (0 .. V - 1);
+
+      --  The forward kernels.  Rows from the weights: embedding rows (of
+      --  tokens as "forward" picks them) for Dim and, cut, for KV_Dim and
+      --  the caches; W2's rows for Hidden_Dim.
+      H_Dim     : constant Positive := C.Hidden_Dim;
+      KV        : constant Positive := KV_Dim (C);
+      Seq       : constant Positive := C.Seq_Len;
+      Head_Size : constant Positive := D / C.N_Heads;
+      N_Heads   : constant Positive := C.N_Heads;
+      LW        : Layer_Weights renames
+        W.Layers (if C.N_Layers > 1 then 1 else 0);
+
+      --  N rows of Width, row t from token Token (t + Shift)'s embedding
+      --  (cut to Width), or for Width = Hidden_Dim, W2's row t + Shift.
+      function Weight_Rows (N, Width, Shift : Natural) return Matrix_Access
+      is
+         M : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. Width - 1);
+      begin
+         for T in 0 .. N - 1 loop
+            for J in 0 .. Width - 1 loop
+               M (T, J) :=
+                 (if Width = H_Dim and then Width /= D
+                  then LW.W2 ((T + Shift) mod D, J)
+                  else W.Token_Embedding (Token (T + Shift), J));
+            end loop;
+         end loop;
+         return M;
+      end Weight_Rows;
+
+      --  Each row's hash, and the first rows in full.
+      procedure Put_Rows (Label : String; M : Matrix; Full : Natural) is
+      begin
+         for T in M'Range (1) loop
+            declare
+               R : constant Vector_Access := Row (M, T);
+            begin
+               Put_Line (Label & ".t" & Img (T) & " fnv " & Hex (Fnv (R.all)));
+               if T < Full then
+                  Put_Vector (Label & ".t" & Img (T), R.all);
+               end if;
+            end;
+         end loop;
+      end Put_Rows;
+
+      function Copy (M : Matrix) return Matrix_Access is
+         R : constant Matrix_Access := new Matrix (M'Range (1), M'Range (2));
+      begin
+         R.all := M;
+         return R;
+      end Copy;
+
+      procedure Get (M : in out Matrix; Dev : Llamada.GPU.Device_Matrix) is
+      begin
+         Llamada.GPU.Download (M'Address, Dev, Space);
+      end Get;
+
+      --  RoPE's cosines and sines, a row a position: what Rope takes.
+      Table : constant Matrix_Access :=
+        new Matrix (0 .. Seq - 1, 0 .. Head_Size - 1);
+
+      procedure Embed_Case
+        (Label : String; Tokens : Word_Array; On_GPU : Boolean)
+      is
+         N : constant Positive := Tokens'Length;
+         X : constant Matrix_Access := new Matrix (0 .. N - 1, 0 .. D - 1);
+      begin
+         if On_GPU then
+            declare
+               Dev : Llamada.GPU.Device_Matrix;
+            begin
+               Llamada.GPU.Allocate_Zero (Dev, N, D);
+               Llamada.GPU.Upload_Tokens (Tokens'Address, N, Space);
+               Llamada.GPU.Embed_Rows
+                 (Dev, On_Device (W.Token_Embedding.all), N, Space);
+               Get (X.all, Dev);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               for J in 0 .. D - 1 loop
+                  X (T, J) := W.Token_Embedding (Natural (Tokens (T)), J);
+               end loop;
+            end loop;
+         end if;
+         Put_Rows (Label, X.all, 0);
+      end Embed_Case;
+
+      procedure Norm_Case
+        (Label : String; X : Matrix; Weight : Vector; On_GPU : Boolean)
+      is
+         N : constant Positive := X'Length (1);
+         O : constant Matrix_Access := new Matrix (X'Range (1), X'Range (2));
+      begin
+         if On_GPU then
+            declare
+               Dev : Llamada.GPU.Device_Matrix;
+               WM  : constant Matrix_Access :=
+                 new Matrix (0 .. 0, 0 .. Weight'Length - 1);
+            begin
+               for J in Weight'Range loop
+                  WM (0, J - Weight'First) := Weight (J);
+               end loop;
+               Llamada.GPU.Allocate_Zero (Dev, N, X'Length (2));
+               Llamada.GPU.RMS_Norm_Rows
+                 (Dev, On_Device (X), On_Device (WM.all), N, Space);
+               Get (O.all, Dev);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  R : constant Vector_Access := new Vector (X'Range (2));
+               begin
+                  RMS_Norm (R.all, Row (X, T).all, Weight);
+                  for J in R'Range loop
+                     O (T, J) := R (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label, O.all, 2);
+      end Norm_Case;
+
+      procedure Rope_Case
+        (Label    : String;
+         Q, K     : Matrix;
+         Backward : Boolean;
+         On_GPU   : Boolean)
+      is
+         N  : constant Positive := Q'Length (1);
+         QO : constant Matrix_Access := Copy (Q);
+         KO : constant Matrix_Access := Copy (K);
+      begin
+         if On_GPU then
+            declare
+               DQ : constant Llamada.GPU.Device_Matrix := On_Device (Q);
+               DK : constant Llamada.GPU.Device_Matrix := On_Device (K);
+            begin
+               Llamada.GPU.Rope_Rows
+                 (DQ, DK, On_Device (Table.all), Head_Size, N, Backward,
+                  Space);
+               Get (QO.all, DQ);
+               Get (KO.all, DK);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  QR : constant Vector_Access := Row (Q, T);
+                  KR : constant Vector_Access := Row (K, T);
+               begin
+                  if Backward then
+                     Rope_Backward (QR.all, KR.all, T, Head_Size);
+                  else
+                     Rope (QR.all, KR.all, T, Head_Size);
+                  end if;
+                  for J in QR'Range loop
+                     QO (T, J) := QR (J);
+                  end loop;
+                  for J in KR'Range loop
+                     KO (T, J) := KR (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label & ".q", QO.all, 1);
+         Put_Rows (Label & ".k", KO.all, 1);
+      end Rope_Case;
+
+      procedure Attention_Case
+        (Label        : String;
+         Q            : Matrix;
+         Keys, Values : Matrix;
+         On_GPU       : Boolean)
+      is
+         N   : constant Positive := Q'Length (1);
+         Xb  : constant Matrix_Access := new Matrix (0 .. N - 1, 0 .. D - 1);
+         Att : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. N_Heads * Seq - 1);
+      begin
+         Att.all := (others => (others => 0.0));
+         if On_GPU then
+            declare
+               DXb  : Llamada.GPU.Device_Matrix;
+               DAtt : constant Llamada.GPU.Device_Matrix :=
+                 On_Device (Att.all);
+            begin
+               Llamada.GPU.Allocate_Zero (DXb, N, D);
+               Llamada.GPU.Attention_Rows
+                 (DXb, DAtt, On_Device (Q), On_Device (Keys),
+                  On_Device (Values), Head_Size, N, Space);
+               Get (Xb.all, DXb);
+               Get (Att.all, DAtt);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  X : constant Vector_Access := new Vector (0 .. D - 1);
+                  A : constant Vector_Access := Row (Att.all, T);
+               begin
+                  Attention (X.all, A.all, Row (Q, T).all, Keys, Values, T,
+                             Head_Size);
+                  for J in X'Range loop
+                     Xb (T, J) := X (J);
+                  end loop;
+                  for J in A'Range loop
+                     Att (T, J) := A (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label & ".xb", Xb.all, 1);
+         Put_Rows (Label & ".att", Att.all, 0);
+      end Attention_Case;
+
+      procedure Add_Case (Label : String; A, B : Matrix; On_GPU : Boolean) is
+         N : constant Positive := A'Length (1);
+         O : constant Matrix_Access := new Matrix (A'Range (1), A'Range (2));
+      begin
+         if On_GPU then
+            declare
+               Dev : constant Llamada.GPU.Device_Matrix := On_Device (A);
+            begin
+               Llamada.GPU.Add_Rows (Dev, Dev, On_Device (B), N, Space);
+               Get (O.all, Dev);
+            end;
+         else
+            for T in A'Range (1) loop
+               for J in A'Range (2) loop
+                  O (T, J) := A (T, J) + B (T, J);
+               end loop;
+            end loop;
+         end if;
+         Put_Rows (Label, O.all, 0);
+      end Add_Case;
+
+      procedure SwiGLU_Case
+        (Label : String; Hb, Hb2 : Matrix; On_GPU : Boolean)
+      is
+         N : constant Positive := Hb'Length (1);
+         O : constant Matrix_Access :=
+           new Matrix (Hb'Range (1), Hb'Range (2));
+      begin
+         if On_GPU then
+            declare
+               Dev : Llamada.GPU.Device_Matrix;
+            begin
+               Llamada.GPU.Allocate_Zero (Dev, N, Hb'Length (2));
+               Llamada.GPU.SwiGLU_Rows
+                 (Dev, On_Device (Hb), On_Device (Hb2), N, Space);
+               Get (O.all, Dev);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  R : constant Vector_Access := Row (Hb, T);
+               begin
+                  SwiGLU (R.all, Row (Hb2, T).all);
+                  for J in R'Range loop
+                     O (T, J) := R (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label, O.all, 1);
+      end SwiGLU_Case;
+
+      Dims      : constant Matrix_Access := Weight_Rows (Count, D, 0);
+      Dims2     : constant Matrix_Access := Weight_Rows (Count, D, 50);
+      KVs       : constant Matrix_Access := Weight_Rows (Count, KV, 100);
+      All_Q     : constant Matrix_Access := Weight_Rows (Seq, D, 0);
+      All_K     : constant Matrix_Access := Weight_Rows (Seq, KV, 100);
+      Keys      : constant Matrix_Access := Weight_Rows (Seq, KV, 200);
+      Values    : constant Matrix_Access := Weight_Rows (Seq, KV, 300);
+      Half      : constant Positive := Positive'Max (Head_Size, KV / 2);
+      Keys_GQA  : constant Matrix_Access := Weight_Rows (Seq, Half, 200);
+      Vals_GQA  : constant Matrix_Access := Weight_Rows (Seq, Half, 300);
+      Hiddens   : constant Matrix_Access := Weight_Rows (Count, H_Dim, 0);
+      Hiddens2  : constant Matrix_Access := Weight_Rows (Count, H_Dim, 7);
+      Wide      : constant Matrix_Access :=
+        new Matrix (0 .. 0, 0 .. H_Dim - 1);
+      Tokens    : Word_Array (0 .. Count - 1);
+
+      procedure Forward_Cases (Prefix : String; On_GPU : Boolean) is
+      begin
+         Embed_Case (Prefix & "embed", Tokens, On_GPU);
+         Norm_Case (Prefix & "rmsnorm", Dims.all, LW.RMS_Att.all, On_GPU);
+         Rope_Case (Prefix & "rope", Dims.all, KVs.all, False, On_GPU);
+         Rope_Case (Prefix & "rope_all", All_Q.all, All_K.all, False,
+                    On_GPU);
+         Rope_Case (Prefix & "rope_backward", Dims.all, KVs.all, True,
+                    On_GPU);
+         Attention_Case (Prefix & "attention", Dims.all, Keys.all,
+                         Values.all, On_GPU);
+         Attention_Case (Prefix & "attention_all", All_Q.all, Keys.all,
+                         Values.all, On_GPU);
+         if (D / Head_Size) mod (Half / Head_Size) = 0 then
+            Attention_Case (Prefix & "attention_shared", Dims.all,
+                            Keys_GQA.all, Vals_GQA.all, On_GPU);
+         end if;
+         Add_Case (Prefix & "add", Dims.all, Dims2.all, On_GPU);
+         SwiGLU_Case (Prefix & "swiglu", Hiddens.all, Hiddens2.all, On_GPU);
+         SwiGLU_Case (Prefix & "swiglu_built", Wide.all, Wide.all, On_GPU);
+      end Forward_Cases;
+
+      --  The backward kernels.  RMS norm's and SwiGLU's from rows of the
+      --  weights; attention's with the weights the CPU's Attention gives
+      --  for those rows (a softmax over positions 0 .. t), the caches'
+      --  gradients added into copies of the caches, so that a start other
+      --  than 0 shows.
+
+      procedure Norm_Back_Case
+        (Label     : String;
+         DOut, X   : Matrix;
+         Weight    : Vector;
+         Start     : Vector;
+         On_GPU    : Boolean)
+      is
+         N  : constant Positive := X'Length (1);
+         DX : constant Matrix_Access :=
+           new Matrix (X'Range (1), X'Range (2));
+         DW : constant Matrix_Access := new Matrix (0 .. 0, X'Range (2));
+         WM : constant Matrix_Access := new Matrix (0 .. 0, X'Range (2));
+      begin
+         for J in X'Range (2) loop
+            DW (0, J) := Start (Start'First + J);
+            WM (0, J) := Weight (Weight'First + J);
+         end loop;
+         if On_GPU then
+            declare
+               DDX : Llamada.GPU.Device_Matrix;
+               DDW : constant Llamada.GPU.Device_Matrix := On_Device (DW.all);
+            begin
+               Llamada.GPU.Allocate_Zero (DDX, N, X'Length (2));
+               Llamada.GPU.RMS_Norm_Backward_Rows
+                 (DDX, DDW, On_Device (DOut), On_Device (X),
+                  On_Device (WM.all), N, Space);
+               Get (DX.all, DDX);
+               Get (DW.all, DDW);
+            end;
+         else
+            declare
+               G : constant Vector_Access := Row (DW.all, 0);
+            begin
+               for T in 0 .. N - 1 loop
+                  declare
+                     R : constant Vector_Access := new Vector (X'Range (2));
+                  begin
+                     RMS_Norm_Backward
+                       (R.all, G.all, Row (DOut, T).all, Row (X, T).all,
+                        Weight);
+                     for J in R'Range loop
+                        DX (T, J) := R (J);
+                     end loop;
+                  end;
+               end loop;
+               for J in G'Range loop
+                  DW (0, J) := G (J);
+               end loop;
+            end;
+         end if;
+         Put_Rows (Label & ".dx", DX.all, 1);
+         Put_Rows (Label & ".dweight", DW.all, 1);
+      end Norm_Back_Case;
+
+      procedure SwiGLU_Back_Case
+        (Label       : String;
+         DH, Hb, Hb2 : Matrix;
+         On_GPU      : Boolean)
+      is
+         N    : constant Positive := Hb'Length (1);
+         DHb  : constant Matrix_Access :=
+           new Matrix (Hb'Range (1), Hb'Range (2));
+         DHb2 : constant Matrix_Access :=
+           new Matrix (Hb'Range (1), Hb'Range (2));
+      begin
+         if On_GPU then
+            declare
+               D1, D2 : Llamada.GPU.Device_Matrix;
+            begin
+               Llamada.GPU.Allocate_Zero (D1, N, Hb'Length (2));
+               Llamada.GPU.Allocate_Zero (D2, N, Hb'Length (2));
+               Llamada.GPU.SwiGLU_Backward_Rows
+                 (D1, D2, On_Device (DH), On_Device (Hb), On_Device (Hb2), N,
+                  Space);
+               Get (DHb.all, D1);
+               Get (DHb2.all, D2);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  R1 : constant Vector_Access := new Vector (Hb'Range (2));
+                  R2 : constant Vector_Access := new Vector (Hb'Range (2));
+               begin
+                  SwiGLU_Backward
+                    (R1.all, R2.all, Row (DH, T).all, Row (Hb, T).all,
+                     Row (Hb2, T).all);
+                  for J in R1'Range loop
+                     DHb (T, J) := R1 (J);
+                     DHb2 (T, J) := R2 (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label & ".dhb", DHb.all, 1);
+         Put_Rows (Label & ".dhb2", DHb2.all, 1);
+      end SwiGLU_Back_Case;
+
+      procedure Attention_Back_Case
+        (Label        : String;
+         Q, DXb       : Matrix;
+         Keys, Values : Matrix;
+         On_GPU       : Boolean)
+      is
+         N    : constant Positive := Q'Length (1);
+         Att  : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. N_Heads * Seq - 1);
+         DS   : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. N_Heads * Seq - 1);
+         DQ   : constant Matrix_Access := new Matrix (0 .. N - 1, 0 .. D - 1);
+         DK   : constant Matrix_Access := Copy (Keys);
+         DV   : constant Matrix_Access := Copy (Values);
+      begin
+         --  The weights, from the CPU's Attention (on both sides).
+         Att.all := (others => (others => 0.0));
+         DS.all := (others => (others => 0.0));
+         for T in 0 .. N - 1 loop
+            declare
+               X : constant Vector_Access := new Vector (0 .. D - 1);
+               A : constant Vector_Access := Row (Att.all, T);
+            begin
+               Attention (X.all, A.all, Row (Q, T).all, Keys, Values, T,
+                          Head_Size);
+               for J in A'Range loop
+                  Att (T, J) := A (J);
+               end loop;
+            end;
+         end loop;
+         if On_GPU then
+            declare
+               DDQ  : Llamada.GPU.Device_Matrix;
+               DDK  : constant Llamada.GPU.Device_Matrix := On_Device (DK.all);
+               DDV  : constant Llamada.GPU.Device_Matrix := On_Device (DV.all);
+               DDS  : constant Llamada.GPU.Device_Matrix := On_Device (DS.all);
+            begin
+               Llamada.GPU.Allocate_Zero (DDQ, N, D);
+               Llamada.GPU.Attention_Backward_Rows
+                 (DDQ, DDK, DDV, DDS, On_Device (DXb), On_Device (Att.all),
+                  On_Device (Q), On_Device (Keys), On_Device (Values),
+                  Head_Size, N, Space);
+               Get (DQ.all, DDQ);
+               Get (DK.all, DDK);
+               Get (DV.all, DDV);
+               Get (DS.all, DDS);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  R  : constant Vector_Access := new Vector (0 .. D - 1);
+                  SC : constant Vector_Access := Row (DS.all, T);
+               begin
+                  Attention_Backward
+                    (R.all, DK.all, DV.all, SC.all, Row (DXb, T).all,
+                     Row (Att.all, T).all, Row (Q, T).all, Keys, Values, T,
+                     Head_Size);
+                  for J in R'Range loop
+                     DQ (T, J) := R (J);
+                  end loop;
+                  --  The positions this one reads: 0 .. T of each head.
+                  for H in 0 .. N_Heads - 1 loop
+                     for S in 0 .. T loop
+                        DS (T, H * Seq + S) := SC (H * Seq + S);
+                     end loop;
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label & ".dq", DQ.all, 1);
+         Put_Rows (Label & ".dkeys", DK.all, 1);
+         Put_Rows (Label & ".dvalues", DV.all, 1);
+         Put_Rows (Label & ".ds", DS.all, 0);
+      end Attention_Back_Case;
+
+      Hiddens3 : constant Matrix_Access := Weight_Rows (Count, H_Dim, 13);
+      Grads    : constant Matrix_Access := Weight_Rows (Seq, D, 150);
+
+      procedure Backward_Cases (Prefix : String; On_GPU : Boolean) is
+      begin
+         Norm_Back_Case (Prefix & "rmsnorm_back", Dims2.all, Dims.all,
+                         LW.RMS_FFN.all, LW.RMS_Att.all, On_GPU);
+         SwiGLU_Back_Case (Prefix & "swiglu_back", Hiddens3.all,
+                           Hiddens.all, Hiddens2.all, On_GPU);
+         SwiGLU_Back_Case (Prefix & "swiglu_back_built", Wide.all, Wide.all,
+                           Wide.all, On_GPU);
+         Attention_Back_Case (Prefix & "attention_back", Dims.all, Dims2.all,
+                              Keys.all, Values.all, On_GPU);
+         Attention_Back_Case (Prefix & "attention_back_all", All_Q.all,
+                              Grads.all, Keys.all, Values.all, On_GPU);
+         if (D / Head_Size) mod (Half / Head_Size) = 0 then
+            Attention_Back_Case (Prefix & "attention_back_shared", Dims.all,
+                                 Dims2.all, Keys_GQA.all, Vals_GQA.all,
+                                 On_GPU);
+         end if;
+      end Backward_Cases;
+
+      procedure Cases (Prefix : String; On_GPU : Boolean) is
+      begin
+         Forward_Cases (Prefix, On_GPU);
+         Backward_Cases (Prefix, On_GPU);
+         Loss_Case (Prefix & "loss_weights", Logits.all, Targets, 100,
+                    On_GPU);
+         Loss_Case (Prefix & "loss_one", One.all, (0 => 3), 1, On_GPU);
+         Loss_Case (Prefix & "loss_built", Built.all, Built_Targets, 4,
+                    On_GPU);
+      end Cases;
+   begin
+      for T in 0 .. Count - 1 loop
+         for J in X'Range loop
+            X (J) := W.Token_Embedding (Token (T), J);
+         end loop;
+         Matmul (Y.all, X.all, W.Classifier.all);
+         for J in Y'Range loop
+            Logits (T, J) := Y (J);
+         end loop;
+         Targets (T) := Unsigned_32 (Token (T + 1));
+      end loop;
+      for J in 0 .. V - 1 loop
+         One (0, J) := Logits (Count - 1, J);
+         Built (0, J) := (if J mod 2 = 0 then -0.0 else 0.0);
+         Built (1, J) := Real (J mod 7) * 40.0 - 120.0;
+         Built (2, J) := Real (J mod 13) * 0.25;
+         Built (3, J) := Real (J mod 5) - 2.0;
+      end loop;
+      Built (0, 5) := -1.0;
+      Built (2, V - 1) := 9.5;
+      Built (3, V - 1) := 4.0;
+      for T in 0 .. Count - 1 loop
+         Tokens (T) := Unsigned_32 (if T mod 4 = 1 then 5 else Token (T));
+      end loop;
+      Tokens (Count - 1) := Unsigned_32 (V - 1);
+      for J in 0 .. H_Dim - 1 loop
+         --  -0.3 H_Dim / 2 .. 0.3 H_Dim / 2: past +-89, where exp (-x)
+         --  overflows and the sigmoid is 0 (or 1).
+         Wide (0, J) := Real (J - H_Dim / 2) * 0.3;
+      end loop;
+      for T in 0 .. Seq - 1 loop
+         for P in 0 .. Head_Size / 2 - 1 loop
+            declare
+               Val : constant Real := Math.Rope_Angle (T, 2 * P, Head_Size);
+            begin
+               Table (T, 2 * P) := Math.Cos (Val);
+               Table (T, 2 * P + 1) := Math.Sin (Val);
+            end;
+         end loop;
+      end loop;
+
+      Llamada.GPU.Open;
+      Llamada.GPU.Create (Space);
+      Cases ("", On_GPU => True);
+      Cases ("cpu.", On_GPU => False);
+
+      --  The loss's kernels on a whole window, 256 positions (the 37
+      --  rows over again), timed, on standard error only.
+      declare
+         use Ada.Real_Time;
+         Window : constant := 256;
+         Big    : constant Matrix_Access :=
+           new Matrix (0 .. Window - 1, 0 .. V - 1);
+         Tgt    : Word_Array (0 .. Window - 1);
+         Dev, E : Llamada.GPU.Device_Matrix;
+         Sums   : Long_Array (0 .. Window - 1);
+         Sh     : Vector (0 .. Window - 1);
+         Began  : Time;
+      begin
+         for T in 0 .. Window - 1 loop
+            for J in 0 .. V - 1 loop
+               Big (T, J) := Logits (T mod Count, J);
+            end loop;
+            Tgt (T) := Targets (T mod Count);
+         end loop;
+         Dev := On_Device (Big.all);
+         Llamada.GPU.Allocate_Zero (E, Window, V);
+         Llamada.GPU.Upload_Targets (Tgt'Address, Window, Space);
+         for Round in 1 .. 3 loop
+            declare
+               Mid : Time;
+            begin
+               Began := Clock;
+               Llamada.GPU.Cross_Entropy_Rows (E, Dev, Window, Space);
+               Llamada.GPU.Loss_Values
+                 (Sums'Address, Sh'Address, Window, Space);
+               Mid := Clock;
+               Llamada.GPU.Cross_Entropy_Backward_Rows
+                 (E, Window, 512, Space);
+               Llamada.GPU.Synchronize (Space);
+               Put_Line
+                 (Standard_Error,
+                  "loss kernels, 256 positions, round" & Round'Image & ":"
+                  & " forward"
+                  & Duration'Image (To_Duration (Mid - Began) * 1000.0)
+                  & " ms, backward"
+                  & Duration'Image (To_Duration (Clock - Mid) * 1000.0)
+                  & " ms");
+            end;
+         end loop;
+      end;
+   end Dump_GPU_Step;
+
    procedure Dump_GPU_Backward (CP : Llamada.Model.Checkpoint) is
       C  : Config renames CP.Cfg;
       W  : Weights renames CP.W;
@@ -1275,9 +2125,14 @@ package body Llamada.Diagnostics is
          X  : constant Vector_Access := new Vector (0 .. WM'Length (2) - 1);
       begin
          if On_GPU then
-            Llamada.GPU.Matmul_Backward_Input_Rows
-              (DX (0, 0)'Address, DY (DY'First (1), DY'First (2))'Address,
-               On_Device (WM), N, Space);
+            declare
+               Dev : Llamada.GPU.Device_Matrix;
+            begin
+               Llamada.GPU.Allocate_Zero (Dev, N, WM'Length (2));
+               Llamada.GPU.Matmul_Backward_Input_Rows
+                 (Dev, On_Device (DY), On_Device (WM), N, Space);
+               Llamada.GPU.Download (DX.all'Address, Dev, Space);
+            end;
          else
             for T in 0 .. N - 1 loop
                Matmul_Backward_Input
@@ -1306,8 +2161,7 @@ package body Llamada.Diagnostics is
                Dev : constant Llamada.GPU.Device_Matrix := On_Device (DW.all);
             begin
                Llamada.GPU.Matmul_Backward_Weights_Rows
-                 (Dev, DY (DY'First (1), DY'First (2))'Address,
-                  X (X'First (1), X'First (2))'Address, N, Space);
+                 (Dev, On_Device (DY), On_Device (X), N, Space);
                Llamada.GPU.Download (DW.all'Address, Dev, Space);
             end;
          else
@@ -1343,8 +2197,9 @@ package body Llamada.Diagnostics is
             declare
                Dev : constant Llamada.GPU.Device_Matrix := On_Device (DE.all);
             begin
+               Llamada.GPU.Upload_Tokens (Ids'Address, N, Space);
                Llamada.GPU.Embedding_Backward
-                 (Dev, Ids'Address, DX (0, 0)'Address, N, Space);
+                 (Dev, On_Device (DX.all), N, Space);
                Llamada.GPU.Download (DE.all'Address, Dev, Space);
             end;
          else
@@ -1596,6 +2451,9 @@ package body Llamada.Diagnostics is
               Vocab_Index ((Natural (T) * Mul + 1) mod C.Vocab_Size);
          end loop;
          Train.Forward (W, A, Tokens, On);
+         if On /= null then
+            Train.Download (A);  --  the activations kept on the GPU
+         end if;
 
          Put_Line ("seq " & Img (Seq) & " length " & Img (Length));
          for L in Layer_Index loop
@@ -1902,13 +2760,16 @@ package body Llamada.Diagnostics is
             Targets (T) := Vocab_Index (Ids (Ids'First + Natural (T) + 1));
          end loop;
          Train.Forward (W, A, Inputs, On);
+         if On /= null then
+            Train.Download (A);  --  for the logits printed below
+         end if;
          Train.Loss (A, Targets, Losses, Mean);
          if On = null then
             Train.Backward (W, A, Inputs, Targets, G, B);
          else
             Train.Backward
               (W, A, Inputs, Targets, G, B, On => On, DG => DG'Access);
-            Train.Download (DG, G, A.Device);  --  the norms' are in G
+            Train.Download (DG, G, A.Device);
          end if;
          Put_Line ("seq " & Img (Seq) & " length " & Img (N)
                    & " loss " & Dec (Mean));
