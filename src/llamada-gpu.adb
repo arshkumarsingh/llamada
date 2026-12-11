@@ -1,4 +1,5 @@
 with Llamada.GPU.Step_PTX;
+with Llamada.GPU.TF32_PTX;
 with Llamada.Math;
 
 package body Llamada.GPU is
@@ -372,6 +373,22 @@ package body Llamada.GPU is
    K_SwiGLU  : CUDA.Kernel;
    K_RMS_Back, K_RMS_DW, K_SwiGLU_Back, K_Back_DS, K_Back_DQ,
    K_Back_DKV : CUDA.Kernel;
+   Tensor    : Boolean := False;  --  TF32_PTX's kernels loaded
+   Tensors   : CUDA.Module;
+   K_TF32x3  : CUDA.Kernel;
+   K_Reduce  : CUDA.Kernel;
+
+   --  The major part of the device's compute capability ("8.9": 8).
+   function Major return Natural is
+      S : constant String := CUDA.Compute_Capability;
+   begin
+      for I in S'Range loop
+         if S (I) = '.' then
+            return Natural'Value (S (S'First .. I - 1));
+         end if;
+      end loop;
+      return Natural'Value (S);
+   end Major;
 
    procedure Open is
    begin
@@ -404,10 +421,19 @@ package body Llamada.GPU is
       K_Back_DS := CUDA.Get (Step, "attn_back_ds");
       K_Back_DQ := CUDA.Get (Step, "attn_back_dq");
       K_Back_DKV := CUDA.Get (Step, "attn_back_dkv");
+      --  The tensor cores' module only where it can load: sm_80 on.
+      Tensor := Major >= 8;
+      if Tensor then
+         CUDA.Load (TF32_PTX.Text, Tensors);
+         K_TF32x3 := CUDA.Get (Tensors, "tf32x3_mm");
+         K_Reduce := CUDA.Get (Tensors, "tf32_reduce");
+      end if;
       Opened := True;
    end Open;
 
    function Is_Open return Boolean is (Opened);
+
+   function Has_Tensor_Cores return Boolean is (Tensor);
 
    --  Bytes for Count by Width floats, refusing 2 GiB or more.
    function Bytes_Of (Count, Width : Natural; What : String) return Natural
@@ -513,6 +539,11 @@ package body Llamada.GPU is
       end if;
    end Fit;
 
+   procedure Set_Precision (Space : Workspace; How : Precision) is
+   begin
+      Space.How := How;
+   end Set_Precision;
+
    procedure Add (Into, From : Device_Matrix; Space : Workspace) is
       Count    : constant Natural := Into.Rows * Into.Cols;
       Into_P, From_P : aliased CUDA.Device_Pointer;
@@ -577,6 +608,77 @@ package body Llamada.GPU is
    function Blocks_For (Total : Positive) return Positive is
      ((Total + Threads - 1) / Threads);
 
+   --  On the tensor cores, in TF32x3: C (i, j) := C0 (i, j)
+   --  + the sum over k < K of A (i, k) * B (k, j), for i < M and j < N,
+   --  element (i, j) of a matrix X being X's float i * X_RS + j * X_CS,
+   --  C0 C's own value with From_C, else 0 (TF32_PTX).  A sum of more
+   --  than Split_Terms terms is split into chunks, their sums kept in
+   --  Space.Partial and added by tf32_reduce.
+   procedure Tensor_Matmul
+     (C, A, B    : Device_Matrix;
+      M, N, K    : Positive;
+      A_RS, A_CS : Natural;
+      B_RS, B_CS : Natural;
+      C_RS, C_CS : Natural;
+      From_C     : Boolean;
+      Space      : Workspace)
+   is
+      use type Interfaces.Unsigned_32;
+      Chunks   : constant Positive := (K + Split_Terms - 1) / Split_Terms;
+      Split    : constant Boolean := Chunks > 1;
+      Tiles    : constant Positive := (M + 63) / 64;
+      C_P      : aliased constant CUDA.Device_Pointer := Ptr (C);
+      A_P      : aliased constant CUDA.Device_Pointer := Ptr (A);
+      B_P      : aliased constant CUDA.Device_Pointer := Ptr (B);
+      Part_P   : aliased CUDA.Device_Pointer := 0;
+      M_32     : aliased constant Interfaces.Unsigned_32 := U32 (M);
+      N_32     : aliased constant Interfaces.Unsigned_32 := U32 (N);
+      K_32     : aliased constant Interfaces.Unsigned_32 := U32 (K);
+      ARS_32   : aliased constant Interfaces.Unsigned_32 := U32 (A_RS);
+      ACS_32   : aliased constant Interfaces.Unsigned_32 := U32 (A_CS);
+      BRS_32   : aliased constant Interfaces.Unsigned_32 := U32 (B_RS);
+      BCS_32   : aliased constant Interfaces.Unsigned_32 := U32 (B_CS);
+      CRS_32   : aliased constant Interfaces.Unsigned_32 := U32 (C_RS);
+      CCS_32   : aliased constant Interfaces.Unsigned_32 := U32 (C_CS);
+      Flags    : aliased constant Interfaces.Unsigned_32 :=
+        (if From_C then 1 else 0) + (if Split then 4 else 0);
+      Tiles_32 : aliased constant Interfaces.Unsigned_32 := U32 (Tiles);
+      Chunk_32 : aliased constant Interfaces.Unsigned_32 :=
+        U32 (if Split then Split_Terms else K);
+      Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Chunks);
+   begin
+      if Split then
+         Fit (Space.Partial,
+              Bytes_Of (Chunks * M, N, "tensor cores' partial sums"));
+         Part_P := CUDA.Pointer (Space.Partial);
+      end if;
+      CUDA.Launch
+        (K_TF32x3,
+         Blocks    => (N + 31) / 32,
+         Blocks_Y  => Tiles * Chunks,
+         Threads   => 128,
+         Arguments =>
+           (C_P'Address, A_P'Address, B_P'Address, Part_P'Address,
+            M_32'Address, N_32'Address, K_32'Address,
+            ARS_32'Address, ACS_32'Address, BRS_32'Address,
+            BCS_32'Address, CRS_32'Address, CCS_32'Address,
+            Flags'Address, Tiles_32'Address, Chunk_32'Address),
+         On        => Space.On,
+         Wait      => False);
+      if Split then
+         CUDA.Launch
+           (K_Reduce,
+            Blocks    => Blocks_For (M * N),
+            Threads   => Threads,
+            Arguments =>
+              (C_P'Address, Part_P'Address, M_32'Address, N_32'Address,
+               CRS_32'Address, CCS_32'Address, Count_32'Address,
+               Flags'Address),
+            On        => Space.On,
+            Wait      => False);
+      end if;
+   end Tensor_Matmul;
+
    procedure Matmul_Rows
      (Xout  : Device_Matrix;
       X     : Device_Matrix;
@@ -592,6 +694,15 @@ package body Llamada.GPU is
       Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
    begin
       CUDA.Attach;
+      if Space.How /= Exact then
+         --  Xout (t, i) := the sum over j of X (t, j) * M (i, j).
+         Tensor_Matmul
+           (C => Xout, A => X, B => M, M => Count, N => M.Rows,
+            K => M.Cols, A_RS => X.Cols, A_CS => 1, B_RS => 1,
+            B_CS => M.Cols, C_RS => Xout.Cols, C_CS => 1, From_C => False,
+            Space => Space);
+         return;
+      end if;
       CUDA.Launch
         (K_Rows,
          Blocks    => M.Rows,
@@ -619,6 +730,15 @@ package body Llamada.GPU is
       Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
    begin
       CUDA.Attach;
+      if Space.How /= Exact then
+         --  DX (t, j) := the sum over i of DY (t, i) * M (i, j).
+         Tensor_Matmul
+           (C => DX, A => DY, B => M, M => Count, N => M.Cols,
+            K => M.Rows, A_RS => DY.Cols, A_CS => 1, B_RS => M.Cols,
+            B_CS => 1, C_RS => DX.Cols, C_CS => 1, From_C => False,
+            Space => Space);
+         return;
+      end if;
       CUDA.Launch
         (K_Input,
          Blocks    => (M.Cols + Rows_Threads - 1) / Rows_Threads,
@@ -646,6 +766,15 @@ package body Llamada.GPU is
       Count_32 : aliased constant Interfaces.Unsigned_32 := U32 (Count);
    begin
       CUDA.Attach;
+      if Space.How /= Exact then
+         --  DW (i, j) += the sum over t of DY (t, i) * X (t, j).
+         Tensor_Matmul
+           (C => DW, A => DY, B => X, M => DW.Rows, N => DW.Cols,
+            K => Count, A_RS => 1, A_CS => DY.Cols, B_RS => X.Cols,
+            B_CS => 1, C_RS => DW.Cols, C_CS => 1, From_C => True,
+            Space => Space);
+         return;
+      end if;
       CUDA.Launch
         (K_Weights,
          Blocks    => (DW.Cols + Rows_Threads - 1) / Rows_Threads,
@@ -745,6 +874,9 @@ package body Llamada.GPU is
       DQ_32   : aliased constant Interfaces.Unsigned_32 := U32 (Q.Cols);
       DK_32   : aliased constant Interfaces.Unsigned_32 := U32 (K.Cols);
       HS_32   : aliased constant Interfaces.Unsigned_32 := U32 (Head_Size);
+      --  rope_rows reads only the sign of its sign argument: any negative
+      --  number turns the other way.  Integer_32'First is one because the
+      --  literal -1 needs Interfaces' "-", not visible here.
       Sign    : aliased constant Interfaces.Integer_32 :=
         (if Backward then Interfaces.Integer_32'First else 1);
    begin

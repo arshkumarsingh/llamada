@@ -1,3 +1,4 @@
+with Llamada.GPU;
 with Llamada.Model;
 
 --  Ways to look at a loaded checkpoint from the command line.
@@ -43,6 +44,15 @@ package Llamada.Diagnostics is
    --  one position), and a gradient added to another.  Raises CUDA.No_GPU
    --  without a GPU.
    procedure Dump_GPU_Backward (CP : Llamada.Model.Checkpoint);
+
+   --  Piece "tf32": the three matmuls on the tensor cores (GPU.TF32x3)
+   --  against the CPU's kernels, element by element, each within a bound
+   --  derived for it (beside Bound in the body), on the layers' shapes
+   --  from the weights and on built ragged and split ones: a line a case
+   --  (its elements, how many over, the worst error as a fraction of its
+   --  bound, and the relative L2 error), and the first three elements
+   --  over.  Raises CUDA.No_GPU without a GPU with TF32 tensor cores.
+   procedure Dump_TF32 (CP : Llamada.Model.Checkpoint);
 
    --  Piece "gpu": the GPU's exp against Math.Exp (this CPU's expf) on
    --  every float that is not a NaN, in tasks: each difference (at most
@@ -107,14 +117,17 @@ package Llamada.Diagnostics is
    --  (float32, in the checkpoint's order).  Loaded from Path, whose
    --  header is C.  On_GPU: with the forward pass, the loss and the
    --  backward pass on the GPU, the gradients kept there between
-   --  sequences (piece "gpu", which compares the bytes with the CPU's);
-   --  raises CUDA.No_GPU without one.
+   --  sequences, the matmuls computing as How (Exact: piece "gpu", which
+   --  compares the bytes with the CPU's; TF32x3: piece "tf32", against
+   --  model.py as "gradients"); raises CUDA.No_GPU without one, or with
+   --  How not Exact and no TF32 tensor cores.
    procedure Dump_Gradients
      (Path      : String;
       C         : Llamada.Model.Config;
       Sequences : String;
       Prefix    : String;
-      On_GPU    : Boolean := False);
+      On_GPU    : Boolean := False;
+      How       : Llamada.GPU.Precision := Llamada.GPU.Exact);
 
    --  Piece "optimizer", checked against torch.optim.AdamW and
    --  clip_grad_norm_ in float64 (tools/torch_ref.py) within per-element

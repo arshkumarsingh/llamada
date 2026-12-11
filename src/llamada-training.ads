@@ -26,6 +26,7 @@ package Llamada.Training is
    use E.S;
    use type E.Layer_Array_Ref;
    use type E.Vocab_Dim_Ref;
+   use type GPU.Precision;
 
    --  Tokens (T) goes in at position T.
    type Token_Sequence is array (Position range <>) of Vocab_Index;
@@ -146,6 +147,13 @@ package Llamada.Training is
       Device    : GPU.Workspace;
       Dev       : Device_Activations;
       On_Device : Boolean := False;
+      --  After a Loss on the GPU, its targets, the first Loss_Count of
+      --  Loss_Targets: Dev.E then holds their exponentials, which a
+      --  Backward with the same targets uses instead of computing them
+      --  again.  0 after a Forward or a Backward.
+      Loss_Count   : Natural := 0;
+      Loss_Targets : Token_Sequence (Position) :=
+        (others => Vocab_Index'First);
    end record;
 
    --  Room for a whole context (every position), zero-filled.
@@ -165,18 +173,24 @@ package Llamada.Training is
    --  The model on the GPU, with RoPE's cosines and sines (Math.Cos and
    --  Math.Sin of Math.Rope_Angle, computed on the CPU, as Rope takes
    --  them).  The classifier is the embedding when the model ties them.
+   --  How: how the matmuls of a Forward and a Backward with it compute
+   --  (GPU.Precision): Exact gives the CPU's bits, TF32 and TF32x3 don't.
    type Device_Weights is record
       Layers     : Device_Layer_Array;
       Embedding  : Vocab_Dim_Device;
       RMS_Final  : Dim_Device;
       Classifier : Vocab_Dim_Device;
       Rope       : Rope_Device;
+      How        : GPU.Precision;
    end record;
 
-   --  W, copied to the GPU (GPU.Open first).  It doesn't follow later
-   --  changes to W: Refresh after an optimizer step.
-   procedure Upload (W : E.Weights; D : out Device_Weights)
-     with Pre => W.Layers /= null and then GPU.Is_Open;
+   --  W, copied to the GPU (GPU.Open first), its matmuls to compute as
+   --  How.  It doesn't follow later changes to W: Refresh after an
+   --  optimizer step.
+   procedure Upload
+     (W : E.Weights; D : out Device_Weights; How : GPU.Precision)
+     with Pre => W.Layers /= null and then GPU.Is_Open
+                 and then (How = GPU.Exact or else GPU.Has_Tensor_Cores);
 
    --  Run Tokens through the model, Tokens (T) at position T, keeping every
    --  activation at positions Tokens'Range; later rows keep what they
@@ -212,7 +226,7 @@ package Llamada.Training is
    --  model.py.  After a Forward on the GPU, on the GPU (each position's
    --  log on the host), with the same bits.
    procedure Loss
-     (A       : Activations;
+     (A       : in out Activations;
       Targets : Token_Sequence;
       Losses  : out Position_Values;
       Mean    : out Real)
@@ -303,7 +317,7 @@ package Llamada.Training is
    --  left alone.  The same bits either way.
    procedure Backward
      (W       : E.Weights;
-      A       : Activations;
+      A       : in out Activations;
       Tokens  : Token_Sequence;
       Targets : Token_Sequence;
       G       : E.Weights;

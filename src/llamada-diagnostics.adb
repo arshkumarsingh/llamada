@@ -8,8 +8,8 @@ with Interfaces.C;
 with System.Machine_Code;
 with System.Multiprocessors;
 
+with Llamada.CUDA;
 with Llamada.Generation;
-with Llamada.GPU;
 with Llamada.Engine;
 with Llamada.Kernels;
 with Llamada.Math;
@@ -1606,7 +1606,9 @@ package body Llamada.Diagnostics is
          Att : constant Matrix_Access :=
            new Matrix (0 .. N - 1, 0 .. N_Heads * Seq - 1);
       begin
-         Att.all := (others => (others => 0.0));
+         for V of Att.all loop
+            V := 0.0;
+         end loop;
          if On_GPU then
             declare
                DXb  : Llamada.GPU.Device_Matrix;
@@ -1850,8 +1852,12 @@ package body Llamada.Diagnostics is
          DV   : constant Matrix_Access := Copy (Values);
       begin
          --  The weights, from the CPU's Attention (on both sides).
-         Att.all := (others => (others => 0.0));
-         DS.all := (others => (others => 0.0));
+         for V of Att.all loop
+            V := 0.0;
+         end loop;
+         for V of DS.all loop
+            V := 0.0;
+         end loop;
          for T in 0 .. N - 1 loop
             declare
                X : constant Vector_Access := new Vector (0 .. D - 1);
@@ -2326,6 +2332,368 @@ package body Llamada.Diagnostics is
       Cases ("cpu.", On_GPU => False);
    end Dump_GPU_Backward;
 
+   procedure Dump_TF32 (CP : Llamada.Model.Checkpoint) is
+      use Llamada.GPU;
+      C  : Config renames CP.Cfg;
+      W  : Weights renames CP.W;
+      D  : constant Positive := C.Dim;
+      V  : constant Positive := C.Vocab_Size;
+      LW : Layer_Weights renames
+        W.Layers (if C.N_Layers > 1 then 1 else 0);
+      Space : Workspace;
+      Cases : Natural := 0;
+
+      type Operation is (Forward, Input, Of_Weights);
+
+      --  |x|, but at least Floor: below it, rounding x to TF32 is
+      --  bounded by 2^-11 of Floor, and its lo part by 2^-22.
+      Floor : constant Real := 2.0 ** (-115);
+
+      function Token (T : Natural) return Natural is ((T * 7919 + 1) mod V);
+
+      --  N rows from the weights: embedding rows (Dim), W2's rows
+      --  (Hidden_Dim), embedding columns (Vocab_Size), as gpu_backward.
+      type Kind is (Of_Dim, Of_Hidden, Of_Vocab);
+
+      function Rows (K : Kind; N : Positive) return Matrix_Access is
+         Len : constant Positive :=
+           (case K is when Of_Dim => D, when Of_Hidden => C.Hidden_Dim,
+                      when Of_Vocab => V);
+         M   : constant Matrix_Access := new Matrix (0 .. N - 1, 0 .. Len - 1);
+      begin
+         for T in M'Range (1) loop
+            for J in M'Range (2) loop
+               M (T, J) :=
+                 (case K is
+                     when Of_Dim    => W.Token_Embedding (Token (T), J),
+                     when Of_Hidden => LW.W2 (T mod D, J),
+                     when Of_Vocab  => W.Token_Embedding (J, T mod D));
+            end loop;
+         end loop;
+         return M;
+      end Rows;
+
+      --  A Rows by Cols matrix of the embedding's floats, picked from
+      --  Offset on, for shapes no layer has.
+      function Built (Rows, Cols, Offset : Positive) return Matrix_Access is
+         M : constant Matrix_Access :=
+           new Matrix (0 .. Rows - 1, 0 .. Cols - 1);
+      begin
+         for I in M'Range (1) loop
+            for J in M'Range (2) loop
+               M (I, J) := W.Token_Embedding
+                 ((I * 131 + J * 7 + Offset) mod V,
+                  (I + 3 * J + Offset) mod D);
+            end loop;
+         end loop;
+         return M;
+      end Built;
+
+      function Copy (M : Matrix) return Matrix_Access is
+         R : constant Matrix_Access := new Matrix (M'Range (1), M'Range (2));
+      begin
+         R.all := M;
+         return R;
+      end Copy;
+
+      --  max (|x|, Floor), or |x| without the floor.
+      function Magnitudes (M : Matrix; Floored : Boolean := True)
+        return Matrix_Access
+      is
+         R : constant Matrix_Access := new Matrix (M'Range (1), M'Range (2));
+      begin
+         for I in M'Range (1) loop
+            for J in M'Range (2) loop
+               R (I, J) :=
+                 (if Floored then Real'Max (abs M (I, J), Floor)
+                  else abs M (I, J));
+            end loop;
+         end loop;
+         return R;
+      end Magnitudes;
+
+      function Row (M : Matrix; T : Natural) return Vector_Access is
+         R : constant Vector_Access := new Vector (M'Range (2));
+      begin
+         for J in M'Range (2) loop
+            R (J) := M (T, J);
+         end loop;
+         return R;
+      end Row;
+
+      function On_Device (M : Matrix) return Device_Matrix is
+         R : Device_Matrix;
+      begin
+         Upload (R, M'Address, M'Length (1), M'Length (2));
+         return R;
+      end On_Device;
+
+      --  Op on the GPU with How: Forward, Out (t) := WM X (t); Input,
+      --  Out (t) := WM' X (t); Of_Weights, Out := C0 + the sum over t of
+      --  X (t) Y (t)'.  Out's shape is Out_Rows by Out_Cols.
+      function On_GPU
+        (Op : Operation; How : Precision; WM, X, Y, C0 : Matrix;
+         Out_Rows, Out_Cols : Positive) return Matrix_Access
+      is
+         R   : constant Matrix_Access :=
+           new Matrix (0 .. Out_Rows - 1, 0 .. Out_Cols - 1);
+         Dev : Device_Matrix;
+      begin
+         Set_Precision (Space, How);
+         case Op is
+            when Forward =>
+               Allocate_Zero (Dev, Out_Rows, Out_Cols);
+               Matmul_Rows
+                 (Dev, On_Device (X), On_Device (WM), X'Length (1), Space);
+            when Input =>
+               Allocate_Zero (Dev, Out_Rows, Out_Cols);
+               Matmul_Backward_Input_Rows
+                 (Dev, On_Device (X), On_Device (WM), X'Length (1), Space);
+            when Of_Weights =>
+               Dev := On_Device (C0);
+               Matmul_Backward_Weights_Rows
+                 (Dev, On_Device (X), On_Device (Y), X'Length (1), Space);
+         end case;
+         Download (R.all'Address, Dev, Space);
+         return R;
+      end On_GPU;
+
+      --  The same on the CPU, with Llamada.Kernels.
+      function On_CPU
+        (Op : Operation; WM, X, Y, C0 : Matrix;
+         Out_Rows, Out_Cols : Positive) return Matrix_Access
+      is
+         R   : constant Matrix_Access :=
+           new Matrix (0 .. Out_Rows - 1, 0 .. Out_Cols - 1);
+         Res : constant Vector_Access := new Vector (0 .. Out_Cols - 1);
+      begin
+         if Op = Of_Weights then
+            R.all := C0;
+            for T in X'Range (1) loop
+               Matmul_Backward_Weights
+                 (R.all, Row (X, T).all, Row (Y, T).all);
+            end loop;
+            return R;
+         end if;
+         for T in X'Range (1) loop
+            if Op = Forward then
+               Llamada.Kernels.Matmul (Res.all, Row (X, T).all, WM);
+            else
+               Matmul_Backward_Input (Res.all, Row (X, T).all, WM);
+            end if;
+            for J in Res'Range loop
+               R (T, J) := Res (J);
+            end loop;
+         end loop;
+         return R;
+      end On_CPU;
+
+      --  The bound on |GPU - CPU| for one element: Terms products summed
+      --  (in chunks of Split_Terms past that), Sum an upper bound on
+      --  |C0| + the sum of max (|a|, Floor) * max (|b|, Floor) over the
+      --  terms.
+      --    Splitting: lo is within 2^-11 of x - hi, itself within 2^-11 of
+      --  x (cvt.rna), so hi * lo + lo * hi + hi * hi loses at most
+      --  3 * 2^-22 + 2^-31 of a product.
+      --    Each 8 terms: three mmas from zero.  Within one, the terms are
+      --  aligned to the largest and cut below 2^-24 of it, then the sum is
+      --  cut to float (a probe on this GPU found both, toward zero; NVIDIA
+      --  doesn't document it): at most 11 * 2^-24 of the mma's terms' and
+      --  C's sizes, 14 * 2^-24 done as two passes of 4 terms.  Taken as
+      --  2^-20 an mma, C never bigger than the 8 terms: at most 4 * 2^-20
+      --  of the 8 terms' sizes.
+      --    The running sum: C0, then each 8 added in float to nearest,
+      --  gamma (blocks + 1) of float of the sizes (2^-8 more for products
+      --  rounded up); a split sum's chunks are added in double and rounded
+      --  once, 2^-23 more.
+      --    Products below float's range, flushed: 2^-126 each.  And the
+      --  CPU's own error: gamma (Terms + 1) of float, its sums of floats in
+      --  order (Matmul, Matmul_Backward_Weights), or 2^-24 for
+      --  Matmul_Backward_Input's sum in double rounded once.
+      function Bound
+        (Op : Operation; Terms : Positive; Sum : Long_Float)
+        return Long_Float
+      is
+         U      : constant Long_Float := 2.0 ** (-24);
+
+         function Gamma (N : Positive) return Long_Float is
+           (Long_Float (N) * U / (1.0 - Long_Float (N) * U));
+
+         T      : constant Long_Float := Sum * (1.0 + 2.0 * Gamma (Terms + 1));
+         Blocks : constant Positive :=
+           (Positive'Min (Terms, Split_Terms) + 7) / 8;
+         Inputs : constant Long_Float := 3.0 * 2.0 ** (-22) + 2.0 ** (-31);
+         Adding : constant Long_Float :=
+           4.0 * 2.0 ** (-20)
+           + Gamma (Blocks + 1) * (1.0 + 2.0 ** (-8))
+           + (if Terms > Split_Terms then 2.0 ** (-23) + 2.0 ** (-40)
+              else 0.0);
+         Flush  : constant Long_Float :=
+           Long_Float (3 * (Terms + 8) + 2) * 2.0 ** (-126);
+         CPU    : constant Long_Float :=
+           (if Op = Input then 2.0 ** (-24) + 2.0 ** (-40)
+            else Gamma (Terms + 1));
+      begin
+         return (Inputs + Adding + CPU) * T + Flush
+           + Long_Float (Terms + 2) * 2.0 ** (-149);
+      end Bound;
+
+      --  One case: the CPU's result, the sizes (the exact GPU kernels on
+      --  the factors' magnitudes, sums of positive terms, within gamma of
+      --  exact), then TF32x3 against the CPU's, element by element.
+      procedure Run_Case
+        (Label : String; Op : Operation; WM, X, Y, C0 : Matrix;
+         Out_Rows, Out_Cols, Terms : Positive)
+      is
+         Want  : constant Matrix_Access :=
+           On_CPU (Op, WM, X, Y, C0, Out_Rows, Out_Cols);
+         Sizes : constant Matrix_Access :=
+           On_GPU (Op, Exact, Magnitudes (WM).all, Magnitudes (X).all,
+                   Magnitudes (Y).all, Magnitudes (C0, Floored => False).all,
+                   Out_Rows, Out_Cols);
+      begin
+         Cases := Cases + 1;
+         for How in TF32x3 .. TF32x3 loop
+            declare
+               Got   : constant Matrix_Access :=
+                 On_GPU (Op, How, WM, X, Y, C0, Out_Rows, Out_Cols);
+               Over  : Natural := 0;
+               Worst : Long_Float := 0.0;
+               Err2, Ref2 : Long_Float := 0.0;
+            begin
+               for I in Want'Range (1) loop
+                  for J in Want'Range (2) loop
+                     declare
+                        E : constant Long_Float :=
+                          abs (Long_Float (Got (I, J))
+                               - Long_Float (Want (I, J)));
+                        B : constant Long_Float :=
+                          Bound (Op, Terms, Long_Float (Sizes (I, J)));
+                     begin
+                        Err2 := Err2 + E * E;
+                        Ref2 := Ref2 + Long_Float (Want (I, J)) ** 2;
+                        Worst := Long_Float'Max (Worst, E / B);
+                        if not (E <= B) then
+                           Over := Over + 1;
+                           if Over <= 3 then
+                              Put_Line
+                                ("over " & Label & " " & How'Image & " ("
+                                 & Img (I) & ", " & Img (J) & ") gpu "
+                                 & Hex (Bits (Got (I, J))) & " cpu "
+                                 & Hex (Bits (Want (I, J))) & " bound"
+                                 & B'Image);
+                           end if;
+                        end if;
+                     end;
+                  end loop;
+               end loop;
+               Put_Line
+                 ("tf32 " & Label & " " & How'Image & " terms "
+                  & Img (Terms) & " elements"
+                  & Natural'Image (Want'Length (1) * Want'Length (2))
+                  & " over" & Over'Image & " worst" & Worst'Image
+                  & " rel_l2"
+                  & Long_Float'Image
+                      (Llamada.Math.Long_Sqrt (Err2)
+                       / Long_Float'Max
+                           (Llamada.Math.Long_Sqrt (Ref2), 1.0e-300)));
+            end;
+         end loop;
+      end Run_Case;
+
+      None : constant Matrix_Access := new Matrix (0 .. 0, 0 .. 0);
+
+      procedure Forward_Case (Label : String; X, WM : Matrix) is
+      begin
+         Run_Case (Label, Forward, WM, X, None.all, None.all,
+                   X'Length (1), WM'Length (1), WM'Length (2));
+      end Forward_Case;
+
+      procedure Input_Case (Label : String; DY, WM : Matrix) is
+      begin
+         Run_Case (Label, Input, WM, DY, None.all, None.all,
+                   DY'Length (1), WM'Length (2), WM'Length (1));
+      end Input_Case;
+
+      procedure Weights_Case (Label : String; DW, DY, X : Matrix) is
+      begin
+         Run_Case (Label, Of_Weights, None.all, DY, X, DW,
+                   DW'Length (1), DW'Length (2), DY'Length (1));
+      end Weights_Case;
+
+      --  The loss's gradient for 37 positions: logits of embedding rows
+      --  (the classifier times each), the target the next token: p minus
+      --  one-hot, rows summing to zero, the classifier's input gradient
+      --  cancelling as in training.
+      function Loss_Gradient return Matrix_Access is
+         X      : constant Matrix_Access := Rows (Of_Dim, 37);
+         G      : constant Matrix_Access := new Matrix (0 .. 36, 0 .. V - 1);
+         Logits : constant Vector_Access := new Vector (0 .. V - 1);
+         DL     : constant Vector_Access := new Vector (0 .. V - 1);
+      begin
+         for T in 0 .. 36 loop
+            Llamada.Kernels.Matmul
+              (Logits.all, Row (X.all, T).all, W.Classifier.all);
+            Cross_Entropy_Backward (DL.all, Logits.all, Token (T + 1), 37);
+            for J in DL'Range loop
+               G (T, J) := DL (J);
+            end loop;
+         end loop;
+         return G;
+      end Loss_Gradient;
+
+      Dim_37    : constant Matrix_Access := Rows (Of_Dim, 37);
+      Dim_256   : constant Matrix_Access := Rows (Of_Dim, 256);
+      Hidden_37 : constant Matrix_Access := Rows (Of_Hidden, 37);
+      Vocab_37  : constant Matrix_Access := Rows (Of_Vocab, 37);
+   begin
+      Llamada.GPU.Open;
+      if not Has_Tensor_Cores then
+         raise Llamada.CUDA.No_GPU with
+           "no TF32 tensor cores (compute capability below 8.0)";
+      end if;
+      Create (Space);
+
+      --  The layers' shapes, from the weights, 37 positions and 256.
+      Forward_Case ("forward.wq", Dim_37.all, LW.Wq.all);
+      Forward_Case ("forward.wq.256", Dim_256.all, LW.Wq.all);
+      Forward_Case ("forward.w1", Dim_37.all, LW.W1.all);
+      Forward_Case ("forward.w2", Hidden_37.all, LW.W2.all);
+      Forward_Case ("forward.classifier", Dim_37.all, W.Classifier.all);
+      Input_Case ("input.wq", Dim_37.all, LW.Wq.all);
+      Input_Case ("input.w2", Dim_37.all, LW.W2.all);
+      Input_Case ("input.w1", Hidden_37.all, LW.W1.all);
+      Input_Case ("input.classifier", Vocab_37.all, W.Classifier.all);
+      Input_Case ("input.classifier.loss", Loss_Gradient.all,
+                  W.Classifier.all);
+      Weights_Case ("weights.wq", Copy (LW.Wq.all).all, Dim_37.all,
+                    Dim_37.all);
+      Weights_Case ("weights.wq.256", Copy (LW.Wq.all).all, Dim_256.all,
+                    Dim_256.all);
+      Weights_Case ("weights.w1", Copy (LW.W1.all).all, Hidden_37.all,
+                    Dim_37.all);
+      Weights_Case ("weights.classifier", Copy (W.Classifier.all).all,
+                    Vocab_37.all, Dim_37.all);
+
+      --  Shapes no layer has: ragged in rows, columns and terms (tiles
+      --  of 64 rows, 32 columns, 32 terms), with short sums, where one
+      --  term left out is well over the bound; and sums split in chunks
+      --  of Split_Terms, the last ragged.
+      Forward_Case ("forward.ragged", Built (70, 41, 1).all,
+                    Built (45, 41, 2).all);
+      Input_Case ("input.ragged", Built (70, 41, 3).all,
+                  Built (41, 45, 4).all);
+      Weights_Case ("weights.ragged", Built (45, 41, 5).all,
+                    Built (41, 45, 6).all, Built (41, 41, 7).all);
+      Forward_Case ("forward.split", Built (3, 1500, 8).all,
+                    Built (7, 1500, 9).all);
+      Input_Case ("input.split", Built (5, 2100, 10).all,
+                  Built (2100, 45, 11).all);
+      Weights_Case ("weights.split", Built (9, 13, 12).all,
+                    Built (1100, 9, 13).all, Built (1100, 13, 14).all);
+      Put_Line ("tf32 cases" & Cases'Image);
+   end Dump_TF32;
+
    procedure Dump_Forward (Path : String; C : Config) is
       package Shape is new Llamada.Shapes (C);
       package Engine is new Llamada.Engine (Shape);
@@ -2499,7 +2867,7 @@ package body Llamada.Diagnostics is
       Train.Allocate (A);
       if On_GPU then
          Llamada.GPU.Open;
-         Train.Upload (W, Device);
+         Train.Upload (W, Device, Llamada.GPU.Exact);
          On := Device'Access;
       end if;
       Run (1, C.Seq_Len, 7919);
@@ -2725,8 +3093,10 @@ package body Llamada.Diagnostics is
       C         : Config;
       Sequences : String;
       Prefix    : String;
-      On_GPU    : Boolean := False)
+      On_GPU    : Boolean := False;
+      How       : Llamada.GPU.Precision := Llamada.GPU.Exact)
    is
+      use type Llamada.GPU.Precision;
       package Shape is new Llamada.Shapes (C);
       package Engine is new Llamada.Engine (Shape);
       package Train is new Llamada.Training (Engine);
@@ -2786,7 +3156,13 @@ package body Llamada.Diagnostics is
       Train.Allocate_Gradients (W, G);
       if On_GPU then
          Llamada.GPU.Open;
-         Train.Upload (W, Device);
+         if How /= Llamada.GPU.Exact
+           and then not Llamada.GPU.Has_Tensor_Cores
+         then
+            raise Llamada.CUDA.No_GPU with
+              "no TF32 tensor cores (compute capability below 8.0)";
+         end if;
+         Train.Upload (W, Device, How);
          Train.Allocate (W, DG);
          On := Device'Access;
       end if;

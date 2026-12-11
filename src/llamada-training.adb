@@ -367,12 +367,15 @@ package body Llamada.Training is
       GPU.Upload (D, From, Rows, Cols);
    end Upload;
 
-   procedure Upload (W : E.Weights; D : out Device_Weights) is
+   procedure Upload
+     (W : E.Weights; D : out Device_Weights; How : GPU.Precision)
+   is
       --  RoPE's cosines and sines, a row a position: for each pair of a
       --  head, what Rope computes for it (Math.Cos and Math.Sin of
       --  Math.Rope_Angle), on the CPU.
       Table : constant Rope_Table_Ref := new Rope_Table;
    begin
+      D.How := How;
       for L in Layer_Index loop
          declare
             LW : E.Layer_Weights renames W.Layers (L);
@@ -591,6 +594,7 @@ package body Llamada.Training is
       AD     : Device_Activations renames A.Dev;
       Tokens_Ids : constant Id_Array := Ids (Tokens);
    begin
+      GPU.Set_Precision (Space, D.How);
       GPU.Upload_Tokens (Tokens_Ids'Address, Count, Space);
       Embed_Rows (AD.Layers (Layer_Index'First).X, D.Embedding, Count, Space);
 
@@ -636,6 +640,7 @@ package body Llamada.Training is
       if On = null then
          Forward_On_CPU (W, A, Tokens);
          A.On_Device := False;
+         A.Loss_Count := 0;
       else
          if not GPU.Is_Created (A.Device) then
             GPU.Create (A.Device);
@@ -647,6 +652,7 @@ package body Llamada.Training is
          end if;
          Forward_On_Device (A, Tokens, On.all);
          A.On_Device := True;
+         A.Loss_Count := 0;
       end if;
    end Forward;
 
@@ -681,7 +687,7 @@ package body Llamada.Training is
    end Download;
 
    procedure Loss
-     (A       : Activations;
+     (A       : in out Activations;
       Targets : Token_Sequence;
       Losses  : out Position_Values;
       Mean    : out Real)
@@ -698,6 +704,8 @@ package body Llamada.Training is
             GPU.Upload_Targets (Wanted'Address, Count, A.Device);
             Cross_Entropy_Rows (A.Dev.E, A.Dev.Logits, Count, A.Device);
             GPU.Loss_Values (Sums'Address, Shifted'Address, Count, A.Device);
+            A.Loss_Targets (Targets'Range) := Targets;
+            A.Loss_Count := Count;
             --  Cross_Entropy's last lines, on the GPU's sum.
             for T in Targets'Range loop
                Losses (T) :=
@@ -1120,7 +1128,7 @@ package body Llamada.Training is
    --  gradient over them), the rotated keys' gradients in place in DKeys
    --  (the CPU's go through DK).
    procedure Backward_On_Device
-     (A       : Activations;
+     (A       : in out Activations;
       Targets : Token_Sequence;
       B       : in out Backward_State;
       N       : Positive;
@@ -1133,9 +1141,16 @@ package body Llamada.Training is
       BD     : Device_Backward_State renames B.Dev;
       Wanted : constant Id_Array := Ids (Targets);
    begin
-      --  The loss, the classifier and the final rmsnorm.
-      GPU.Upload_Targets (Wanted'Address, Count, Space);
-      Cross_Entropy_Rows (AD.E, AD.Logits, Count, Space);
+      GPU.Set_Precision (Space, D.How);
+      --  The loss, the classifier and the final rmsnorm: the exponentials
+      --  as Loss left them, for the same targets, or computed again.
+      if A.Loss_Count /= Count
+        or else A.Loss_Targets (Targets'Range) /= Targets
+      then
+         GPU.Upload_Targets (Wanted'Address, Count, Space);
+         Cross_Entropy_Rows (AD.E, AD.Logits, Count, Space);
+      end if;
+      A.Loss_Count := 0;   --  E becomes the logits' gradient
       Cross_Entropy_Backward_Rows (AD.E, Count, N, Space);
       Backward_Weights_Rows (DG.Classifier, AD.E, AD.X_Norm, Count, Space);
       Backward_Input_Rows (BD.D1, AD.E, D.Classifier, Count, Space);
@@ -1194,7 +1209,7 @@ package body Llamada.Training is
 
    procedure Backward
      (W       : E.Weights;
-      A       : Activations;
+      A       : in out Activations;
       Tokens  : Token_Sequence;
       Targets : Token_Sequence;
       G       : E.Weights;

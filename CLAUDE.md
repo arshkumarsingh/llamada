@@ -25,7 +25,14 @@ it, then stop for the user's review before starting the next.
   what the scoping missed. The development build is slow (`forward`,
   `generate` and `text` run hundreds of positions with every check on);
   for mutation runs, iterate with `--release` and `-Piece <name>`, then
-  do the final check in development. Wall-clock time on this laptop has varied about 4x for the
+  do the final check in development. `check.ps1` runs several pieces
+  four at a time (`-Jobs`), each a child with its own `TEMP`: a piece
+  keeps its scratch files under `$scratchDir` and its `out\` files under
+  names no other piece writes (a file two pieces share, as
+  `rope_coefficients.txt` was, breaks when they run together). In a
+  development build, validity checks (`-gnatVa`) are nine-tenths of a CPU
+  training window's three minutes; the pieces that train on the CPU set
+  the run's length. Wall-clock time on this laptop has varied about 4x for the
   same compiled code (cause unknown): confirm which build is in `bin/` by
   contents, not by how long it takes (a development `llamada_dump.exe`
   contains "failed precondition" strings, a release one none), and don't
@@ -169,7 +176,19 @@ it, then stop for the user's review before starting the next.
   types derived from it, which would inherit every GPU operation with
   matrices of one type. The GPU goes through `nvcuda.dll`,
   loaded at run time (`Llamada.CUDA`): no program may need it to start,
-  and the `gpu` piece skips without it (the user's choice).
+  and the `gpu` piece skips without it (the user's choice). The matmuls
+  also run on the tensor cores in 3xTF32 (`GPU.TF32x3`, set per
+  `Workspace` from `Device_Weights`): `llamada_train`'s default with
+  `--device=cuda` (the user's choice), so every bit-for-bit GPU run in
+  `check.ps1` passes `-matmul exact`. Piece `tf32` holds each element
+  within a bound derived beside `Dump_TF32`'s `Bound`, against the CPU's
+  kernels, and whole passes to the CPU path's own tolerances of float64
+  (`$gradTol`, `$trainTol`), not looser ones (the user's choice). The
+  tensor cores cut each `mma`'s sum toward zero (a probe found it; NVIDIA
+  doesn't say), so the running sum stays in float registers, each 8
+  terms' three `mma`s starting from zero and added to nearest; a sum of
+  more than `GPU.Split_Terms` terms is split into chunks added in double.
+  Plain TF32 missed those tolerances by up to 290 times and is not kept.
 - TinyStories lives in `C:\llamada-data` (outside OneDrive; only the
   shards in use unpacked, `data00.json` being train.py's validation
   split). `tools/tinystories_ref.py` lifts what needs Python's own

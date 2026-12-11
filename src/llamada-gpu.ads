@@ -58,6 +58,32 @@ package Llamada.GPU is
    procedure Create (Space : out Workspace)
      with Pre => Is_Open, Post => Is_Created (Space);
 
+   --  How the matmuls below compute.  Exact: each sum in the CPU's order
+   --  and rounding.  TF32x3 ("3xTF32"), on the tensor cores: each float
+   --  split into two TF32s (10 bits after the point, float's 23), hi and
+   --  what hi leaves out, three of their four products added, 8 terms at
+   --  a time, each 8 added in float to the running sum: about float's
+   --  accuracy, not its bits.  Piece "tf32" holds every element within a
+   --  bound derived for it, and whole passes within the CPU's tolerances
+   --  of float64.  (Plain TF32, hi alone, as train.py's torch computes
+   --  with allow_tf32, came to 2.9e-2 in the logits and 2.3e-3 in the mean
+   --  loss, where those tolerances are 1e-4 and 1e-5: not kept.)
+   type Precision is (Exact, TF32x3);
+
+   --  The chunk of a split sum on the tensor cores, in terms (a multiple
+   --  of their 32): its sum's error grows with it, and the chunks' sums
+   --  are added in double.
+   Split_Terms : constant := 512;
+
+   --  TF32x3 needs compute capability 8.0 or more.
+   function Has_Tensor_Cores return Boolean
+     with Pre => Is_Open;
+
+   --  The matmuls on Space use How; Exact until set.
+   procedure Set_Precision (Space : Workspace; How : Precision)
+     with Pre => Is_Open and then Is_Created (Space)
+                 and then (How = Exact or else Has_Tensor_Cores);
+
    --  Into := Into + From, element by element; the same shape.
    procedure Add (Into, From : Device_Matrix; Space : Workspace)
      with Pre => Is_Open and then Is_Created (Space)
@@ -96,7 +122,11 @@ package Llamada.GPU is
    --  DW (i, j) += DY's element i times X's element j for each row t in
    --  order, as Kernels.Matmul_Backward_Weights adds them, a block a row
    --  of DW and 64 columns.  Embedding_Backward: for t = 0, 1, ... in
-   --  order, row Tokens (t) of DE += DX's row t, Space's tokens.
+   --  order, row Tokens (t) of DE += DX's row t, Space's tokens.  With
+   --  Space's precision TF32x3, the three matmuls run on the tensor cores
+   --  instead (Llamada.GPU.TF32_PTX): the same sums, but added in blocks
+   --  of 8 terms, and a sum of more than Split_Terms terms in chunks of
+   --  Split_Terms, whose sums are added in double.
    procedure Matmul_Rows
      (Xout  : Device_Matrix;
       X     : Device_Matrix;
@@ -347,6 +377,8 @@ private
 
    type Workspace_Record is record
       On      : CUDA.Stream;
+      How     : Precision := Exact;
+      Partial : CUDA.Buffer;   --  split sums' chunks (TF32_PTX)
       A       : CUDA.Buffer;   --  Exp_All's scratch, grown to fit
       --  The window's tokens and targets, and per position of the loss,
       --  the largest logit, the sum and the shifted target logit.

@@ -6,6 +6,7 @@ with Ada.Text_IO;
 
 with Llamada.CUDA;
 with Llamada.Diagnostics;
+with Llamada.GPU;
 with Llamada.Model;
 with Llamada.Tokenizer;
 
@@ -20,8 +21,10 @@ procedure Llamada_Dump is
    --  One literal per piece; 'Value parses the subcommand (any case).
    type Command is
      (Info, Weights, Math, Kernels, GPU, GPU_Backward, GPU_Exp, GPU_Step,
+      TF32,
       Forward, Sequence, GPU_Sequence,
-      Loss, Backward, Gradients, GPU_Gradients, Optimizer, Generate, Sample,
+      Loss, Backward, Gradients, GPU_Gradients, TF32x3_Gradients, Optimizer,
+      Generate, Sample,
       Decode, Encode);
 
    --  The exit status of "gpu" where there is no GPU, which
@@ -34,6 +37,7 @@ procedure Llamada_Dump is
         (Standard_Error,
          "usage: llamada_dump"
          & " <info|weights|math|kernels|gpu|gpu_backward|gpu_exp|gpu_step"
+         & "|tf32"
          & "|forward"
          & "|sequence"
          & "|gpu_sequence"
@@ -43,7 +47,8 @@ procedure Llamada_Dump is
          & ASCII.LF
          & "       llamada_dump loss <checkpoint.bin> <sequences.txt>"
          & ASCII.LF
-         & "       llamada_dump <gradients|gpu_gradients> <checkpoint.bin>"
+         & "       llamada_dump <gradients|gpu_gradients|tf32x3_gradients>"
+         & " <checkpoint.bin>"
          & " <sequences.txt> <output prefix>"
          & ASCII.LF
          & "       llamada_dump optimizer <checkpoint.bin> <sequences.txt>"
@@ -87,6 +92,7 @@ begin
       when GPU_Backward => Llamada.Diagnostics.Dump_GPU_Backward (CP);
       when GPU_Exp  => Llamada.Diagnostics.Dump_GPU_Exp;
       when GPU_Step => Llamada.Diagnostics.Dump_GPU_Step (CP);
+      when TF32     => Llamada.Diagnostics.Dump_TF32 (CP);
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);
@@ -102,11 +108,14 @@ begin
          else
             Usage;
          end if;
-      when Gradients | GPU_Gradients =>
+      when Gradients | GPU_Gradients | TF32x3_Gradients =>
          if Argument_Count = 4 then
             Llamada.Diagnostics.Dump_Gradients
               (Argument (2), CP.Cfg, Argument (3), Argument (4),
-               On_GPU => Which = GPU_Gradients);
+               On_GPU => Which /= Gradients,
+               How    =>
+                 (if Which = TF32x3_Gradients then Llamada.GPU.TF32x3
+                  else Llamada.GPU.Exact));
          else
             Usage;
          end if;

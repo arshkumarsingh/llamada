@@ -80,10 +80,15 @@ what the CPU's computes in the same order with the same roundings, down
 to an `exp` that is this CPU's `expf` on every float. So `Training`'s
 forward pass on the GPU gives `run.c`'s bits, and `llamada_train eval
 --device=cuda` and `train --device=cuda` print and write the CPU's bytes
-(the `gpu` check); one iteration of `train.py`'s 512 windows took 71
-seconds instead of 607 (each run once). Next: tensor cores for the
-matmuls, by their operation counts most of the GPU's time now, then
-saving checkpoints, evaluating during a run, and the long runs.
+(the `gpu` check, with `-matmul exact`). By default, though, the
+matmuls run on the tensor cores in 3xTF32: each float split into two
+TF32s, three of their products added 8 terms at a time, each 8 added
+to the running sum in float, to nearest. That is about float's accuracy
+but not its bits: every element within a bound derived for it, and
+whole passes within the CPU's own tolerances of float64 (the `tf32`
+check). One iteration of `train.py`'s 512 windows then took 6.6 seconds,
+against 66 with the exact kernels and 607 on the CPU (each run once).
+Next: saving checkpoints, evaluating during a run, and the long runs.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -114,17 +119,30 @@ OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
 OK   gpu      49479 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU); 17129 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
+OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 582 training values within their bounds (worst at 0.80), one task the same bits as three
 ```
 
-The release build runs this in about half an hour, nearly all of it
-`prove` (six and a half minutes before the backward kernels, whose unbounded
-float checks every prover has to fail before they count as justified);
-the development build (`-Og`, every check on) takes longer still, since
-`encode`, `generate` and `text` run thousands of encodings and thousands
-of positions with every check on. On this laptop
-the development build's `forward` dump has taken anywhere from about
-16 s to 60 s, from the same compiled objects; the cause isn't known, so
-single timings mean little.
+The pieces run four at a time (`-Jobs`, 1 for one after another), each
+a `check.ps1 -Piece` of its own with a scratch folder of its own, the
+longest first; each piece's lines print as it ends, then each piece's
+time. `-Piece` also takes a list (`-Piece gpu,tf32`). The release build
+runs everything in about half an hour, nearly all of it `prove` (six and
+a half minutes before the backward kernels, whose unbounded float checks
+every prover has to fail before they count as justified); the
+development build (`-Og`, every check on) takes longer, mostly in the
+pieces that train on the CPU (`training`, and `gpu`'s references): there
+a window takes about three minutes, against 17 s at `-O2` without
+validity checks. Nine-tenths of that is `-gnatVa`'s validity checks:
+without the checks on operators' operands (`-gnatVO`) a window took 98
+s, without those on copies as well 44 s, while any one other kind alone
+changed little (one window each, 10 December). One after another, the
+development build's pieces' times added up to about 100 minutes, `prove`
+included; four at a time they took 36 (11 December), `prove` the
+longest and every other piece done before it: `training` 23 minutes,
+`gpu` 17 (its CPU references now start at once, in the background),
+`text` 7 (its cases now eight at a time). On this laptop the development build's `forward` dump
+has taken anywhere from about 16 s to 60 s, from the same compiled
+objects; the cause isn't known, so single timings mean little.
 
 ```text
 > bin\llamada_dump info models\stories15M.bin
@@ -208,8 +226,13 @@ loaded in   24 ms
      and their backward kernels, each the CPU's bits, through one `exp`
      that is this CPU's `expf` on every float; the forward pass `run.c`'s
      bits, and `train --device=cuda` the CPU run's bytes (both builds)
-   - [ ] Training runs on TinyStories on the GPU (tensor cores,
-     checkpoints saved, evaluation during the run)
+   - [x] The GPU, fifth piece: the matmuls on the tensor cores (3xTF32,
+     `mma.sync` in PTX), `llamada_train`'s default: every element within
+     a bound derived for it, whole passes within the CPU's tolerances of
+     float64, an iteration ten times faster; `-matmul exact` keeps the
+     CPU's bytes (both builds)
+   - [ ] Training runs on TinyStories on the GPU (checkpoints saved,
+     evaluation during the run)
 
 ## How it is checked
 
@@ -479,7 +502,38 @@ loaded in   24 ms
   on 4 windows of the `validation` piece's stories.
   Without an NVIDIA GPU or driver the piece is skipped, saying why (the
   user's choice); hiding every device (`CUDA_VISIBLE_DEVICES=-1`) shows it
-  does.
+  does. Its GPU runs are `-matmul exact`: the default, the tensor cores,
+  gives other bits.
+- **The tensor cores, against the CPU and float64.** The `tf32` piece
+  checks the matmuls in 3xTF32 (`Llamada.GPU.TF32x3`, one kernel for the
+  forward matmul and both backward ones). `llamada_dump tf32` runs each
+  of the three on the layers' shapes from the weights (Wq with 37
+  positions and 256, W1, W2, the classifier; the classifier's input
+  gradient also on a real loss gradient, p minus one-hot, whose 32,000
+  terms cancel; the weights' gradient from the weight itself as a
+  non-zero start) and on built shapes real ones don't reach: ragged in
+  rows, columns and terms (tiles of 64, 32 and 32) with sums of 41 terms,
+  and sums split into chunks of 512, the last one ragged. Every element
+  must be within a bound derived for it from the CPU kernel's result: the
+  split costs at most 3 * 2^-22 + 2^-31 of each product; each 8 terms'
+  three `mma`s at most 4 * 2^-20 of their sizes (the tensor core aligns
+  the terms to the largest and cuts below 2^-24 of it, then cuts the sum
+  to float, toward zero, as a probe on this GPU found; NVIDIA doesn't say
+  so); the running sum in float, gamma of its blocks; a split sum's
+  double addition 2^-23; products below float's range 2^-126 each; and
+  the CPU's own error; all times the sum of the factors' magnitudes
+  (floored at 2^-115), which the exact kernel computes. Leaving out one
+  term of a sum, 8 of every 32, the split's second parts, a split's last
+  chunk or the weights' gradient's start, or misreading the fragments'
+  rows or the chunk's end, each takes elements over (mutations). Then
+  whole passes on the GPU against `model.py` in float64, held to the CPU
+  path's own tolerances (the user's choice): the `gradients` dump in
+  3xTF32 (`tf32x3_gradients`, every tensor within 1e-4 relative L2,
+  logits within 1e-4, mean losses within 1e-5), and two iterations of
+  `llamada_train train --device=cuda`, the default, within the
+  `training` piece's bounds, one task giving the same bits as three. It
+  needs a GPU with TF32 tensor cores (compute capability 8.0), torch and
+  the shard; without such a GPU it is skipped.
 - **At compile time.** The `shapes` piece compiles copies of the engine's
   real source: `Forward` in `src/llamada-engine.adb`, and the generation
   loop that calls it. Unchanged, they must compile cleanly with the
@@ -903,9 +957,14 @@ result):
 | CPU | 607 s | 7.7 s | 26.8 s |
 | GPU, the matmuls only | 100 s | 1.7 s | 3.9 s |
 | GPU, the whole step | 71 s | 0.13 s | 0.73 s |
+| GPU, the whole step, matmuls on the tensor cores (3xTF32) | 9.5 s | 0.028 s | 0.054 s |
 
-Both wrote the same bytes: every gradient, parameter and moment file,
-and all 514 lines of output, each window's loss among them. (At
+The first three wrote the same bytes: every gradient, parameter and
+moment file, and all 514 lines of output, each window's loss among them.
+The tensor cores' run (10 December) printed the same log line, its 512
+window losses within 6e-7 of the CPU's (the median 1.2e-7), and its
+gradient within 4.8e-6 of the CPU's in relative L2 (the CPU's is within
+2.7e-6 of float64's, the `gradients` check). (At
 iteration 0 the learning rate is 0, so this covers the gradient, its
 norm and the moments; the step itself, and the device's weights
 refreshed after it, are the `gpu` piece's second iteration.) Every
@@ -930,6 +989,20 @@ sum), and training runs the forward part twice (`Loss`, then again in
 `Backward`), so about 9 ms of a window. By their operation counts the
 matmuls are most of the rest: their kernels are simple, one thread an
 output, nothing shared between threads.
+
+With the matmuls on the tensor cores (`-matmul tf32x3`, the default; 10
+December, without `-dump`) the iteration took 6.6 s, and the same build
+with `-matmul exact`, in the same session, 65.9 s: ten times faster,
+each run once. Alone, in rotated rounds (the median of 15, 256
+positions, one task), the classifier's matmul took 0.65 ms instead of
+17.3, its input gradient 0.80 ms instead of 62.4, and its weights'
+gradient 0.80 ms instead of 2.8; the layers' matmuls about 0.03 to
+0.06 ms each, from 0.04 to 1.5. The device's memory peaked at 7,047 MiB
+(each task's scratch now also holds a split sum's chunks, 19 MB for the
+classifier's input gradient). The matmuls are now a few milliseconds of
+a window, and the rest of the step most of it: the loss's 4.7 ms, now
+computed once a window (`Backward` reuses `Loss`'s exponentials), and
+attention, the norms and the other kernels, not yet timed one by one.
 
 ## Setup (Windows)
 
@@ -1093,8 +1166,9 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
 | `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss, in tasks |
 | `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory, streams, copies and launches on them |
-| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, and the window's tokens); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting |
+| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, the window's tokens, and its matmuls' `Precision`: exact, or 3xTF32 on the tensor cores); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting |
 | `src/llamada-gpu-step_ptx.ads` | The PTX of the training step's kernels other than the matmuls, one module, as they share `expf_cpu`: this CPU's `expf`, in double-double arithmetic |
+| `src/llamada-gpu-tf32_ptx.ad[sb]` | The tensor cores' matmul, in a module of its own (sm_80, so that the exact kernels still load on older GPUs): `tf32x3_mm`, one kernel for the forward matmul and both backward ones (their strides are parameters), 3xTF32 through `mma.sync.m16n8k8`, each 8 terms added in float to nearest; `tf32_reduce`, a split sum's chunks added in double |
 | `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order, on the GPU too), clipping, the rate and the AdamW step, with `train.py`'s settings |
 | `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
@@ -1338,6 +1412,24 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
   CPU's `a * b + c` every time, while `fma.rn` differed on 121,795. That
   is what lets a GPU matmul give `run.c`'s bits; the `gpu` check's
   "fused" case would show a driver that fused them anyway.
+- **The tensor cores round toward zero.** NVIDIA doesn't document how
+  `mma` adds; a probe on this GPU found that, within one `mma`, the terms
+  are aligned to the largest and cut below 2^-24 of it, and the sum is
+  then cut to float, toward zero (1 + 7 * 2^-24 came out 1 + 3 * 2^-23;
+  2^24 + 3 came out 2^24 + 2). So a running sum kept in the tensor
+  core's accumulator loses a little at every `mma`, always toward zero.
+  The first 3xTF32 kernel did that, 108 `mma`s in a chain for 288 terms,
+  and missed the CPU path's tolerances of float64 by up to 2.2 times
+  (the largest logit 2.2e-4 off, where the CPU's is 3.1e-5 and the bound
+  1e-4); splitting the floats was not the limit. Each 8 terms now go
+  through their three `mma`s from zero and are added to the running sum
+  in float, to nearest, as the CPU adds: the logits came to 1.7e-5 off,
+  closer than the CPU's own. Plain TF32 (each float rounded to 10 bits
+  after the point, what train.py's torch does with `allow_tf32`) gave
+  2.9e-2 in the logits and 2.3e-3 in the mean loss, where the CPU's
+  tolerances are 1e-4 and 1e-5, so llamada doesn't offer it. And
+  `cvt.rna.tf32.f32`, rounding away from zero, turns the largest float
+  into infinity.
 - **Without `-f`, GNATprove replays.** It keeps each prover's earlier
   attempts per check and reuses them, so a quick `--limit-lines` run
   without `-f`, after earlier runs, reported trivial checks (an index

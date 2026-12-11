@@ -41,7 +41,15 @@
 # GPU, against ref_dump sequence (every activation and the logits); and
 # llamada_train eval --device=cuda, with one task and three, must print the
 # CPU's bytes. Without an NVIDIA GPU or driver it is skipped, saying why
-# (the user's choice), rather than failed.
+# (the user's choice), rather than failed. Its GPU runs are -matmul exact:
+# llamada_train's default, the tensor cores, gives other bits ("tf32").
+#
+# The "tf32" piece checks the matmuls on the tensor cores (GPU.TF32 and
+# GPU.TF32x3): llamada_dump tf32 holds each element of the three matmuls
+# within a bound derived for it, against the CPU's kernels; then whole
+# passes on the GPU against model.py in float64, as "gradients" and
+# "training" run them. It needs a GPU with TF32 tensor cores (compute
+# capability 8.0), torch and the shard; without the GPU it is skipped.
 #
 # The "prove" piece runs GNATprove on the kernels: Llamada.Kernel_Proofs
 # (the typed instances, for any Config that Read_Config accepts) and
@@ -53,6 +61,8 @@
 #
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
+#   .\scripts\check.ps1 -Piece gpu,tf32   # some, side by side
+#   .\scripts\check.ps1 -Jobs 1           # every piece, one at a time
 #   .\scripts\check.ps1 -Piece text -Llamada out\speed\proved\llamada.exe
 #                                         # "text" on another build
 #
@@ -61,8 +71,8 @@ param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
                  'forward', 'sequence', 'loss', 'backward', 'gradients',
                  'optimizer', 'stories', 'validation', 'training', 'generate',
-                 'sample', 'decode', 'encode', 'text', 'gpu')]
-    [string]$Piece = 'all',
+                 'sample', 'decode', 'encode', 'text', 'gpu', 'tf32')]
+    [string[]]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     # the token sequences "loss" and "gradients" run
     [string]$Sequences = 'tests\loss\sequences.txt',
@@ -70,7 +80,9 @@ param(
     # where TinyStories' shards are unpacked (README: Training data)
     [string]$Data = 'C:\llamada-data\TinyStories_all_data',
     [string]$Llamada = 'bin\llamada.exe',   # the program "text" runs
-    [int]$Show = 10   # mismatching lines to print per piece
+    [int]$Show = 10,  # mismatching lines to print per piece
+    # pieces run at once when there are several (1: one after another)
+    [int]$Jobs = 4
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -78,11 +90,68 @@ Set-Location (Join-Path $PSScriptRoot '..')
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
        'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'stories',
        'validation', 'training', 'generate', 'sample', 'decode', 'encode',
-       'text', 'gpu'
+       'text', 'gpu', 'tf32'
 # The training pieces' files (60 MB a tensor set) go outside OneDrive.
 $scratchDir = Join-Path $env:TEMP 'llamada-check'
-$pieces = if ($Piece -eq 'all') { $all } else { , $Piece }
+New-Item -ItemType Directory -Force $scratchDir | Out-Null
+$pieces = if ($Piece -contains 'all') { $all } else { @($Piece) }
 $failed = 0
+
+# Several pieces with -Jobs above 1: they run side by side, each a
+# check.ps1 -Piece of its own with a TEMP, so a scratch folder, of its own
+# (they share only bin\, the checkpoint and the data, which none writes),
+# the longest first; each one's lines are printed as it ends, then each
+# piece's time. A development build's full run spends most of its time in
+# a few pieces (prove, gpu, training: CPU training windows, about 3 minutes
+# each with every validity check on), which this overlaps.
+if ($Jobs -gt 1 -and $pieces.Count -gt 1) {
+    # Longest first, as timed in a development build (10 December 2026).
+    $longest = 'prove', 'gpu', 'training', 'text', 'encode', 'generate',
+               'gradients', 'validation', 'optimizer', 'stories', 'forward',
+               'sequence', 'tf32', 'decode', 'sample', 'loss', 'backward',
+               'kernels', 'math', 'weights', 'shapes'
+    $queue = [Collections.Generic.Queue[string]]::new()
+    foreach ($q in $longest + $pieces) {
+        if ($q -in $pieces -and -not $queue.Contains($q)) { $queue.Enqueue($q) }
+    }
+    $common = @('-Checkpoint', $Checkpoint, '-Sequences', $Sequences, '-Tokenizer', $Tokenizer,
+                '-Data', $Data, '-Llamada', $Llamada, '-Show', $Show, '-Jobs', 1)
+    $base = Join-Path $env:TEMP 'llamada-jobs'
+    New-Item -ItemType Directory -Force out | Out-Null
+    $running = @{}; $times = @{}; $failedPieces = @()
+    $began = Get-Date
+    while ($queue.Count -or $running.Count) {
+        while ($queue.Count -and $running.Count -lt $Jobs) {
+            $q = $queue.Dequeue()
+            $tmp = Join-Path $base $q
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            $saved = $env:TEMP, $env:TMP
+            $env:TEMP = $tmp; $env:TMP = $tmp
+            try {
+                $proc = Start-Process -PassThru -NoNewWindow pwsh `
+                    -ArgumentList (@('-NoProfile', '-File', $PSCommandPath, '-Piece', $q) + $common) `
+                    -RedirectStandardOutput "out\check_$q.txt" -RedirectStandardError "out\check_$q.err"
+            } finally { $env:TEMP, $env:TMP = $saved }
+            $null = $proc.Handle   # so that ExitCode is kept
+            $running[$q] = @{ Proc = $proc; Start = Get-Date }
+        }
+        Start-Sleep -Milliseconds 500
+        foreach ($q in @($running.Keys)) {
+            $r = $running[$q]
+            if (-not $r.Proc.HasExited) { continue }
+            $times[$q] = ((Get-Date) - $r.Start).TotalSeconds
+            Get-Content "out\check_$q.txt", "out\check_$q.err" -ErrorAction SilentlyContinue |
+                Where-Object { $_ -notmatch '^achieved tok/s' } | ForEach-Object { Write-Host $_ }
+            if ($r.Proc.ExitCode) { $failedPieces += $q }
+            $running.Remove($q)
+        }
+    }
+    $slowest = ($times.GetEnumerator() | Sort-Object Value -Descending |
+                ForEach-Object { '{0} {1:0} s' -f $_.Key, $_.Value }) -join ', '
+    Write-Host ('time {0:0} s with {1} jobs: {2}' -f ((Get-Date) - $began).TotalSeconds, $Jobs, $slowest)
+    if ($failedPieces) { Write-Host "failed: $($failedPieces -join ', ')"; exit 1 }
+    exit 0
+}
 
 # Command lines for the "text" piece, after "<checkpoint> -z <tokenizer>".
 # run.c's edge cases: default steps, 0, too many and negative steps (all
@@ -161,23 +230,29 @@ $utf8Cases = @(
     "-t 1 -p 0.95 -s 3 -n 60 -i ""caf$e"""
 )
 
-function Invoke-ToFile([string]$Exe, [string]$ArgLine, [string]$File) {
-    cmd /c "$Exe $ArgLine > $File 2>nul"
-    return $LASTEXITCODE
-}
-
 function Test-Text {
-    New-Item -ItemType Directory -Force out | Out-Null
+    New-Item -ItemType Directory -Force out\text | Out-Null
     $bad = 0
     $runs = @($textCases | ForEach-Object { , @('bin\run_c.exe', $_) }) +
             @($utf8Cases | ForEach-Object { , @('bin\run_c_utf8.exe', $_) })
-    foreach ($run in $runs) {
-        $ref, $case = $run
-        $argLine = "$Checkpoint -z $Tokenizer $case"
-        $cExit = Invoke-ToFile $ref $argLine 'out\text_c.out'
-        $aExit = Invoke-ToFile $Llamada $argLine 'out\text_ada.out'
-        $c = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\text_c.out'))
-        $a = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\text_ada.out'))
+    # Eight cases at once, each into files of its own; each program gets
+    # the same cmd /c line it got when they ran one at a time, so the same
+    # arguments.
+    $root = (Get-Location).Path
+    $exits = @(0..($runs.Count - 1) | ForEach-Object -ThrottleLimit 8 -Parallel {
+        Set-Location $using:root
+        $ref, $case = ($using:runs)[$_]
+        $argLine = "$($using:Checkpoint) -z $($using:Tokenizer) $case"
+        cmd /c "$ref $argLine > out\text\c_$_.out 2>nul"
+        $cExit = $LASTEXITCODE
+        cmd /c "$($using:Llamada) $argLine > out\text\ada_$_.out 2>nul"
+        [pscustomobject]@{ I = $_; C = $cExit; A = $LASTEXITCODE }
+    } | Sort-Object I)
+    foreach ($e in $exits) {
+        $ref, $case = $runs[$e.I]
+        $cExit = $e.C; $aExit = $e.A
+        $c = [IO.File]::ReadAllBytes((Join-Path $PWD "out\text\c_$($e.I).out"))
+        $a = [IO.File]::ReadAllBytes((Join-Path $PWD "out\text\ada_$($e.I).out"))
         $same = ($cExit -eq $aExit) -and
                 [Linq.Enumerable]::SequenceEqual([byte[]]$c, [byte[]]$a)
         if (-not $same) {
@@ -188,6 +263,7 @@ function Test-Text {
             $bad++
         }
     }
+    if ($exits.Count -ne $runs.Count) { Write-Host "  $($exits.Count) of $($runs.Count) cases ran"; $bad++ }
     return @($bad, $runs.Count)
 }
 
@@ -451,9 +527,9 @@ function Test-Backward {
     cmd /c "bin\llamada_dump.exe backward $Checkpoint > out\backward_ada.txt 2> out\backward_ada.err"
     if ($LASTEXITCODE) { Get-Content out\backward_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
     # run.c's RoPE cosines and sines, which Python can't compute bit for bit.
-    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
-    if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python tools\torch_ref.py backward $Checkpoint out\rope_coefficients.txt > out\backward_py.txt 2> out\backward_py.err"
+    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > ""$scratchDir\rope_coefficients.txt"" 2> ""$scratchDir\rope_coefficients.err"""
+    if ($LASTEXITCODE) { Get-Content (Join-Path $scratchDir 'rope_coefficients.err') | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py backward $Checkpoint ""$scratchDir\rope_coefficients.txt"" > out\backward_py.txt 2> out\backward_py.err"
     if ($LASTEXITCODE) { Get-Content out\backward_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
     $ada = @(Get-Content out\backward_ada.txt)
     $py = @(Get-Content out\backward_py.txt)
@@ -535,23 +611,27 @@ function Test-Backward {
 # largest gradient must agree with it (torch_ref.py's bound).
 $gradTol = @{ L2 = 1e-4; Max = 1e-3; Logits = 1e-4; Loss = 1e-5 }
 
-function Test-Gradients {
+# $Dump: llamada_dump's gradients command (gradients on the CPU, or
+# tf32x3_gradients on the GPU's tensor cores, "tf32", held to the same
+# tolerances: the user's choice); $Tol: its tolerances.
+function Test-Gradients([string]$Dump = 'gradients', $Tol = $gradTol) {
     $none = @(1, 0, 0.0, 0.0, 0.0, 0.0)
     cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
     if ($LASTEXITCODE) {
         Write-Host '  python with torch and numpy is needed (README: Setup)'
         return $none
     }
-    New-Item -ItemType Directory -Force out\grad | Out-Null
-    $dir = Join-Path $scratchDir 'grad'
+    $out = if ($Dump -eq 'gradients') { 'out\grad' } else { "out\$Dump" }
+    New-Item -ItemType Directory -Force $out | Out-Null
+    $dir = Join-Path $scratchDir $(if ($Dump -eq 'gradients') { 'grad' } else { $Dump })
     New-Item -ItemType Directory -Force $dir | Out-Null
     Remove-Item (Join-Path $dir 'g.seq*.bin') -ErrorAction SilentlyContinue
-    cmd /c "bin\llamada_dump.exe gradients $Checkpoint $Sequences ""$dir\g"" > out\grad\ada.txt 2> out\grad\ada.err"
-    if ($LASTEXITCODE) { Get-Content out\grad\ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
-    if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python tools\torch_ref.py gradients $Checkpoint $Sequences out\rope_coefficients.txt out\grad\ada.txt ""$dir\g"" > out\grad\py.txt 2> out\grad\py.err"
-    if ($LASTEXITCODE) { Get-Content out\grad\py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\llamada_dump.exe $Dump $Checkpoint $Sequences ""$dir\g"" > $out\ada.txt 2> $out\ada.err"
+    if ($LASTEXITCODE) { Get-Content $out\ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > ""$scratchDir\rope_coefficients.txt"" 2> ""$scratchDir\rope_coefficients.err"""
+    if ($LASTEXITCODE) { Get-Content (Join-Path $scratchDir 'rope_coefficients.err') | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py gradients $Checkpoint $Sequences ""$scratchDir\rope_coefficients.txt"" $out\ada.txt ""$dir\g"" > $out\py.txt 2> $out\py.err"
+    if ($LASTEXITCODE) { Get-Content $out\py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $bad = 0; $n = 0; $worst = 0.0; $oracle = 0.0; $logits = 0.0; $loss = 0.0; $shown = 0
     function Note([string]$why) {
@@ -559,13 +639,13 @@ function Test-Gradients {
         $script:shown++
     }
     $script:shown = 0
-    foreach ($line in Get-Content out\grad\py.txt) {
+    foreach ($line in Get-Content $out\py.txt) {
         $w = @($line -split ' ')
         switch ($w[0]) {
             'grad' {
                 $n++
-                $r = [Math]::Max([double]::Parse($w[4], $inv) / $gradTol.L2, [double]::Parse($w[6], $inv) / $gradTol.Max)
-                $o = [Math]::Max([double]::Parse($w[8], $inv) / $gradTol.L2, [double]::Parse($w[10], $inv) / $gradTol.Max)
+                $r = [Math]::Max([double]::Parse($w[4], $inv) / $Tol.L2, [double]::Parse($w[6], $inv) / $Tol.Max)
+                $o = [Math]::Max([double]::Parse($w[8], $inv) / $Tol.L2, [double]::Parse($w[10], $inv) / $Tol.Max)
                 $worst = [Math]::Max($worst, $r); $oracle = [Math]::Max($oracle, $o)
                 if ($r -gt 1) { Note ("sequence {0} {1}: L2 {2}, largest {3}" -f $w[1], $w[2], $w[4], $w[6]); $bad++ }
                 if ($o -gt 1) { Note ("oracle: model.py's float32, sequence {0} {1}: L2 {2}, largest {3}" -f $w[1], $w[2], $w[8], $w[10]); $bad++ }
@@ -573,13 +653,13 @@ function Test-Gradients {
             'logits' {
                 $p = [double]::Parse($w[3], $inv); $c = [double]::Parse($w[5], $inv)
                 $logits = [Math]::Max($logits, $p)
-                if ($p -gt $gradTol.Logits) { Note "sequence $($w[1]): logits $p from the exact run's"; $bad++ }
+                if ($p -gt $Tol.Logits) { Note "sequence $($w[1]): logits $p from the exact run's"; $bad++ }
                 if (-not ($c -gt 0)) { Note "oracle: the changes to model.py changed nothing (sequence $($w[1]))"; $bad++ }
             }
             'loss' {
                 $d = [Math]::Abs([double]::Parse($w[3], $inv) - [double]::Parse($w[5], $inv))
                 $loss = [Math]::Max($loss, $d)
-                if ($d -gt $gradTol.Loss) { Note "sequence $($w[1]): mean loss $d from the exact run's"; $bad++ }
+                if ($d -gt $Tol.Loss) { Note "sequence $($w[1]): mean loss $d from the exact run's"; $bad++ }
             }
             'fd' {
                 $r = [double]::Parse($w[-1], $inv)
@@ -674,8 +754,9 @@ function Get-CheckStories {
     }
     New-Item -ItemType Directory -Force $scratchDir, out | Out-Null
     $stories = Join-Path $scratchDir 'check.stories'
-    cmd /c "python -I tools\tinystories_ref.py stories ""$json"" ""$stories"" $storyPick > nul 2> out\stories_py.err"
-    if ($LASTEXITCODE) { Get-Content out\stories_py.err | ForEach-Object { Write-Host "  $_" }; return $null }
+    $err = Join-Path $scratchDir 'stories_py.err'
+    cmd /c "python -I tools\tinystories_ref.py stories ""$json"" ""$stories"" $storyPick > nul 2> ""$err"""
+    if ($LASTEXITCODE) { Get-Content $err | ForEach-Object { Write-Host "  $_" }; return $null }
     return $stories
 }
 
@@ -844,7 +925,9 @@ function Test-Validation {
 $trainSettings = '--batch_size=2 --gradient_accumulation_steps=2 --max_iters=2 --warmup_iters=0 --grad_clip=12.0'
 $trainTol = @{ Loss = 2e-4; L2 = 1e-4; Max = 1e-3; Norm = 1e-4; Moved = 1e-2 }
 
-function Test-Training {
+# $Extra: more of llamada_train's options for both runs (--device=cuda
+# for "tf32"); $Name: the runs' files' name.
+function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     $none = @(1, 0, 0.0, 0.0)
     cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
     if ($LASTEXITCODE) {
@@ -855,29 +938,29 @@ function Test-Training {
     if (-not $stories) { return $none }
     $shard = Join-Path $scratchDir 'training.bin'
     $windows = Join-Path $scratchDir 'training_windows.txt'
-    $dir = Join-Path $scratchDir 'training'
-    $dir1 = Join-Path $scratchDir 'training1'
+    $dir = Join-Path $scratchDir $Name
+    $dir1 = Join-Path $scratchDir "${Name}1"
     foreach ($d in $dir, $dir1) {
         New-Item -ItemType Directory -Force $d | Out-Null
         Remove-Item (Join-Path $d '*.bin') -ErrorAction SilentlyContinue
     }
-    cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\training_ada.err"
-    if ($LASTEXITCODE) { Get-Content out\training_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python -I tools\tinystories_ref.py train-windows ""$shard"" 8 ""$windows"" > nul 2> out\training_py.err"
-    if ($LASTEXITCODE) { Get-Content out\training_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\${Name}_prep.err"
+    if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python -I tools\tinystories_ref.py train-windows ""$shard"" 8 ""$windows"" > nul 2>> out\${Name}_prep.err"
+    if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
     $single = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
-        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $trainSettings -iters 1 -dump ""$dir1"" -j 1" `
-        -RedirectStandardOutput out\training_ada1.txt -RedirectStandardError out\training_ada1.err
+        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $trainSettings $Extra -iters 1 -dump ""$dir1"" -j 1" `
+        -RedirectStandardOutput out\${Name}_ada1.txt -RedirectStandardError out\${Name}_ada1.err
     $null = $single.Handle   # so that ExitCode is kept
-    cmd /c "bin\llamada_train.exe train $Checkpoint ""$shard"" ""$windows"" $trainSettings -iters 2 -dump ""$dir"" -j 3 > out\training_ada.txt 2> out\training_ada.err"
+    cmd /c "bin\llamada_train.exe train $Checkpoint ""$shard"" ""$windows"" $trainSettings $Extra -iters 2 -dump ""$dir"" -j 3 > out\${Name}_ada.txt 2> out\${Name}_ada.err"
     $code = $LASTEXITCODE
     $single.WaitForExit()
-    if ($code) { Get-Content out\training_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    if ($single.ExitCode) { Get-Content out\training_ada1.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > out\rope_coefficients.txt 2> out\rope_coefficients.err"
-    if ($LASTEXITCODE) { Get-Content out\rope_coefficients.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python tools\torch_ref.py training $Checkpoint out\rope_coefficients.txt ""$shard"" ""$windows"" out\training_ada.txt ""$dir"" $trainSettings > out\training_py.txt 2> out\training_py.err"
-    if ($LASTEXITCODE) { Get-Content out\training_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    if ($code) { Get-Content out\${Name}_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    if ($single.ExitCode) { Get-Content out\${Name}_ada1.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > ""$scratchDir\rope_coefficients.txt"" 2> ""$scratchDir\rope_coefficients.err"""
+    if ($LASTEXITCODE) { Get-Content (Join-Path $scratchDir 'rope_coefficients.err') | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py training $Checkpoint ""$scratchDir\rope_coefficients.txt"" ""$shard"" ""$windows"" out\${Name}_ada.txt ""$dir"" $trainSettings > out\${Name}_py.txt 2> out\${Name}_py.err"
+    if ($LASTEXITCODE) { Get-Content out\${Name}_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
 
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $bad = 0; $n = 0; $worst = 0.0; $moved = [double]::PositiveInfinity
@@ -893,7 +976,7 @@ function Test-Training {
         if (-not ($r -le 1)) { Note $why; $script:badCount++ }
     }
     $script:worstRatio = 0.0; $script:badCount = 0
-    foreach ($line in Get-Content out\training_py.txt) {
+    foreach ($line in Get-Content out\${Name}_py.txt) {
         $w = @($line -split ' ')
         switch ($w[0]) {
             'start' {
@@ -941,8 +1024,8 @@ function Test-Training {
         $b = (Get-FileHash -Algorithm SHA256 (Join-Path $dir1 "iter0.$f.bin")).Hash
         if ($a -ne $b) { Note "iter0.$f.bin: one task's differs from three tasks'"; $script:badCount++ }
     }
-    $three = @(Get-Content out\training_ada.txt | Where-Object { $_ -match '^(iter 0 |0 \|)' })
-    $one = @(Get-Content out\training_ada1.txt | Where-Object { $_ -match '^(iter 0 |0 \|)' })
+    $three = @(Get-Content out\${Name}_ada.txt | Where-Object { $_ -match '^(iter 0 |0 \|)' })
+    $one = @(Get-Content out\${Name}_ada1.txt | Where-Object { $_ -match '^(iter 0 |0 \|)' })
     if (($three -join "`n") -cne ($one -join "`n") -or $three.Count -eq 0) {
         Note 'iteration 0: one task printed other lines than three tasks'; $script:badCount++
     }
@@ -972,29 +1055,55 @@ function New-UntiedCopy([string]$From, [string]$To) {
     return $true
 }
 
-function Test-GPUBackward {
-    $bad = 0; $n = 0
-    $stories = Get-CheckStories   # makes $scratchDir
-    if (-not $stories) { return @(1, 0, 0) }
+# The CPU's side of those comparisons, both models' gradients and two
+# training iterations, started at once in the background when the piece
+# starts: in a development build they take most of its time, and nothing
+# else in it waits for them. The training runs take 4 tasks, one round of
+# an iteration's 4 windows (their bytes don't depend on -j, which
+# "training" shows). Their own shard: "eval" rewrites gpu.bin meanwhile.
+function Start-GPUBackward {
+    $stories = Get-CheckStories
+    if (-not $stories) { return $null }
     $models = @($Checkpoint)
     $untied = Join-Path $scratchDir 'untied.bin'
     if (New-UntiedCopy $Checkpoint $untied) { $models += $untied }
-    $shard = Join-Path $scratchDir 'gpu.bin'
+    $shard = Join-Path $scratchDir 'gpu_train.bin'
     $windows = Join-Path $scratchDir 'gpu_train_windows.txt'
     cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\gpu_train.err"
     if (-not $LASTEXITCODE) { cmd /c "python -I tools\tinystories_ref.py train-windows ""$shard"" 8 ""$windows"" > nul 2>> out\gpu_train.err" }
-    if ($LASTEXITCODE) { Get-Content out\gpu_train.err | ForEach-Object { Write-Host "  $_" }; return @(1, 0, 0) }
+    if ($LASTEXITCODE) { Get-Content out\gpu_train.err | ForEach-Object { Write-Host "  $_" }; return $null }
+    $state = @{ Models = $models; Shard = $shard; Windows = $windows; Cpu = @() }
     $m = 0
     foreach ($model in $models) {
         $m++
-        # [command line, output directory], the CPU's, then the GPU's
+        foreach ($r in @(@("bin\llamada_dump.exe gradients $model $Sequences ""{0}\g""", 'grad'),
+                         @("bin\llamada_train.exe train $model ""$shard"" ""$windows"" $trainSettings -iters 2 -dump ""{0}"" -j 4", 'train'))) {
+            $line, $name = $r
+            $dir = Join-Path $scratchDir "gpu_m$m`_$name"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Remove-Item (Join-Path $dir '*.bin') -ErrorAction SilentlyContinue
+            $txt = "out\gpu_m$m`_$name.txt"; $err = "out\gpu_m$m`_$name.err"
+            $proc = Start-Process -PassThru -NoNewWindow cmd -ArgumentList '/c', (($line -f $dir) + " > $txt 2> $err")
+            $null = $proc.Handle   # so that ExitCode is kept
+            $state.Cpu += @{ Proc = $proc; Model = $m; Name = $name; Dir = $dir; Txt = $txt; Err = $err }
+        }
+    }
+    return $state
+}
+
+# The GPU's side, one run at a time, then each against the CPU's.
+function Test-GPUBackward($State) {
+    if (-not $State) { return @(1, 0, 0) }
+    $bad = 0; $n = 0
+    $shard = $State.Shard; $windows = $State.Windows
+    $outs = @{}
+    $m = 0
+    foreach ($model in $State.Models) {
+        $m++
         $runs = @(
-            @("bin\llamada_dump.exe gradients $model $Sequences ""{0}\g""", 'grad'),
             @("bin\llamada_dump.exe gpu_gradients $model $Sequences ""{0}\g""", 'grad_gpu'),
-            @("bin\llamada_train.exe train $model ""$shard"" ""$windows"" $trainSettings -iters 2 -dump ""{0}"" -j 3", 'train'),
-            @("bin\llamada_train.exe train $model ""$shard"" ""$windows"" $trainSettings --device=cuda -iters 2 -dump ""{0}"" -j 3", 'train_gpu3'),
-            @("bin\llamada_train.exe train $model ""$shard"" ""$windows"" $trainSettings --device=cuda -iters 2 -dump ""{0}"" -j 1", 'train_gpu1'))
-        $outs = @{}
+            @("bin\llamada_train.exe train $model ""$shard"" ""$windows"" $trainSettings --device=cuda -matmul exact -iters 2 -dump ""{0}"" -j 3", 'train_gpu3'),
+            @("bin\llamada_train.exe train $model ""$shard"" ""$windows"" $trainSettings --device=cuda -matmul exact -iters 2 -dump ""{0}"" -j 1", 'train_gpu1'))
         foreach ($r in $runs) {
             $line, $name = $r
             $dir = Join-Path $scratchDir "gpu_m$m`_$name"
@@ -1002,12 +1111,22 @@ function Test-GPUBackward {
             Remove-Item (Join-Path $dir '*.bin') -ErrorAction SilentlyContinue
             $txt = "out\gpu_m$m`_$name.txt"
             cmd /c (($line -f $dir) + " > $txt 2> out\gpu_train.err")
-            if ($LASTEXITCODE) { Get-Content out\gpu_train.err | ForEach-Object { Write-Host "  $_" }; return @(1, 0, 0) }
-            $outs[$name] = $dir, $txt
+            if ($LASTEXITCODE) { Get-Content out\gpu_train.err | ForEach-Object { Write-Host "  $_" }; $bad++ }
+            $outs["$m $name"] = $dir, $txt
         }
+    }
+    foreach ($c in $State.Cpu) {
+        $c.Proc.WaitForExit()
+        if ($c.Proc.ExitCode) { Get-Content $c.Err | ForEach-Object { Write-Host "  $_" }; $bad++ }
+        $outs["$($c.Model) $($c.Name)"] = $c.Dir, $c.Txt
+    }
+    if ($bad) { return @($bad, 0, 0) }
+    $m = 0
+    foreach ($model in $State.Models) {
+        $m++
         foreach ($pair in @(@('grad', 'grad_gpu'), @('train', 'train_gpu3'), @('train', 'train_gpu1'))) {
-            $cpuDir, $cpuTxt = $outs[$pair[0]]
-            $gpuDir, $gpuTxt = $outs[$pair[1]]
+            $cpuDir, $cpuTxt = $outs["$m $($pair[0])"]
+            $gpuDir, $gpuTxt = $outs["$m $($pair[1])"]
             $files = @(Get-ChildItem $cpuDir -Filter '*.bin' | Sort-Object Name)
             if ($files.Count -eq 0) { Write-Host "  $($pair[0]): no files written"; $bad++ }
             foreach ($f in $files) {
@@ -1026,10 +1145,15 @@ function Test-GPUBackward {
             }
         }
     }
-    return @($bad, $n, $models.Count)
+    return @($bad, $n, $State.Models.Count)
 }
 
+$times = [ordered]@{}
+$began = Get-Date
+$prev = $null; $prevStart = $null
 foreach ($p in $pieces) {
+    if ($prev) { $times[$prev] = ((Get-Date) - $prevStart).TotalSeconds }
+    $prev = $p; $prevStart = Get-Date
     if ($p -eq 'gpu') {
         New-Item -ItemType Directory -Force out | Out-Null
         cmd /c "bin\llamada_dump.exe gpu $Checkpoint > out\gpu_ada.txt 2> out\gpu_ada.err"
@@ -1045,6 +1169,9 @@ foreach ($p in $pieces) {
             $failed++
             continue
         }
+        # The CPU's references for the backward pass's checks, at once, in
+        # the background (Start-GPUBackward); compared at the end.
+        $gpuState = Start-GPUBackward
         # The matmul cases, then the GPU's forward pass against run.c's.
         $bad = 0; $n = 0
         foreach ($pair in @(@('gpu', 'gpu', 'out\gpu_ada.txt'), @('gpu_sequence', 'sequence', 'out\gpu_sequence_ada.txt'))) {
@@ -1128,7 +1255,7 @@ foreach ($p in $pieces) {
                 $outs = @()
                 foreach ($r in $runs) {
                     $f = "out\gpu_eval_$($r[0])_j$($r[1]).txt"
-                    cmd /c "bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$windows"" --device=$($r[0]) -j $($r[1]) > $f 2> out\gpu_eval.err"
+                    cmd /c "bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$windows"" --device=$($r[0]) -matmul exact -j $($r[1]) > $f 2> out\gpu_eval.err"
                     if ($LASTEXITCODE) { Get-Content out\gpu_eval.err | ForEach-Object { Write-Host "  $_" }; $evalBad++; break }
                     $outs += , [IO.File]::ReadAllText((Join-Path $PWD $f))
                 }
@@ -1142,7 +1269,7 @@ foreach ($p in $pieces) {
                 }
             }
         }
-        $backBad, $backN, $backModels = Test-GPUBackward
+        $backBad, $backN, $backModels = Test-GPUBackward $gpuState
         if ($bad -or $kernBad -or $expBad -or -not $expN -or $evalBad -or $backBad -or -not $backN) {
             $message = "FAIL {0,-8} {1} of {2} lines differ from run.c's; {3} of {4} kernel lines from the CPU's; exp" +
                        " differs on {5} of {6} floats (or its control words); eval on the GPU {7}; {8} of {9} gradient" +
@@ -1156,6 +1283,56 @@ foreach ($p in $pieces) {
                        " floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the" +
                        " GPU, {4} gradient and training outputs are the CPU's bytes ({5} models; 1 and 3 tasks)"
             Write-Host ($message -f $p, $n, $kernN, $expN, $backN, $backModels)
+        }
+        continue
+    }
+    if ($p -eq 'tf32') {
+        New-Item -ItemType Directory -Force out | Out-Null
+        cmd /c "bin\llamada_dump.exe tf32 $Checkpoint > out\tf32_ada.txt 2> out\tf32_ada.err"
+        $code = $LASTEXITCODE
+        if ($code -eq 3) {
+            # llamada_dump's status for "no GPU" (or none with TF32)
+            Write-Host ("SKIP {0,-8} {1}" -f $p, ((Get-Content out\tf32_ada.err) -join ' '))
+            continue
+        }
+        if ($code) {
+            Get-Content out\tf32_ada.err | ForEach-Object { Write-Host "  $_" }
+            Write-Host ("FAIL {0,-8} llamada_dump tf32 failed" -f $p)
+            $failed++
+            continue
+        }
+        # Each element within its bound: "tf32 <case> <form> terms <k>
+        # elements <n> over <m> worst <ratio> rel_l2 <e>", then "over" lines.
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $kBad = 0; $kN = 0; $cases = 0; $kWorst = @{ 'TF32X3' = 0.0 }
+        foreach ($line in Get-Content out\tf32_ada.txt) {
+            $w = @($line -split ' ')
+            if ($w[0] -eq 'tf32' -and $w[1] -eq 'cases') { $cases = [int]$w[2]; continue }
+            if ($w[0] -eq 'over') { if ($kBad -lt $Show) { Write-Host "  $line" }; continue }
+            if ($w[0] -ne 'tf32') { continue }
+            $kN += [long]$w[6]
+            $r = [double]::Parse($w[10], $inv)
+            $kWorst[$w[2]] = [Math]::Max($kWorst[$w[2]], $r)
+            if ([long]$w[8] -gt 0 -or -not ($r -le 1)) { Write-Host "  $line"; $kBad += [Math]::Max(1, [long]$w[8]) }
+        }
+        if ($cases -eq 0 -or $kN -eq 0) { Write-Host '  tf32: no cases'; $kBad++ }
+        # Whole passes on the GPU against model.py in float64, held to the
+        # CPU's own tolerances: the gradients dump; and the training loop
+        # with llamada_train's default (3xTF32), within "training"'s bounds,
+        # one task giving the same bits as three.
+        $g3 = Test-Gradients 'tf32x3_gradients' $gradTol
+        $t3 = Test-Training '--device=cuda' 'tf32_training'
+        if ($kBad -or $g3[0] -or $t3[0] -or -not $g3[1] -or -not $t3[1]) {
+            $message = "FAIL {0,-8} {1} of {2} elements over their bounds; gradients: {3} of {4} outside the CPU's" +
+                       " tolerances; training: {5} of {6} outside its bounds (or a program failed, above)"
+            Write-Host ($message -f $p, $kBad, $kN, $g3[0], $g3[1], $t3[0], $t3[1])
+            $failed++
+        } else {
+            $message = "OK   {0,-8} {1} elements of {2} cases within their bounds (worst at {3:0.00} of it); on the" +
+                       " tensor cores, {4} gradient tensors within the CPU's tolerances of float64 autograd (worst at" +
+                       " {5:0.00}), logits within {6:0.0e+0}, mean losses within {7:0.0e+0}; {8} training values" +
+                       " within their bounds (worst at {9:0.00}), one task the same bits as three"
+            Write-Host ($message -f $p, $kN, $cases, $kWorst['TF32X3'], $g3[1], $g3[2], $g3[4], $g3[5], $t3[1], $t3[2])
         }
         continue
     }
@@ -1321,6 +1498,12 @@ foreach ($p in $pieces) {
     } else {
         Write-Host ("OK   {0,-8} {1} lines match run.c bit for bit" -f $p, $n)
     }
+}
+if ($prev) { $times[$prev] = ((Get-Date) - $prevStart).TotalSeconds }
+if ($times.Count -gt 1) {
+    $slowest = ($times.GetEnumerator() | Sort-Object Value -Descending |
+                ForEach-Object { '{0} {1:0} s' -f $_.Key, $_.Value }) -join ', '
+    Write-Host ('time {0:0} s: {1}' -f ((Get-Date) - $began).TotalSeconds, $slowest)
 }
 # Exit explicitly: otherwise a script returns the exit code of the last
 # program it ran, here a deliberate usage error in the "text" piece.

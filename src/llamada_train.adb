@@ -1,3 +1,4 @@
+with Ada.Characters.Handling;
 with Ada.Command_Line;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Exceptions;
@@ -32,17 +33,23 @@ with Llamada.Training;
 --  as run.c takes it.
 --
 --    llamada_train eval <checkpoint.bin> <shard.bin> <windows.txt>
---                       [--device=cpu|cuda] [-j <tasks>]
+--                       [--device=cpu|cuda] [-matmul <form>] [-j <tasks>]
 --
 --  train.py's estimate_loss on the windows listed (Llamada.Evaluation):
 --  "window <k> start <s> loss <loss>" for each, then their mean and its
 --  standard error.  --device=cuda (train.py's setting; llamada's default
 --  is cpu, train.py's cuda) runs the forward passes and the loss on the
---  GPU, with the same output; without a GPU it stops with a message.
+--  GPU; without a GPU it stops with a message.
+--
+--  -matmul says how the GPU's matmuls compute (Llamada.GPU.Precision):
+--  tf32x3, the default, on the tensor cores, at about float's accuracy
+--  but not its bits; exact, each sum as the CPU adds it, which gives the
+--  CPU run's output byte for byte.  A GPU without TF32 tensor cores
+--  (compute capability below 8.0) runs them exact, and says so.
 --
 --    llamada_train train <checkpoint.bin> <shard.bin> <windows.txt>
 --                        [--<setting>=<value> ...] [-iters <n>]
---                        [-dump <dir>] [-j <tasks>]
+--                        [-dump <dir>] [-matmul <form>] [-j <tasks>]
 --
 --  train.py's training loop (Llamada.Trainer), from the checkpoint's
 --  weights with AdamW's moments at zero, on the windows listed, in order:
@@ -52,8 +59,9 @@ with Llamada.Training;
 --  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
 --  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, and
 --  device: cpu (llamada's default) or cuda (train.py's), which runs the
---  whole step (forward pass, loss, backward pass) on the GPU, with the
---  same output.  It runs iterations 0 .. max_iters, as train.py does, or the
+--  whole step (forward pass, loss, backward pass) on the GPU, its matmuls
+--  as -matmul says (the CPU's output only with -matmul exact).  It runs
+--  iterations 0 .. max_iters, as train.py does, or the
 --  first n with -iters n.  Each iteration prints train.py's log line
 --  (its loss being the last micro-step's batch mean), and its times to
 --  standard error.
@@ -84,13 +92,14 @@ procedure Llamada_Train is
          & " <stories> <shard.bin> [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train eval <checkpoint.bin> <shard.bin>"
-         & " <windows.txt> [--device=cpu|cuda] [-j <tasks>]"
+         & " <windows.txt> [--device=cpu|cuda] [-matmul <form>]"
+         & " [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train train <checkpoint.bin> <shard.bin>"
          & " <windows.txt> [--<setting>=<value> ...]"
          & ASCII.LF
          & "                           [-iters <n>] [-dump <dir>]"
-         & " [-j <tasks>]");
+         & " [-matmul exact|tf32x3] [-j <tasks>]");
       Set_Exit_Status (Failure);
    end Usage;
 
@@ -109,6 +118,8 @@ procedure Llamada_Train is
    Dump_Dir   : String_Vectors.Vector;  --  empty, or the one directory
    Iters      : Natural := 0;           --  0: train.py's max_iters + 1
    Iters_Set  : Boolean := False;
+   Matmul     : Llamada.GPU.Precision := Llamada.GPU.TF32x3;
+   Matmul_Set : Boolean := False;       --  -matmul given
 
    Start : constant Ada.Real_Time.Time := Ada.Real_Time.Clock;
 
@@ -133,6 +144,45 @@ procedure Llamada_Train is
       end loop;
       return "cpu";
    end Device;
+
+   --  The GPU's matmuls, once it is open: -matmul's form, or by default
+   --  3xTF32, or exact on a GPU without TF32 tensor cores.  With
+   --  --device=cpu, -matmul can only be exact.
+   function GPU_Matmul return Llamada.GPU.Precision is
+      use type Llamada.GPU.Precision;
+   begin
+      if Matmul_Set then
+         if Matmul /= Llamada.GPU.Exact
+           and then not Llamada.GPU.Has_Tensor_Cores
+         then
+            raise Setting_Error with
+              "-matmul " & Ada.Characters.Handling.To_Lower (Matmul'Image)
+              & ": this GPU has no TF32 tensor cores (compute capability "
+              & Llamada.CUDA.Compute_Capability & ")";
+         end if;
+         return Matmul;
+      elsif Llamada.GPU.Has_Tensor_Cores then
+         return Llamada.GPU.TF32x3;
+      else
+         Put_Line
+           (Standard_Error,
+            "llamada_train: this GPU has no TF32 tensor cores (compute"
+            & " capability " & Llamada.CUDA.Compute_Capability
+            & "): its matmuls are exact");
+         return Llamada.GPU.Exact;
+      end if;
+   end GPU_Matmul;
+
+   procedure Refuse_CPU_Matmul is
+      use type Llamada.GPU.Precision;
+   begin
+      if Matmul_Set and then Matmul /= Llamada.GPU.Exact then
+         raise Setting_Error with
+           "-matmul " & Ada.Characters.Handling.To_Lower (Matmul'Image)
+           & " is for the GPU: the CPU's matmuls are exact (give"
+           & " --device=cuda)";
+      end if;
+   end Refuse_CPU_Matmul;
 
    function Seconds return Duration is
      (Ada.Real_Time.To_Duration (Ada.Real_Time.Clock - Start));
@@ -193,8 +243,10 @@ procedure Llamada_Train is
       Engine.Load (Checkpoint, W);
       if Device = "cuda" then
          Llamada.GPU.Open;
-         Train.Upload (W, Device_W);
+         Train.Upload (W, Device_W, GPU_Matmul);
          On := Device_W'Access;
+      else
+         Refuse_CPU_Matmul;
       end if;
 
       declare
@@ -388,8 +440,10 @@ procedure Llamada_Train is
          Tr.Allocate (W, State);
          if Use_GPU then
             Llamada.GPU.Open;
-            Tr.Upload (W, Device_W);
+            Tr.Upload (W, Device_W, GPU_Matmul);
             On := Device_W'Access;
+         else
+            Refuse_CPU_Matmul;
          end if;
          Loop_Of.Allocate (W, Tasks, Space, On_GPU => Use_GPU);
 
@@ -473,7 +527,9 @@ begin
          declare
             A : constant String := Argument (I);
          begin
-            if A = "-j" or else A = "-dump" or else A = "-iters" then
+            if A = "-j" or else A = "-dump" or else A = "-iters"
+              or else A = "-matmul"
+            then
                if I = Argument_Count then
                   raise Usage_Error;
                end if;
@@ -484,6 +540,9 @@ begin
                      Workers := Positive'Value (V);
                   elsif A = "-dump" then
                      Dump_Dir.Append (V);
+                  elsif A = "-matmul" then
+                     Matmul := Llamada.GPU.Precision'Value (V);
+                     Matmul_Set := True;
                   else
                      Iters := Positive'Value (V);
                      Iters_Set := True;
@@ -505,6 +564,8 @@ begin
    end;
 
    if Positional.Is_Empty or else Natural (Dump_Dir.Length) > 1 then
+      raise Usage_Error;
+   elsif Positional (1) = "pretokenize" and then Matmul_Set then
       raise Usage_Error;
    elsif Positional (1) /= "train"
      and then (Iters_Set or else not Dump_Dir.Is_Empty
