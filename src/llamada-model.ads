@@ -186,31 +186,40 @@ package Llamada.Model is
    --  llamada_train's checkpoint of a training run (ckpt.bin, its form of
    --  train.py's ckpt.pt): the 12 bytes of Saved_Magic, an int32
    --  Saved_Version, an int32 count of the iterations done (AdamW's steps
-   --  taken; the next iteration's number), then a checkpoint in run.c's
-   --  format (model.bin's bytes), then AdamW's two moments, each tensor
-   --  once in run.c's order without the RoPE tables (Engine.Write_Tensors).
+   --  taken; the next iteration's number), a float32 best_val_loss
+   --  (train.py's: First_Best_Val_Loss until the first evaluation), then a
+   --  checkpoint in run.c's format (model.bin's bytes), then AdamW's two
+   --  moments, each tensor once in run.c's order without the RoPE tables
+   --  (Engine.Write_Tensors).  Version 1 had no best_val_loss.
    Saved_Magic   : constant String := "llamada-ckpt";
-   Saved_Version : constant := 1;
+   Saved_Version : constant := 2;
+
+   --  train.py's best_val_loss before its first evaluation.
+   First_Best_Val_Loss : constant Real := 1.0E9;
 
    --  Open a saved checkpoint as Open opens run.c's, checking the magic,
-   --  the version, the header and that the file's size is exactly what
+   --  the version, the iterations, that best_val_loss is a finite number,
+   --  0 or more, the header and that the file's size is exactly what
    --  they imply; Read_Tensors then reads its weights (and Rope their
    --  tables), and Read_Floats its moments.
    procedure Open_Saved
      (R          : in out Reader;
       Path       : String;
       Cfg        : out Config;
-      Iterations : out Natural);
+      Iterations : out Natural;
+      Best       : out Real);
 
    --  The header of the saved checkpoint at Path, checked as Open_Saved
    --  checks it.
    function Read_Saved_Config (Path : String) return Config
      with Post => Valid (Read_Saved_Config'Result);
 
-   --  The magic, the version and Iterations, before a saved checkpoint's
-   --  model.
+   --  The magic, the version, Iterations and Best (best_val_loss), before
+   --  a saved checkpoint's model.
    procedure Write_Saved_Prefix
-     (F : Ada.Streams.Stream_IO.File_Type; Iterations : Natural);
+     (F          : Ada.Streams.Stream_IO.File_Type;
+      Iterations : Natural;
+      Best       : Real);
 
 private
 

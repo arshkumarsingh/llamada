@@ -49,9 +49,11 @@ with Llamada.Training;
 --  (compute capability below 8.0) runs them exact, and says so.
 --
 --    llamada_train train <checkpoint.bin> <shard.bin> <windows.txt>
+--                        [<val.bin> <val_windows.txt>]
 --                        [--<setting>=<value> ...] [-iters <n>] [-save]
 --                        [-dump <dir>] [-matmul <form>] [-j <tasks>]
---    llamada_train train <shard.bin> <windows.txt> --init_from=resume
+--    llamada_train train <shard.bin> <windows.txt>
+--                        [<val.bin> <val_windows.txt>] --init_from=resume
 --                        [--<setting>=<value> ...] [-iters <n>] [-save] ...
 --
 --  train.py's training loop (Llamada.Trainer), from the checkpoint's
@@ -60,7 +62,8 @@ with Llamada.Training;
 --  * gradient_accumulation_steps.  The settings are train.py's, given as
 --  its configurator takes them (--learning_rate=5e-5), with its defaults:
 --  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
---  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, out_dir,
+--  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters,
+--  eval_interval, eval_iters, eval_only, always_save_checkpoint, out_dir,
 --  init_from (resume only: llamada starts from a checkpoint, not from
 --  random weights), and device: cpu (llamada's default) or cuda
 --  (train.py's), which runs the whole step (forward pass, loss, backward
@@ -69,25 +72,38 @@ with Llamada.Training;
 --  does, or the first n with -iters n (0 included).  Each iteration
 --  prints train.py's log line (its loss being the last micro-step's batch
 --  mean), and its times to standard error.
+--  With a validation shard and its windows (tinystories_ref.py windows),
+--  it evaluates as train.py does: at each iteration whose number is a
+--  multiple of eval_interval, before its step, estimate_loss on
+--  eval_iters batches of batch_size windows of each split, from the first
+--  window listed (train.py's iterators start again for each evaluation),
+--  printing "step <k>: train loss <l>, val loss <l>"; then, when the val
+--  loss is below best_val_loss or with always_save_checkpoint, that loss
+--  becomes best_val_loss and, after iteration 0, it saves into out_dir as
+--  -save does ("saving checkpoint to <out_dir>").  eval_only stops it after
+--  iteration 0's evaluation, as in train.py (which reads it only there).
+--  Without them it doesn't evaluate (the user's choice; train.py always
+--  does), says so, and refuses the four evaluation settings.
 --  -save writes, when the run stops, train.py's two checkpoint files into
 --  out_dir (train.py's "out" by default): model.bin, the weights in
 --  run.c's format, as train.py's model_export writes it, and ckpt.bin,
 --  llamada's form of its ckpt.pt (Llamada.Model.Saved_Magic): the
---  iterations done, the weights and AdamW's moments.  (train.py saves only
---  when it evaluates, which llamada_train does not do yet.)
---  --init_from=resume takes the model and the moments from out_dir's
---  ckpt.bin instead of a checkpoint, and goes on from the iteration after
---  the last one done, to max_iters, or for n more with -iters n.  It goes
---  on in the windows too, where train.py's reseeded iterator would read
---  them from the first again (the user's choice): iteration K reads
---  windows K * n + 1 .. (K + 1) * n, so a run stopped and resumed computes
---  what one run does, bit for bit.
+--  iterations done, best_val_loss, the weights and AdamW's moments.
+--  (train.py saves only when it evaluates, and so never its last
+--  iteration's weights; -save is llamada's, kept as the user chose.)
+--  --init_from=resume takes the model, the moments and best_val_loss from
+--  out_dir's ckpt.bin instead of a checkpoint, and goes on from the
+--  iteration after the last one done, to max_iters, or for n more with
+--  -iters n.  It goes on in the windows too, where train.py's reseeded
+--  iterator would read them from the first again (the user's choice):
+--  iteration K reads windows K * n + 1 .. (K + 1) * n, so a run stopped
+--  and resumed computes what one run does, bit for bit.
 --  -dump writes, into <dir>, each window's loss and each iteration's
---  exact learning rate and norm to standard output, and as float32 files
---  in the checkpoint's order: iter<k>.g_raw.bin, the gradient before
---  clipping, iter<k>.g.bin after, and iter<k>.p.bin, .m.bin and .v.bin,
---  the weights and moments after the step (scripts/check.ps1, piece
---  "training").
+--  exact learning rate and norm, and each evaluation's losses, to
+--  standard output, and as float32 files in the checkpoint's order:
+--  iter<k>.g_raw.bin, the gradient before clipping, iter<k>.g.bin after,
+--  and iter<k>.p.bin, .m.bin and .v.bin, the weights and moments after
+--  the step (scripts/check.ps1, piece "training").
 --
 --  -j sets how many tasks run at once (by default, one per processor);
 --  standard output is the same whatever it is.
@@ -112,13 +128,15 @@ procedure Llamada_Train is
          & " [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train train <checkpoint.bin> <shard.bin>"
-         & " <windows.txt> [--<setting>=<value> ...]"
+         & " <windows.txt> [<val.bin> <val_windows.txt>]"
          & ASCII.LF
-         & "                           [-iters <n>] [-save] [-dump <dir>]"
-         & " [-matmul exact|tf32x3] [-j <tasks>]"
+         & "                           [--<setting>=<value> ...]"
+         & " [-iters <n>] [-save] [-dump <dir>]"
+         & ASCII.LF
+         & "                           [-matmul exact|tf32x3] [-j <tasks>]"
          & ASCII.LF
          & "       llamada_train train <shard.bin> <windows.txt>"
-         & " --init_from=resume [...]");
+         & " [<val.bin> <val_windows.txt>] --init_from=resume [...]");
       Set_Exit_Status (Failure);
    end Usage;
 
@@ -344,7 +362,15 @@ procedure Llamada_Train is
    end Hex;
 
    --  From: a checkpoint, or with Resume, a saved one (ckpt.bin).
-   procedure Train_Loop (From, Shard, Windows : String; Resume : Boolean) is
+   --  Val_Shard and Val_Windows: the validation split, or "" for none.
+   procedure Train_Loop
+     (From, Shard, Windows, Val_Shard, Val_Windows : String;
+      Resume                                      : Boolean)
+   is
+      use type Llamada.Real;
+
+      Evaluating : constant Boolean := Val_Shard /= "";
+
       Cfg : constant Llamada.Model.Config :=
         (if Resume then Llamada.Model.Read_Saved_Config (From)
          else Llamada.Model.Read_Config (From));
@@ -395,6 +421,34 @@ procedure Llamada_Train is
                Set.Decay_LR := False;
             elsif Name = "decay_lr" then
                raise Setting_Error with S & ": decay_lr is True or False";
+            elsif (Name = "eval_interval" or else Name = "eval_iters"
+                   or else Name = "eval_only"
+                   or else Name = "always_save_checkpoint")
+              and then not Evaluating
+            then
+               raise Setting_Error with
+                 S & ": evaluating needs the validation shard and its"
+                 & " windows (<val.bin> <val_windows.txt> after"
+                 & " <windows.txt>)";
+            elsif Name = "eval_interval" then
+               Set.Eval_Interval := Positive'Value (Value);
+            elsif Name = "eval_iters" then
+               Set.Eval_Iters := Positive'Value (Value);
+            elsif Name = "eval_only" and then Value = "True" then
+               Set.Eval_Only := True;
+            elsif Name = "eval_only" and then Value = "False" then
+               Set.Eval_Only := False;
+            elsif Name = "eval_only" then
+               raise Setting_Error with S & ": eval_only is True or False";
+            elsif Name = "always_save_checkpoint" and then Value = "True"
+            then
+               Set.Always_Save_Checkpoint := True;
+            elsif Name = "always_save_checkpoint" and then Value = "False"
+            then
+               Set.Always_Save_Checkpoint := False;
+            elsif Name = "always_save_checkpoint" then
+               raise Setting_Error with
+                 S & ": always_save_checkpoint is True or False";
             elsif Name = "device" and then Value = "cpu" then
                Use_GPU := False;
             elsif Name = "device" and then Value = "cuda" then
@@ -448,7 +502,25 @@ procedure Llamada_Train is
       Space       : Loop_Of.Workspace_Ref;
       Ids         : Llamada.Data.Id_Array_Ref;
       Starts      : Llamada.Data.Start_Array_Ref;
+      Val_Ids     : Llamada.Data.Id_Array_Ref;
+      Val_Starts  : Llamada.Data.Start_Array_Ref;
       Max_Seq_Len : Positive;
+      --  train.py's best_val_loss.
+      Best        : Llamada.Real := Llamada.Model.First_Best_Val_Loss;
+
+      --  Refuse a windows file that holds fewer windows than an evaluation
+      --  reads from it.
+      procedure Need_Evaluated (File : String; Has : Natural) is
+         Reads : constant Long_Long_Integer :=
+           Long_Long_Integer (Set.Eval_Iters)
+           * Long_Long_Integer (Set.Batch_Size);
+      begin
+         if Long_Long_Integer (Has) < Reads then
+            raise Setting_Error with
+              File & ":" & Has'Image & " windows, but an evaluation reads"
+              & " the first" & Reads'Image & " (eval_iters * batch_size)";
+         end if;
+      end Need_Evaluated;
    begin
       for S of Setting loop
          Apply (S);
@@ -467,8 +539,19 @@ procedure Llamada_Train is
            Windows & ": windows of" & Max_Seq_Len'Image
            & " positions, but the model's context is" & Cfg.Seq_Len'Image;
       end if;
+      if Evaluating then
+         Need_Evaluated (Windows, Starts'Length);
+         Llamada.Data.Read_Windows (Val_Windows, Max_Seq_Len, Val_Starts);
+         if Max_Seq_Len /= Cfg.Seq_Len then
+            raise Llamada.Data.Format_Error with
+              Val_Windows & ": windows of" & Max_Seq_Len'Image
+              & " positions, but the model's context is"
+              & Cfg.Seq_Len'Image;
+         end if;
+         Need_Evaluated (Val_Windows, Val_Starts'Length);
+      end if;
       if Resume then
-         Loop_Of.Load_Saved (From, W, State, Rope);
+         Loop_Of.Load_Saved (From, W, State, Rope, Best);
          Put_Line
            (Standard_Error,
             "resuming from " & From & " after" & State.Step'Image
@@ -487,6 +570,10 @@ procedure Llamada_Train is
          Runs    : constant Natural :=
            (if Iters_Set then Iters
             else Natural'Max (1, Set.Max_Iters + 1 - Done));
+         --  eval_only stops at iteration 0, before its step.
+         Steps   : constant Natural :=
+           (if Evaluating and then Set.Eval_Only and then Done = 0 then 0
+            else Runs);
          Tasks   : constant Positive := Positive'Min (Workers, Per);
          --  Every position of every window of an iteration: the loss's
          --  mean over a micro-step's batch, divided by
@@ -494,14 +581,17 @@ procedure Llamada_Train is
          Count   : constant Positive := Per * Cfg.Seq_Len;
          Dumping : constant Boolean := not Dump_Dir.Is_Empty;
       begin
-         if Runs > 0 and then Starts'Length < (Done + Runs) * Per then
+         if Steps > 0 and then Starts'Length < (Done + Steps) * Per then
             raise Setting_Error with
               Windows & ":" & Starts'Length'Image & " windows, but"
               & " iterations" & Done'Image & " to"
-              & Natural'Image (Done + Runs - 1) & ", of" & Per'Image
-              & " each, read" & Positive'Image ((Done + Runs) * Per);
+              & Natural'Image (Done + Steps - 1) & ", of" & Per'Image
+              & " each, read" & Positive'Image ((Done + Steps) * Per);
          end if;
          Llamada.Data.Read_Shard (Shard, Ids);
+         if Evaluating then
+            Llamada.Data.Read_Shard (Val_Shard, Val_Ids);
+         end if;
          Tr.Allocate_Gradients (W, G);
          if Use_GPU then
             Llamada.GPU.Open;
@@ -511,8 +601,52 @@ procedure Llamada_Train is
             Refuse_CPU_Matmul;
          end if;
          Loop_Of.Allocate (W, Tasks, Space, On_GPU => Use_GPU);
+         if not Evaluating then
+            Put_Line
+              (Standard_Error,
+               "llamada_train: not evaluating: no validation shard and"
+               & " windows given");
+         end if;
 
          for It in Done .. Done + Runs - 1 loop
+            --  train.py's evaluation, before the iteration's step.
+            if Evaluating and then It mod Set.Eval_Interval = 0 then
+               declare
+                  Began : constant Duration := Seconds;
+                  Train : Llamada.Real;
+                  Val   : Llamada.Real;
+                  Dir   : constant String := Setting_Value ("out_dir", "out");
+               begin
+                  Loop_Of.Estimate_Loss
+                    (Set, W, Ids.all, Starts.all, Space.all, Tasks, Train,
+                     On);
+                  Loop_Of.Estimate_Loss
+                    (Set, W, Val_Ids.all, Val_Starts.all, Space.all, Tasks,
+                     Val, On);
+                  Put_Line ("step " & Trim (It'Image) & ": train loss "
+                            & Fixed_4 (Long_Float (Train)) & ", val loss "
+                            & Fixed_4 (Long_Float (Val)));
+                  if Dumping then
+                     Put_Line ("iter " & Trim (It'Image) & " eval train "
+                               & Hex (Long_Float (Train)) & " val "
+                               & Hex (Long_Float (Val)));
+                  end if;
+                  Put_Line
+                    (Standard_Error,
+                     "step" & It'Image & ": evaluated"
+                     & Positive'Image (2 * Set.Eval_Iters * Set.Batch_Size)
+                     & " windows in" & Duration'Image (Seconds - Began)
+                     & " s");
+                  if Val < Best or else Set.Always_Save_Checkpoint then
+                     Best := Val;
+                     if It > 0 then
+                        Put_Line ("saving checkpoint to " & Dir);
+                        Loop_Of.Save (Dir, W, State, Rope, Best);
+                     end if;
+                  end if;
+               end;
+            end if;
+            exit when It = 0 and then Evaluating and then Set.Eval_Only;
             declare
                First   : constant Positive := Starts'First + It * Per;
                Batch   : Llamada.Data.Start_Array renames
@@ -581,7 +715,7 @@ procedure Llamada_Train is
             declare
                Dir : constant String := Setting_Value ("out_dir", "out");
             begin
-               Loop_Of.Save (Dir, W, State, Rope);
+               Loop_Of.Save (Dir, W, State, Rope, Best);
                Put_Line
                  (Standard_Error,
                   "saved model.bin and ckpt.bin in " & Dir & " after"
@@ -590,8 +724,8 @@ procedure Llamada_Train is
          else
             Put_Line
               (Standard_Error,
-               "llamada_train: the trained weights are not saved (-save"
-               & " saves them)");
+               "llamada_train: the weights after" & State.Step'Image
+               & " iterations are not saved (-save saves them)");
          end if;
       end;
    end Train_Loop;
@@ -665,18 +799,30 @@ begin
    then
       --  train.py's resume takes the model from out_dir, not from a file
       --  of the command line's.
-      if Natural (Positional.Length) = 4 then
-         raise Setting_Error with
-           "--init_from=resume takes the model from "
-           & Saved_Checkpoint & ": give no checkpoint";
-      elsif Natural (Positional.Length) /= 3 then
-         raise Usage_Error;
-      end if;
-      Train_Loop
-        (Saved_Checkpoint, Positional (2), Positional (3), Resume => True);
+      case Natural (Positional.Length) is
+         when 3 =>
+            Train_Loop
+              (Saved_Checkpoint, Positional (2), Positional (3), "", "",
+               Resume => True);
+         when 5 =>
+            Train_Loop
+              (Saved_Checkpoint, Positional (2), Positional (3),
+               Positional (4), Positional (5), Resume => True);
+         when 4 | 6 =>
+            raise Setting_Error with
+              "--init_from=resume takes the model from "
+              & Saved_Checkpoint & ": give no checkpoint";
+         when others =>
+            raise Usage_Error;
+      end case;
    elsif Natural (Positional.Length) = 4 and then Positional (1) = "train" then
       Train_Loop
-        (Positional (2), Positional (3), Positional (4), Resume => False);
+        (Positional (2), Positional (3), Positional (4), "", "",
+         Resume => False);
+   elsif Natural (Positional.Length) = 6 and then Positional (1) = "train" then
+      Train_Loop
+        (Positional (2), Positional (3), Positional (4), Positional (5),
+         Positional (6), Resume => False);
    else
       raise Usage_Error;
    end if;

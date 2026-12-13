@@ -2,11 +2,14 @@ with Ada.Directories;
 with Ada.Real_Time;
 with Ada.Streams.Stream_IO;
 
+with Llamada.Evaluation;
 with Llamada.Parallel_For;
 
 package body Llamada.Trainer is
 
    use T.E.S;
+
+   package Eval is new Llamada.Evaluation (T);
 
    procedure Allocate
      (W       : T.E.Weights;
@@ -197,6 +200,47 @@ package body Llamada.Trainer is
       end loop;
    end Batch_Gradient;
 
+   procedure Estimate_Loss
+     (S       : Settings;
+      W       : T.E.Weights;
+      Ids     : Data.Id_Array;
+      Starts  : Data.Start_Array;
+      Space   : in out Workspace;
+      Workers : Positive;
+      Mean    : out Real;
+      On      : access constant T.Device_Weights := null)
+   is
+      N      : constant Positive := S.Eval_Iters * S.Batch_Size;
+      Losses : Loss_Array (1 .. N);
+      --  Parallel_For runs no more tasks than windows.
+      Tasks  : constant Positive := Positive'Min (Workers, N);
+      Sum    : Long_Float := 0.0;
+
+      procedure Work (Item : Positive; Worker : Positive) is
+      begin
+         Eval.Window_Loss
+           (W, Space.Tasks (Worker).A, Ids, Starts,
+            Starts'First + (Item - 1), Losses (Item), On);
+      end Work;
+
+      procedure Run_All is new Llamada.Parallel_For (Work);
+   begin
+      Run_All (N, Tasks);
+      for K in 1 .. S.Eval_Iters loop
+         declare
+            First : constant Positive := (K - 1) * S.Batch_Size + 1;
+            Batch : Long_Float := 0.0;
+         begin
+            for B in First .. First + S.Batch_Size - 1 loop
+               Batch := Batch + Long_Float (Losses (B));
+            end loop;
+            --  losses[k] = loss.item (): the batch's mean, as a float.
+            Sum := Sum + Long_Float (Real (Batch / Long_Float (S.Batch_Size)));
+         end;
+      end loop;
+      Mean := Real (Sum / Long_Float (S.Eval_Iters));
+   end Estimate_Loss;
+
    function Learning_Rate (S : Settings; Iter : Natural) return Long_Float is
      (if S.Decay_LR
       then T.Learning_Rate
@@ -242,7 +286,8 @@ package body Llamada.Trainer is
      (Dir   : String;
       W     : T.E.Weights;
       State : T.Optimizer_State;
-      Rope  : Vector_Access)
+      Rope  : Vector_Access;
+      Best  : Real)
    is
       package SIO renames Ada.Streams.Stream_IO;
 
@@ -265,7 +310,7 @@ package body Llamada.Trainer is
       T.E.Write_Checkpoint (F, W, Rope);
       SIO.Close (F);
       SIO.Create (F, SIO.Out_File, Saved_Path & ".bin.tmp");
-      Model.Write_Saved_Prefix (F, State.Step);
+      Model.Write_Saved_Prefix (F, State.Step, Best);
       T.E.Write_Checkpoint (F, W, Rope);
       T.E.Write_Tensors (F, State.M);
       T.E.Write_Tensors (F, State.V);
@@ -284,14 +329,15 @@ package body Llamada.Trainer is
      (Path  : String;
       W     : out T.E.Weights;
       State : out T.Optimizer_State;
-      Rope  : out Vector_Access)
+      Rope  : out Vector_Access;
+      Best  : out Real)
    is
       use type Model.Config;
       R    : Model.Reader;
       Cfg  : Model.Config;
       Done : Natural;
    begin
-      Model.Open_Saved (R, Path, Cfg, Done);
+      Model.Open_Saved (R, Path, Cfg, Done, Best);
       if Cfg /= T.E.S.Cfg then
          raise Model.Format_Error with
            Path & ": not the model these shapes were made for";

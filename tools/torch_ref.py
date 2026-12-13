@@ -971,14 +971,16 @@ def optimizer(checkpoint, ours_text, d):
 # ---------------------------------------------------------------- training
 
 def train_config(overrides):
-    """The settings train.py's loop uses (lines 39-72), with lr_decay_iters
-    = max_iters and min_lr = 0.0 as lines 82-83 fix them, overridden as
-    configurator.py overrides them (lines 28-47): --key=value, the value
-    through literal_eval, its type the default's."""
+    """The settings train.py's loop and evaluation use (lines 39-72),
+    with lr_decay_iters = max_iters and min_lr = 0.0 as lines 82-83 fix
+    them, overridden as configurator.py overrides them (lines 28-47):
+    --key=value, the value through literal_eval, its type the default's."""
     from ast import literal_eval
     config = dict(batch_size=128, gradient_accumulation_steps=4, learning_rate=5e-4,
                   max_iters=100000, weight_decay=1e-1, beta1=0.9, beta2=0.95,
-                  grad_clip=1.0, decay_lr=True, warmup_iters=1000)
+                  grad_clip=1.0, decay_lr=True, warmup_iters=1000,
+                  eval_interval=2000, eval_iters=100, eval_only=False,
+                  always_save_checkpoint=False)
     for arg in overrides:
         assert arg.startswith('--')
         key, val = arg.split('=')
@@ -1004,7 +1006,8 @@ def relerr(ours, exact):
             float(np.max(np.abs(ours - exact)) / scale_max) if scale_max else 0.0)
 
 
-def training(checkpoint, coefficients, shard, windows_file, ours_text, d, *overrides):
+def training(checkpoint, coefficients, shard, windows_file, val_shard, val_windows,
+             ours_text, d, *overrides):
     """What `llamada_train train -dump` computes, iteration by iteration,
     each from llamada's own state before it (its weights and moments, as
     llamada wrote them): train.py's micro-steps (lines 268-282) on model.py
@@ -1012,9 +1015,12 @@ def training(checkpoint, coefficients, shard, windows_file, ours_text, d, *overr
     the windows PretokDataset yields in that order (lines 210-223), give
     the exact gradient before clipping and each window's loss; clipping
     and the AdamW step as in optimizer(), on llamada's own gradient; the
-    learning rate from train.py's get_lr. The settings are train.py's with
-    the --key=value overrides, read as its configurator reads them. Prints
-    the errors; scripts/check.ps1 holds the tolerances."""
+    learning rate from train.py's get_lr. With the validation split
+    (val_shard, val_windows), its evaluation (lines 240-266): where it
+    evaluates, estimate_loss on the same model in float64, and whether it
+    saves. The settings are train.py's with the --key=value overrides,
+    read as its configurator reads them. Prints the errors; scripts/
+    check.ps1 holds the tolerances."""
     import copy
     cfg = train_config(overrides)
     batch_size, accum = cfg["batch_size"], cfg["gradient_accumulation_steps"]
@@ -1032,26 +1038,51 @@ def training(checkpoint, coefficients, shard, windows_file, ours_text, d, *overr
     p64 = named_params(model64)
 
     # the windows, as PretokDataset cuts them, and train.py's batches of them
-    with open(windows_file, encoding="ascii") as f:
-        lines = f.read().split("\n")
-    max_seq_len = int(lines[0].split()[1])
-    starts = [int(s) for s in lines[1:] if s]
-    m = np.memmap(shard, dtype=np.uint16, mode="r")
+    def read_windows(path):
+        with open(path, encoding="ascii") as f:
+            lines = f.read().split("\n")
+        return int(lines[0].split()[1]), [int(s) for s in lines[1:] if s]
 
-    def window(k):
-        start = starts[k]
+    max_seq_len, starts = read_windows(windows_file)
+    m = np.memmap(shard, dtype=np.uint16, mode="r")
+    val_seq_len, val_starts = read_windows(val_windows)
+    assert val_seq_len == max_seq_len
+    vm = np.memmap(val_shard, dtype=np.uint16, mode="r")
+
+    def cut(mm, st, k):
+        start = st[k]
         end = start + max_seq_len + 1
-        chunk = torch.from_numpy((m[start:end]).astype(np.int64))
+        chunk = torch.from_numpy((mm[start:end]).astype(np.int64))
         return chunk[:-1], chunk[1:]
 
-    def iter_batches():  # Task.iter_batches: batch_size windows stacked
+    def iter_batches(mm=m, st=starts):  # Task.iter_batches: batch_size windows stacked
         k = 0
         while True:
-            xs, ys = zip(*(window(k + b) for b in range(batch_size)))
+            xs, ys = zip(*(cut(mm, st, k + b) for b in range(batch_size)))
             yield torch.stack(xs), torch.stack(ys)
             k += batch_size
 
     train_batch_iter = iter_batches()
+
+    def estimate_loss(params):
+        """train.py's estimate_loss (lines 216-231) at the weights params,
+        in float64: for each split an iterator from its first batch,
+        eval_iters batches, model.py's loss on each (raw_model.last_loss),
+        their mean (math.fsum)."""
+        with torch.no_grad():
+            for n, prm in p64.items():
+                prm.copy_(torch.tensor(params[n], dtype=torch.float64))
+        out = {}
+        for split, mm, st in (("train", m, starts), ("val", vm, val_starts)):
+            batch_iter = iter_batches(mm, st)
+            losses = []
+            for k in range(cfg["eval_iters"]):
+                X, Y = next(batch_iter)
+                with torch.no_grad(), Patched():
+                    model64(X, Y)
+                losses.append(float(model64.last_loss))
+            out[split] = math.fsum(losses) / len(losses)
+        return out
 
     ours = [l.split() for l in open(ours_text)]
     # "iter <it> window <k> start <s> loss <l>", keyed by (it, k)
@@ -1061,6 +1092,17 @@ def training(checkpoint, coefficients, shard, windows_file, ours_text, d, *overr
 
     def hexval(h):
         return struct.unpack(">d", bytes.fromhex(h))[0]
+
+    # "iter <it> eval train <hex> val <hex>", and whether a "saving
+    # checkpoint to" line came after it
+    ours_eval, ours_saved, last = {}, set(), None
+    for w in ours:
+        if w[:1] == ["iter"] and w[2] == "eval":
+            last = int(w[1])
+            ours_eval[last] = {"train": hexval(w[4]), "val": hexval(w[6])}
+        elif w[:2] == ["saving", "checkpoint"]:
+            ours_saved.add(last)
+    best_val_loss = 1e9  # train.py's, line 145
 
     def files(name):
         return dict(read_gradients(f"{d}/{name}.bin", model32, shared))
@@ -1088,6 +1130,22 @@ def training(checkpoint, coefficients, shard, windows_file, ours_text, d, *overr
     start = {"p": weights, "m": zeros, "v": zeros}
     first_window = 1
     for it in sorted(ours_step):
+        # the evaluation, at the top of the iteration (lines 240-266)
+        evaluates = it % cfg["eval_interval"] == 0
+        print(f"evaluated {it} ours {int(it in ours_eval)} theirs {int(evaluates)}")
+        if evaluates and it in ours_eval:
+            losses = estimate_loss(start["p"])
+            for split in ("train", "val"):
+                print(f"eval {it} {split} ours {ours_eval[it][split]!r} exact {losses[split]!r}")
+            # train.py's line (line 244), its losses llamada's: Python's formatting
+            print(f"format {it} step {it}: train loss {ours_eval[it]['train']:.4f}, "
+                  f"val loss {ours_eval[it]['val']:.4f}")
+            better = losses["val"] < best_val_loss
+            saved = (better or cfg["always_save_checkpoint"]) and it > 0
+            print(f"saved {it} ours {int(it in ours_saved)} theirs {int(saved)} "
+                  f"better {int(better)} gap {abs(losses['val'] - best_val_loss)!r}")
+            if better or cfg["always_save_checkpoint"]:
+                best_val_loss = losses["val"]
         micro = [next(train_batch_iter) for _ in range(accum)]
         exact, losses = gradient_at(start["p"], micro)
         for j, l in enumerate(losses):
@@ -1183,7 +1241,7 @@ if __name__ == "__main__":
         optimizer(*sys.argv[2:])
     elif len(sys.argv) == 5 and sys.argv[1] == "validation":
         validation(*sys.argv[2:])
-    elif len(sys.argv) >= 8 and sys.argv[1] == "training":
+    elif len(sys.argv) >= 10 and sys.argv[1] == "training":
         training(*sys.argv[2:])
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"

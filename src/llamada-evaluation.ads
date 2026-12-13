@@ -9,8 +9,26 @@ generic
 package Llamada.Evaluation is
 
    use type T.E.Layer_Array_Ref;
+   use type T.Layer_Activations_Ref;
 
    type Loss_Array is array (Positive range <>) of Real;
+
+   --  Mean is the loss of the window at Starts (K) of Ids, as
+   --  Window_Losses computes it, with A's room (allocated; on the GPU,
+   --  with On, its own workspace there).  Raises Data.Format_Error as
+   --  Window_Losses does.  Llamada.Trainer's Estimate_Loss calls it with
+   --  its tasks' activations.
+   procedure Window_Loss
+     (W      : T.E.Weights;
+      A      : in out T.Activations;
+      Ids    : Data.Id_Array;
+      Starts : Data.Start_Array;
+      K      : Positive;
+      Mean   : out Real;
+      On     : access constant T.Device_Weights := null)
+     with Pre => K in Starts'Range
+                 and then W.Layers /= null
+                 and then A.Layers /= null;
 
    --  Losses (K) is the loss of the window at Starts (K) of Ids: T.Loss's
    --  Mean (the mean of F.cross_entropy over its positions) after

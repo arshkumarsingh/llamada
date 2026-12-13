@@ -203,11 +203,19 @@ it, then stop for the user's review before starting the next.
   over from the file it started from, so a model saved untouched writes
   that file back) and `ckpt.bin`, llamada's own form of `ckpt.pt`
   (`Model.Saved_Magic`, a version, one count of iterations done that is
-  also AdamW's step, `model.bin`'s bytes, the moments). Change its layout
-  only with a new `Saved_Version`. Resuming goes on in the windows where
-  `train.py` would replay them (the user's choice), so a resumed run must
-  write one run's bytes (pieces `training` and `tf32`). C: is short of
-  room: a check deletes the big files it makes once they compare equal.
+  also AdamW's step, `best_val_loss`, `model.bin`'s bytes, the moments).
+  Change its layout only with a new `Saved_Version` (2 since
+  `best_val_loss`; older ones are refused). Resuming goes on in the
+  windows where `train.py` would replay them (the user's choice), so a
+  resumed run must write one run's bytes (pieces `training` and `tf32`).
+  `train` evaluates (`train.py`'s `estimate_loss`, on the trainer's own
+  task activations, and its saves) only when given the validation shard
+  and windows, and refuses the evaluation settings without them; `-save`
+  stays beside `train.py`'s save points (both the user's choice). Each
+  save decision the check relies on is pinned by the data, as clipping
+  is: the validation loss rises at iteration 1 by more than twice the
+  bound, by torch's account. C: is short of room: a check deletes the big
+  files it makes once they compare equal.
 - Tasks go through `Llamada.Parallel_For`: each item's result in its own
   place, combined in item order afterwards, each task with its own
   scratch (its own `Activations`), the weights shared read-only, so the

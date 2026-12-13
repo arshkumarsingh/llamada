@@ -91,11 +91,15 @@ against 66 with the exact kernels and 607 on the CPU (each run once).
 And a run can be saved and resumed: `-save` writes `train.py`'s two
 files into `out_dir`, `model.bin` in `run.c`'s format (which `run.c`
 reads, printing what `llamada` prints from it) and `ckpt.bin`, llamada's
-form of `ckpt.pt` (the iterations done, the weights and AdamW's moments);
-`--init_from=resume` goes on from it, and a run stopped and resumed
-writes what one run writes, byte for byte, on the CPU and on the tensor
-cores (the `training` and `tf32` checks). Next: evaluating during a run,
-and the long runs.
+form of `ckpt.pt` (the iterations done, `best_val_loss`, the weights and
+AdamW's moments); `--init_from=resume` goes on from it, and a run stopped
+and resumed writes what one run writes, byte for byte, on the CPU and on
+the tensor cores (the `training` and `tf32` checks). And, given the
+validation shard, a run evaluates as `train.py` does: `estimate_loss`
+every `eval_interval` iterations, within 2e-4 of `model.py`'s in float64
+(it comes within 1e-7, and 1.7e-7 on the tensor cores), saving where
+`train.py` saves. Next: training
+data past `data26`, and the long runs.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -119,14 +123,14 @@ OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst 
 OK   optimizer 470 learning rates, norms and tensors within bounds of torch in float64 (worst at 0.76 of its bound); torch's own float32 AdamW at 0.73
 OK   stories  312 stories, 65065 ids match run.c's encode() byte for byte, with 1 and 8 tasks
 OK   validation 8 window losses and their mean within 1.2e-5 of model.py's; one task gives the same bits as eight
-OK   training 602 losses, gradients, norms, rates and steps of two iterations within bounds of model.py and torch in float64 (worst at 0.87 of its bound); the step moved the gradient 9.1e-1; one task gives the same bits as three; saved and resumed, the same bits as one run, model.bin the trained weights in run.c's format (run.c prints what llamada does from it), a model saved untouched its own file (tied and untied), and six bad starts refused
+OK   training 625 losses, gradients, norms, rates, steps and evaluations of two iterations within bounds of model.py and torch in float64 (worst at 0.87 of its bound); the step moved the gradient 9.1e-1; one task gives the same bits as three; evaluated and saved where train.py does (always_save_checkpoint, an improvement, an equal loss, eval_interval, eval_only, at iteration 0 only); saved and resumed, the same bits as one run, model.bin the trained weights in run.c's format (run.c prints what llamada does from it), a model saved untouched its own file (tied and untied), and twelve bad starts refused
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
 OK   gpu      49479 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU); 17129 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
-OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 594 training values within their bounds (worst at 0.80), one task the same bits as three, saved and resumed the same bits as one run
+OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 611 training values within their bounds (worst at 0.80), one task the same bits as three, evaluated and saved where train.py does, saved and resumed the same bits as one run
 ```
 
 The pieces run four at a time (`-Jobs`, 1 for one after another), each
@@ -243,8 +247,14 @@ loaded in   24 ms
      `ckpt.bin`, the weights, AdamW's moments and the iterations done;
      `--init_from=resume` goes on from it, a resumed run the same bits as
      one run (both builds; on the CPU and the tensor cores)
-   - [ ] Training runs on TinyStories on the GPU (evaluation during the
-     run, checkpoints saved as `train.py` saves them)
+   - [x] Evaluation during a run: `train.py`'s `estimate_loss` on both
+     splits every `eval_interval` iterations, within bounds of `model.py`
+     in float64, and its saves (`always_save_checkpoint`, `eval_only`,
+     `best_val_loss` carried through `ckpt.bin`), when given the
+     validation shard (both builds; on the CPU and the tensor cores, and
+     the GPU's bytes the CPU's)
+   - [ ] Training runs on TinyStories on the GPU (data past `data26`, the
+     long runs)
 
 ## How it is checked
 
@@ -458,29 +468,64 @@ loaded in   24 ms
   gradients are added in window order, each as its turn comes, so the
   sum doesn't depend on which task finished first. The piece passes on
   stories15M and, once, on an untied copy whose classifier is a copy of
-  the embedding (611 comparisons, the classifier's among them, with the
-  saving and resuming below).
-- **Saving and resuming.** The `training` piece's one-task run also
-  saves (`-save`) after its iteration. Its `model.bin` must be the
-  checkpoint's header and RoPE tables with that iteration's weights
-  (`iter0.p.bin`) in their places; `run.c` skips the tables, so only this
-  comparison sees them. Its `ckpt.bin` must be the count 1, those bytes
-  and the moments (`iter0.m.bin`, `.v.bin`). `run.c` must print from that
-  `model.bin` what `llamada` prints. A run resumed from it
+  the embedding (634 comparisons, the classifier's among them, with
+  the saving, resuming and evaluating below).
+- **Saving and resuming.** The `training` piece's one-task run, given
+  no validation data, also saves (`-save`) after its iteration. Its
+  `model.bin` must be the checkpoint's header and RoPE tables with that
+  iteration's weights (`iter0.p.bin`) in their places; `run.c` skips the
+  tables, so only this comparison sees them. Its `ckpt.bin` must be the
+  count 1, `best_val_loss` 1e9 (`train.py`'s before an evaluation), those
+  bytes and the moments (`iter0.m.bin`, `.v.bin`). `run.c` must print
+  from that `model.bin` what `llamada` prints. A run resumed from it
   (`--init_from=resume`) for one iteration must write iteration 1's
   gradients, weights, moments and lines as the run of two did, byte for
   byte, and save over the files it resumed from: its `model.bin` with
   iteration 1's weights and the tables carried through `ckpt.bin`, its
-  `ckpt.bin` the count 2, those and iteration 1's moments, and no `.tmp`
-  file left. The `tf32` piece does the same on the tensor cores. Then a model
-  saved untouched (`-iters 0 -save`) must write back the file it came
-  from, tied and untied, its `ckpt.bin` the count 0, those bytes and zero
-  moments. And six starts must each be refused with its own line of
-  `llamada_train`'s, the run's settings otherwise valid: no `ckpt.bin`, a
-  truncated one, `run.c`'s checkpoint as one, one with a second moment
-  below 0 (AdamW takes their square roots, and a trace would follow),
-  `--init_from=scratch`, and a checkpoint given with
-  `--init_from=resume`.
+  `ckpt.bin` the count 2, iteration 1's val loss, those weights and
+  iteration 1's moments, and no `.tmp` file left. The `tf32` piece does
+  the same on the tensor cores. Then a model saved untouched (`-iters 0
+  -save`) must write back the file it came from, tied and untied, its
+  `ckpt.bin` the count 0, those bytes and zero moments. And twelve starts
+  must each be refused with its own line of `llamada_train`'s, the run's
+  settings otherwise valid: no `ckpt.bin`, a truncated one, `run.c`'s
+  checkpoint as one, one of version 1 (no `best_val_loss`), one whose
+  `best_val_loss` is a NaN and one whose is infinite (either would end in
+  a trace in a development build), one with a second moment below 0
+  (AdamW takes their square roots, and a trace would follow), `--init_from=scratch`, a
+  checkpoint given with `--init_from=resume`, an evaluation setting
+  without validation data, and training or validation windows fewer than
+  an evaluation reads.
+- **Evaluating during a run.** The same piece gives the run of two five
+  validation windows `tinystories_ref.py windows` picks from its shard,
+  and evaluates at both iterations (two batches of two windows of each
+  split) with `always_save_checkpoint`. `torch_ref.py training` runs
+  `train.py`'s `estimate_loss` on `model.py` in float64 at llamada's
+  weights before each iteration's step, and each loss must be within
+  2e-4 of it (the bound of the window losses it is a mean of; they come
+  within 1e-7), each "step" line what Python's format prints from them,
+  the run evaluating and saving where `train.py` would (never at
+  iteration 0). The validation loss must rise at iteration 1 (step 0's
+  rate, 5e-4, overfits the windows it reads: 1.231 to 1.729), by more
+  than twice the bound, so that llamada's comparison can't go the other way,
+  the save at 1 is `always_save_checkpoint`'s (`best_val_loss` then the
+  worse loss, as `train.py` sets it), and an evaluation of stale weights
+  would show. That save must be the count 1, iteration 1's val loss,
+  iteration 0's weights and moments. A run with `eval_only`, one task,
+  must print iteration 0's evaluation as the two-task run did, and
+  nothing more, and save (`-save`) the checkpoint untouched with that val
+  loss. Three runs resumed at once for iteration 1: the one above, from
+  the one-task run's save (`best_val_loss` 1e9, so its evaluation
+  improves on it and saves without `always_save_checkpoint`; its lines
+  from "step 1" on as the run of two's); one from the run of two's save,
+  without `always_save_checkpoint`, which meets the val loss it saved and
+  must not save (only "<" improves, and `best_val_loss` must come back
+  from `ckpt.bin`); and one from the same save with `eval_interval` 2
+  and `eval_only`, which must not evaluate, and must train (`train.py`
+  reads `eval_only` only at iteration 0). In the `gpu` piece, both
+  models' training runs evaluate at both iterations, the second after
+  the device's weights are refreshed, and the GPU's must print the CPU's
+  lines.
 - **The GPU, against run.c.** The `gpu` piece runs `Llamada.GPU`'s matmul
   on the `kernels` piece's matmul cases (both tokens' embedding rows
   through every weight shape, the attention norm's output into Wq, Wq on
@@ -1150,8 +1195,9 @@ setting, `out` by default): `model.bin`, the weights in `run.c`'s format
 as `train.py`'s `model_export` writes it (the RoPE tables, which `run.c`
 skips, carried over from the checkpoint it started from), and
 `ckpt.bin`, llamada's form of `train.py`'s `ckpt.pt`: the iterations done
-(AdamW's steps), the weights and AdamW's two moments, 182 MB for
-stories15M. Each is written under a `.tmp` name, then put in the last
+(AdamW's steps), `best_val_loss`, the weights and AdamW's two moments,
+182 MB for stories15M (version 2: version 1, without `best_val_loss`, is
+refused). Each is written under a `.tmp` name, then put in the last
 one's place: a run stopped while writing leaves the last one whole, and
 one stopped between deleting it and the rename leaves the new one, whole,
 under the `.tmp` name (rename it to resume).
@@ -1171,10 +1217,35 @@ It goes on in the windows too: iteration K reads windows K·n + 1 to
 (K + 1)·n of the list, resumed or not, so a run stopped and resumed
 computes what one run does, bit for bit. `train.py` instead builds its
 data iterator again with the same seed, so a resumed run reads the
-windows from the first again; going on was the user's choice. And
-`train.py` saves only when it evaluates (and the validation loss has
-improved, or with `always_save_checkpoint`), never when it stops;
-`-save` is llamada's, until the evaluation comes.
+windows from the first again; going on was the user's choice.
+
+Given the validation shard and its windows after the training windows,
+`train` evaluates as `train.py` does. At each iteration whose number is a
+multiple of `eval_interval` (2,000), before its step, it runs
+`estimate_loss`: the mean loss of `eval_iters` (100) batches of
+`batch_size` windows of each split, the first ones listed, since
+`train.py` starts both splits' iterators again for each evaluation (the
+train split's from its first batch, wherever training has got to). It
+prints `train.py`'s line, `step <k>: train loss <l>, val loss <l>`.
+When the val loss is below `best_val_loss`, or with
+`always_save_checkpoint`, that loss becomes `best_val_loss` and, after
+iteration 0, the run saves as `-save` does ("saving checkpoint to
+..."). `eval_only` stops the run after iteration 0's evaluation; as in
+`train.py`, it is read only there, so a resumed run trains. A resumed run
+starts with an evaluation when its first iteration is due one, as
+`train.py`'s does, and its `best_val_loss` comes from `ckpt.bin`. Here
+the run above with an evaluation every 50 iterations on 10 batches of
+each split, saving when the val loss improves:
+
+```powershell
+bin\llamada_train train models\stories15M.bin $d\data26.bin $d\train_windows100.txt $d\data00.bin $d\val_windows.txt --learning_rate=5e-5 --warmup_iters=10 --max_iters=1000 --eval_interval=50 --eval_iters=10 --device=cuda --out_dir=C:\llamada-data\run2 -iters 100
+```
+
+Without them, `train` doesn't evaluate, says so, and refuses the four
+evaluation settings; `train.py` always evaluates, at iteration 0 at
+least. Evaluating only when given the data was the user's choice, as was
+keeping `-save`: `train.py` saves only when it evaluates, so never its
+last iterations (its last save comes before the last step).
 
 `tinystories.py` encodes with sentencepiece (`tokenizer.model`);
 llamada encodes with `run.c`'s `encode()` (`tokenizer.bin`), the user's
@@ -1218,7 +1289,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | Path | What |
 | --- | --- |
 | `src/llamada.ads` | `Real` (IEEE binary32), `Vector`, row-major `Matrix`, `Token_Array`, `BOS`, `EOS` |
-| `src/llamada-model.ad[sb]` | `Config`, `Read_Config`, the tensor sequence (`Read_Tensors`) both loaders share, the untyped `Load`; writing `run.c`'s header and floats, and `ckpt.bin`'s prefix (`Open_Saved`) |
+| `src/llamada-model.ad[sb]` | `Config`, `Read_Config`, the tensor sequence (`Read_Tensors`) both loaders share, the untyped `Load`; writing `run.c`'s header and floats, and `ckpt.bin`'s prefix with `best_val_loss` (`Open_Saved`) |
 | `src/llamada-math.ad[sb]` | The one place math functions come from; their contracts are what the kernel proofs trust |
 | `src/llamada-generic_kernels.ad[sb]` | `RMS_Norm`, `Matmul`, `Softmax`, `Rope`, `Attention`, `SwiGLU`, the loss and every backward kernel, generic over index types |
 | `src/llamada-optimizer.ad[sb]` | AdamW's update of one element, as `torch.optim.AdamW` makes it, proved once in SPARK |
@@ -1228,12 +1299,12 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights`, their loader and writers (`Write_Checkpoint`, `run.c`'s format; `Write_Tensors`), `Run_State`, `Forward` |
 | `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, and `Backward`, each a step for every position before the next, on the CPU or wholly on the GPU, the activations kept there (`Device_Weights`, `Device_Activations`, `Device_Gradients`, typed by shape as records, so that no GPU operation is inherited with matrices of one type); `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
 | `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
-| `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss, in tasks |
+| `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss (`Window_Loss`), in tasks |
 | `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory, streams, copies and launches on them |
 | `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, the window's tokens, and its matmuls' `Precision`: exact, or 3xTF32 on the tensor cores); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting |
 | `src/llamada-gpu-step_ptx.ads` | The PTX of the training step's kernels other than the matmuls, one module, as they share `expf_cpu`: this CPU's `expf`, in double-double arithmetic |
 | `src/llamada-gpu-tf32_ptx.ad[sb]` | The tensor cores' matmul, in a module of its own (sm_80, so that the exact kernels still load on older GPUs): `tf32x3_mm`, one kernel for the forward matmul and both backward ones (their strides are parameters), 3xTF32 through `mma.sync.m16n8k8`, each 8 terms added in float to nearest; `tf32_reduce`, a split sum's chunks added in double |
-| `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order, on the GPU too), clipping, the rate and the AdamW step, with `train.py`'s settings; saving the run (`model.bin`, `ckpt.bin`) and resuming it |
+| `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order, on the GPU too), clipping, the rate and the AdamW step, with `train.py`'s settings; `estimate_loss` during a run, on the tasks' own activations; saving the run (`model.bin`, `ckpt.bin`) and resuming it |
 | `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
@@ -1243,10 +1314,10 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
-| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize`, `eval` and `train`, with `-save` and `--init_from=resume` (`bin/llamada_train`) |
+| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize`, `eval` and `train`, with `-save`, `--init_from=resume` and, given the validation shard, `train.py`'s evaluation and its saves (`bin/llamada_train`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code; `rope_coefficients`: `run.c`'s RoPE cosines and sines for the `backward` piece's oracle; and `pretokenize`, stories encoded by `run.c`'s `encode()` |
 | `tools/tinystories_ref.py` | What needs Python's own functions, lifted from `tinystories.py`: the stories out of a shard's JSON, and the windows `train.py`'s validation and training batches read |
-| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, the `validation` piece's window losses, and the `training` piece's iterations of `train.py`'s loop |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, the `validation` piece's window losses, and the `training` piece's iterations of `train.py`'s loop and its evaluations |
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |

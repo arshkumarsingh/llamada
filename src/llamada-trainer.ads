@@ -6,9 +6,10 @@ with Llamada.Training;
 --  train.py's training loop (lines 263-301), an iteration at a time: the
 --  gradient of the loss over Batch_Size * Gradient_Accumulation_Steps
 --  windows, its micro-steps each adding loss / gradient_accumulation_steps,
---  clipped by norm, then an AdamW step at get_lr's rate.  llamada_train's
---  "train" calls them in that order; scripts/check.ps1, piece "training",
---  checks each against model.py and torch in float64.
+--  clipped by norm, then an AdamW step at get_lr's rate; and its
+--  evaluation (estimate_loss, lines 216-231).  llamada_train's "train"
+--  calls them in that order; scripts/check.ps1, piece "training", checks
+--  each against model.py and torch in float64.
 generic
    with package T is new Llamada.Training (<>);
 package Llamada.Trainer is
@@ -18,7 +19,11 @@ package Llamada.Trainer is
 
    --  train.py's settings for the loop, named and defaulted as it names
    --  and defaults them.  Like train.py, lr_decay_iters is Max_Iters and
-   --  min_lr is 0; iterations run from 0 to Max_Iters.
+   --  min_lr is 0; iterations run from 0 to Max_Iters.  Its evaluation's
+   --  too: every Eval_Interval iterations, Eval_Iters batches of each
+   --  split; Eval_Only and Always_Save_Checkpoint are llamada_train's to
+   --  act on.  (train.py would divide by an eval_interval of 0, and take
+   --  the mean of no losses with an eval_iters of 0.)
    type Settings is record
       Batch_Size                  : Positive := 128;
       Gradient_Accumulation_Steps : Positive := 4;
@@ -30,6 +35,10 @@ package Llamada.Trainer is
       Grad_Clip                   : Long_Float := 1.0;  --  0: none
       Decay_LR                    : Boolean := True;
       Warmup_Iters                : Natural := 1000;
+      Eval_Interval               : Positive := 2000;
+      Eval_Iters                  : Positive := 100;
+      Eval_Only                   : Boolean := False;
+      Always_Save_Checkpoint      : Boolean := False;
    end record;
 
    --  Whether train.py would run with these: get_lr divides by
@@ -112,6 +121,33 @@ package Llamada.Trainer is
                  and then W.Layers /= null
                  and then G.Layers /= null;
 
+   --  train.py's estimate_loss for one split, its batches read again from
+   --  the first: Mean is the mean of S.Eval_Iters batches' losses, each
+   --  the mean of S.Batch_Size windows' (each window's as
+   --  Evaluation.Window_Losses computes it), the windows the first
+   --  S.Eval_Iters * S.Batch_Size at Starts of Ids, in order.  Each batch's
+   --  loss is kept as a float, as train.py's losses tensor keeps it, and
+   --  their mean is a float, as losses.mean () is.  Up to Workers tasks at
+   --  once, each with its activations in Space; Mean is the same whatever
+   --  Workers is, and with On, the device's copy of W, on the GPU (Space
+   --  allocated for it), the same as Evaluation's there.  Raises
+   --  Data.Format_Error as Batch_Gradient does.
+   procedure Estimate_Loss
+     (S       : Settings;
+      W       : T.E.Weights;
+      Ids     : Data.Id_Array;
+      Starts  : Data.Start_Array;
+      Space   : in out Workspace;
+      Workers : Positive;
+      Mean    : out Real;
+      On      : access constant T.Device_Weights := null)
+     with Pre => Long_Long_Integer (Starts'Length)
+                   >= Long_Long_Integer (S.Eval_Iters)
+                      * Long_Long_Integer (S.Batch_Size)
+                 and then Workers <= Space.Workers
+                 and then (On = null) = (not Space.On_GPU)
+                 and then W.Layers /= null;
+
    --  train.py's get_lr (Iter), or its learning_rate without decay_lr.
    function Learning_Rate (S : Settings; Iter : Natural) return Long_Float
      with Pre => Valid (S);
@@ -140,16 +176,18 @@ package Llamada.Trainer is
    --  isn't there), model.bin, W as a checkpoint in run.c's format
    --  (train.py's model_export, version 0), and ckpt.bin, llamada's
    --  checkpoint of the run (Model.Saved_Magic): State.Step, the
-   --  iterations done, then W and AdamW's moments.  Rope: the RoPE tables
-   --  W's checkpoint carried.  Each file is written under its name with
-   --  ".tmp" added, then put in place of the last one: a run stopped while
-   --  writing leaves that one whole, and one stopped between deleting it
-   --  and the rename leaves the new one, whole, under the ".tmp" name.
+   --  iterations done, Best, train.py's best_val_loss, then W and AdamW's
+   --  moments.  Rope: the RoPE tables W's checkpoint carried.  Each file
+   --  is written under its name with ".tmp" added, then put in place of
+   --  the last one: a run stopped while writing leaves that one whole, and
+   --  one stopped between deleting it and the rename leaves the new one,
+   --  whole, under the ".tmp" name.
    procedure Save
      (Dir   : String;
       W     : T.E.Weights;
       State : T.Optimizer_State;
-      Rope  : Vector_Access)
+      Rope  : Vector_Access;
+      Best  : Real)
      with Pre => W.Layers /= null and then State.M.Layers /= null
                  and then (W.Classifier = W.Token_Embedding)
                           = T.E.S.Cfg.Shared_Classifier
@@ -157,14 +195,15 @@ package Llamada.Trainer is
                  and then Long_Long_Integer (Rope'Length)
                           = Model.Rope_Floats (T.E.S.Cfg);
 
-   --  --init_from=resume: W, State and Rope from the ckpt.bin at Path,
-   --  as Save wrote them (Model.Open_Saved's checks, that its model is
-   --  shaped as T.E.S.Cfg, and that no second moment is below 0 or a
+   --  --init_from=resume: W, State, Rope and Best from the ckpt.bin at
+   --  Path, as Save wrote them (Model.Open_Saved's checks, that its model
+   --  is shaped as T.E.S.Cfg, and that no second moment is below 0 or a
    --  NaN).
    procedure Load_Saved
      (Path  : String;
       W     : out T.E.Weights;
       State : out T.Optimizer_State;
-      Rope  : out Vector_Access);
+      Rope  : out Vector_Access;
+      Best  : out Real);
 
 end Llamada.Trainer;

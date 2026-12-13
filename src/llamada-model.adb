@@ -1,3 +1,5 @@
+with Ada.Unchecked_Conversion;
+
 package body Llamada.Model is
 
    use Ada.Streams;
@@ -10,14 +12,21 @@ package body Llamada.Model is
 
    Real_Bytes   : constant := 4;
    Header_Bytes : constant := 7 * 4;
-   --  A saved checkpoint's magic, version and iteration count.
-   Prefix_Bytes : constant := 12 + 2 * 4;
+   --  A saved checkpoint's magic, version, iteration count and
+   --  best_val_loss.
+   Prefix_Bytes : constant := 12 + 3 * 4;
 
    pragma Compile_Time_Error
      (Saved_Magic'Length /= 12, "the saved checkpoint's magic is 12 bytes");
 
    type Raw_Header is array (1 .. 7) of Interfaces.Integer_32;
-   type Raw_Prefix is array (1 .. 2) of Interfaces.Integer_32;
+   --  The version, the iterations, best_val_loss's bits.
+   type Raw_Prefix is array (1 .. 3) of Interfaces.Integer_32;
+
+   function To_Real is new Ada.Unchecked_Conversion
+     (Interfaces.Integer_32, Real);
+   function To_Bits is new Ada.Unchecked_Conversion
+     (Real, Interfaces.Integer_32);
 
    function Parameter_Count (C : Config) return Long_Long_Integer is
       D  : constant Long_Long_Integer := Long_Long_Integer (C.Dim);
@@ -243,7 +252,8 @@ package body Llamada.Model is
      (R          : in out Reader;
       Path       : String;
       Cfg        : out Config;
-      Iterations : out Natural)
+      Iterations : out Natural;
+      Best       : out Real)
    is
       use type Interfaces.Integer_32;
       Magic  : String (Saved_Magic'Range);
@@ -271,8 +281,16 @@ package body Llamada.Model is
          raise Format_Error with
            Path & ": a saved checkpoint of"
            & Interfaces.Integer_32'Image (Prefix (2)) & " iterations";
+      elsif Prefix (3) not in 0 .. 16#7F7F_FFFF# then
+         --  By its bits, from +0.0 to the largest float: a NaN or an
+         --  infinity would not get as far as a comparison in a development
+         --  build.
+         raise Format_Error with
+           Path & ": a best_val_loss below 0, or not a finite number: not"
+           & " a checkpoint llamada_train saved";
       end if;
       Iterations := Natural (Prefix (2));
+      Best := To_Real (Prefix (3));
       Keep_Rope (R);
       Read_Into (R.F, Raw'Address, Header_Bytes);
       Cfg := Decode (Raw);
@@ -288,8 +306,9 @@ package body Llamada.Model is
       R          : Reader;
       Cfg        : Config;
       Iterations : Natural;
+      Best       : Real;
    begin
-      Open_Saved (R, Path, Cfg, Iterations);
+      Open_Saved (R, Path, Cfg, Iterations, Best);
       Abandon (R);
       return Cfg;
    exception
@@ -298,10 +317,14 @@ package body Llamada.Model is
          raise;
    end Read_Saved_Config;
 
-   procedure Write_Saved_Prefix (F : File_Type; Iterations : Natural) is
+   procedure Write_Saved_Prefix
+     (F          : File_Type;
+      Iterations : Natural;
+      Best       : Real)
+   is
       Magic  : constant String := Saved_Magic;
       Prefix : constant Raw_Prefix :=
-        (Saved_Version, Interfaces.Integer_32 (Iterations));
+        (Saved_Version, Interfaces.Integer_32 (Iterations), To_Bits (Best));
    begin
       Write_From (F, Magic'Address, Magic'Length);
       Write_From (F, Prefix'Address, Prefix'Length * 4);
