@@ -129,6 +129,11 @@ package Llamada.Model is
    function Read_Config (Path : String) return Config
      with Post => Valid (Read_Config'Result);
 
+   --  Floats in the RoPE tables a checkpoint carries after the final norm
+   --  (freq_cis_real, then freq_cis_imag, seq_len * head_size / 2 each),
+   --  which run.c steps over.
+   function Rope_Floats (C : Config) return Long_Long_Integer;
+
    --  Reading tensors into storage of the caller's choosing.  Open checks
    --  the header and size; Read_Tensors goes through the file in run.c's
    --  order (memory_map_weights), handing each tensor to the caller, which
@@ -155,10 +160,64 @@ package Llamada.Model is
       with procedure Classifier (R : in out Reader);
    procedure Read_Tensors (R : in out Reader; Cfg : Config);
 
+   --  Have Read_Tensors keep the RoPE tables instead of stepping over them
+   --  as run.c does: a checkpoint written from these weights carries them
+   --  over (Engine.Write_Checkpoint), so that saving a model unchanged
+   --  writes the file it came from.  Tables of more than Max_Length floats
+   --  are then refused.  Open_Saved keeps them.
+   procedure Keep_Rope (R : in out Reader);
+
+   --  The RoPE tables Read_Tensors kept (Rope_Floats of them), or null if
+   --  it wasn't asked to.
+   function Rope (R : Reader) return Vector_Access;
+
+   --  Writing a checkpoint in run.c's format, as export.py's
+   --  legacy_export (version 0) writes it for train.py's model_export:
+   --  the header (vocab_size negative when the classifier has its own
+   --  weights), then the floats with Write_Floats.
+   procedure Write_Header (F : Ada.Streams.Stream_IO.File_Type; Cfg : Config);
+
+   --  Count floats at Source into F, in one write.
+   procedure Write_Floats
+     (F : Ada.Streams.Stream_IO.File_Type;
+      Source : System.Address;
+      Count  : Positive);
+
+   --  llamada_train's checkpoint of a training run (ckpt.bin, its form of
+   --  train.py's ckpt.pt): the 12 bytes of Saved_Magic, an int32
+   --  Saved_Version, an int32 count of the iterations done (AdamW's steps
+   --  taken; the next iteration's number), then a checkpoint in run.c's
+   --  format (model.bin's bytes), then AdamW's two moments, each tensor
+   --  once in run.c's order without the RoPE tables (Engine.Write_Tensors).
+   Saved_Magic   : constant String := "llamada-ckpt";
+   Saved_Version : constant := 1;
+
+   --  Open a saved checkpoint as Open opens run.c's, checking the magic,
+   --  the version, the header and that the file's size is exactly what
+   --  they imply; Read_Tensors then reads its weights (and Rope their
+   --  tables), and Read_Floats its moments.
+   procedure Open_Saved
+     (R          : in out Reader;
+      Path       : String;
+      Cfg        : out Config;
+      Iterations : out Natural);
+
+   --  The header of the saved checkpoint at Path, checked as Open_Saved
+   --  checks it.
+   function Read_Saved_Config (Path : String) return Config
+     with Post => Valid (Read_Saved_Config'Result);
+
+   --  The magic, the version and Iterations, before a saved checkpoint's
+   --  model.
+   procedure Write_Saved_Prefix
+     (F : Ada.Streams.Stream_IO.File_Type; Iterations : Natural);
+
 private
 
    type Reader is limited record
-      F : Ada.Streams.Stream_IO.File_Type;
+      F    : Ada.Streams.Stream_IO.File_Type;
+      Keep : Boolean := False;  --  Keep_Rope called
+      Rope : Vector_Access;
    end record;
 
 end Llamada.Model;

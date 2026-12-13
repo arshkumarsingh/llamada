@@ -198,6 +198,16 @@ it, then stop for the user's review before starting the next.
   `encode()`, not sentencepiece (the user's choice), checked byte for
   byte against `ref_dump pretokenize` (piece `stories`); the evaluation
   against `model.py` (piece `validation`).
+- A run saves `train.py`'s two files into `out_dir`: `model.bin` in
+  `run.c`'s format (`Engine.Write_Checkpoint`; the RoPE tables carried
+  over from the file it started from, so a model saved untouched writes
+  that file back) and `ckpt.bin`, llamada's own form of `ckpt.pt`
+  (`Model.Saved_Magic`, a version, one count of iterations done that is
+  also AdamW's step, `model.bin`'s bytes, the moments). Change its layout
+  only with a new `Saved_Version`. Resuming goes on in the windows where
+  `train.py` would replay them (the user's choice), so a resumed run must
+  write one run's bytes (pieces `training` and `tf32`). C: is short of
+  room: a check deletes the big files it makes once they compare equal.
 - Tasks go through `Llamada.Parallel_For`: each item's result in its own
   place, combined in item order afterwards, each task with its own
   scratch (its own `Activations`), the weights shared read-only, so the

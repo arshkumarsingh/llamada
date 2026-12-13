@@ -1,6 +1,4 @@
-with Ada.Streams.Stream_IO;
-
-with Llamada.Model;
+with System;
 
 package body Llamada.Engine is
 
@@ -41,9 +39,7 @@ package body Llamada.Engine is
       return V;
    end Read_Dim;
 
-   procedure Load (Path : String; W : out Weights) is
-      R   : Model.Reader;
-      Cfg : Model.Config;
+   procedure Read_Weights (R : in out Model.Reader; W : out Weights) is
 
       procedure Embedding (R : in out Model.Reader) is
       begin
@@ -90,16 +86,26 @@ package body Llamada.Engine is
       procedure Read_All is new Model.Read_Tensors
         (Embedding, Layer_Norm, Layer_Weight, Final_Norm, Classifier);
    begin
+      W.Layers := new Layer_Array;
+      Read_All (R, S.Cfg);
+      if S.Cfg.Shared_Classifier then
+         W.Classifier := W.Token_Embedding;
+      end if;
+   end Read_Weights;
+
+   procedure Load (Path : String; W : out Weights; Rope : out Vector_Access)
+   is
+      R   : Model.Reader;
+      Cfg : Model.Config;
+   begin
       Model.Open (R, Path, Cfg);
       if Cfg /= S.Cfg then
          raise Model.Format_Error with
            Path & ": not the checkpoint these shapes were made for";
       end if;
-      W.Layers := new Layer_Array;
-      Read_All (R, Cfg);
-      if Cfg.Shared_Classifier then
-         W.Classifier := W.Token_Embedding;
-      end if;
+      Model.Keep_Rope (R);
+      Read_Weights (R, W);
+      Rope := Model.Rope (R);
       Model.Close (R);
    exception
       when others =>
@@ -107,47 +113,159 @@ package body Llamada.Engine is
          raise;
    end Load;
 
+   procedure Load (Path : String; W : out Weights) is
+      R   : Model.Reader;
+      Cfg : Model.Config;
+   begin
+      Model.Open (R, Path, Cfg);
+      if Cfg /= S.Cfg then
+         raise Model.Format_Error with
+           Path & ": not the checkpoint these shapes were made for";
+      end if;
+      Read_Weights (R, W);
+      Model.Close (R);
+   exception
+      when others =>
+         Model.Abandon (R);
+         raise;
+   end Load;
+
+   --  Every tensor of X in the checkpoint's order (run.c's
+   --  memory_map_weights, as Model.Read_Tensors reads them), each once:
+   --  Each (its first float's address, its length), and Rope_Tables after
+   --  the final norm, where a checkpoint has them.
+   generic
+      with procedure Each (Address : System.Address; Count : Positive);
+      with procedure Rope_Tables is null;
+   procedure Visit (X : Weights);
+
+   procedure Visit (X : Weights) is
+      E : Vocab_Dim_Matrix renames X.Token_Embedding.all;
+      C : Vocab_Dim_Matrix renames X.Classifier.all;
+   begin
+      Each (E'Address, E'Length (1) * E'Length (2));
+      for T of Model.File_Order loop
+         for LW of X.Layers.all loop
+            case T is
+               when Model.RMS_Att =>
+                  Each (LW.RMS_Att.all'Address, LW.RMS_Att'Length);
+               when Model.RMS_FFN =>
+                  Each (LW.RMS_FFN.all'Address, LW.RMS_FFN'Length);
+               when Model.Wq =>
+                  Each (LW.Wq.all'Address,
+                        LW.Wq'Length (1) * LW.Wq'Length (2));
+               when Model.Wk =>
+                  Each (LW.Wk.all'Address,
+                        LW.Wk'Length (1) * LW.Wk'Length (2));
+               when Model.Wv =>
+                  Each (LW.Wv.all'Address,
+                        LW.Wv'Length (1) * LW.Wv'Length (2));
+               when Model.Wo =>
+                  Each (LW.Wo.all'Address,
+                        LW.Wo'Length (1) * LW.Wo'Length (2));
+               when Model.W1 =>
+                  Each (LW.W1.all'Address,
+                        LW.W1'Length (1) * LW.W1'Length (2));
+               when Model.W2 =>
+                  Each (LW.W2.all'Address,
+                        LW.W2'Length (1) * LW.W2'Length (2));
+               when Model.W3 =>
+                  Each (LW.W3.all'Address,
+                        LW.W3'Length (1) * LW.W3'Length (2));
+            end case;
+         end loop;
+      end loop;
+      Each (X.RMS_Final.all'Address, X.RMS_Final'Length);
+      Rope_Tables;
+      if X.Classifier /= X.Token_Embedding then
+         Each (C'Address, C'Length (1) * C'Length (2));
+      end if;
+   end Visit;
+
+   procedure Write_Tensors
+     (F : Ada.Streams.Stream_IO.File_Type; X : Weights)
+   is
+      procedure Each (Address : System.Address; Count : Positive) is
+      begin
+         Model.Write_Floats (F, Address, Count);
+      end Each;
+
+      procedure Write_All is new Visit (Each);
+   begin
+      Write_All (X);
+   end Write_Tensors;
+
+   procedure Read_Tensors (R : in out Model.Reader; X : Weights) is
+      procedure Each (Address : System.Address; Count : Positive) is
+      begin
+         Model.Read_Floats (R, Address, Count);
+      end Each;
+
+      procedure Read_All is new Visit (Each);
+   begin
+      Read_All (X);
+   end Read_Tensors;
+
+   function Not_Negative (X : Weights) return Boolean is
+      All_Of : Boolean := True;
+
+      --  Read as bits: a development build checks a float's validity
+      --  before comparing it, and would raise on a NaN or an infinity.
+      type Word_Array is array (Natural range <>) of Interfaces.Unsigned_32;
+
+      procedure Each (Address : System.Address; Count : Positive) is
+         use type Interfaces.Unsigned_32;
+         Words : constant Word_Array (0 .. Count - 1)
+           with Import, Address => Address;
+      begin
+         for B of Words loop
+            --  V >= 0.0: +0.0 up to +infinity, or -0.0.
+            All_Of := All_Of
+              and then (B <= 16#7F80_0000# or else B = 16#8000_0000#);
+         end loop;
+      end Each;
+
+      procedure Check_All is new Visit (Each);
+   begin
+      Check_All (X);
+      return All_Of;
+   end Not_Negative;
+
    procedure Write_Tensors (File_Name : String; X : Weights) is
       package SIO renames Ada.Streams.Stream_IO;
       F : SIO.File_Type;
-      S : SIO.Stream_Access;
    begin
       SIO.Create (F, SIO.Out_File, File_Name);
-      S := SIO.Stream (F);
-      Vocab_Dim_Matrix'Write (S, X.Token_Embedding.all);
-      for LG of X.Layers.all loop
-         Dim_Array'Write (S, LG.RMS_Att.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Dim_Matrix'Write (S, LG.Wq.all);
-      end loop;
-      for LG of X.Layers.all loop
-         KV_Dim_Matrix'Write (S, LG.Wk.all);
-      end loop;
-      for LG of X.Layers.all loop
-         KV_Dim_Matrix'Write (S, LG.Wv.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Dim_Matrix'Write (S, LG.Wo.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Array'Write (S, LG.RMS_FFN.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Hidden_Dim_Matrix'Write (S, LG.W1.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Dim_Hidden_Matrix'Write (S, LG.W2.all);
-      end loop;
-      for LG of X.Layers.all loop
-         Hidden_Dim_Matrix'Write (S, LG.W3.all);
-      end loop;
-      Dim_Array'Write (S, X.RMS_Final.all);
-      if X.Classifier /= X.Token_Embedding then
-         Vocab_Dim_Matrix'Write (S, X.Classifier.all);
-      end if;
+      Write_Tensors (F, X);
       SIO.Close (F);
+   exception
+      when others =>
+         if SIO.Is_Open (F) then
+            SIO.Close (F);
+         end if;
+         raise;
    end Write_Tensors;
+
+   procedure Write_Checkpoint
+     (F    : Ada.Streams.Stream_IO.File_Type;
+      W    : Weights;
+      Rope : Vector_Access)
+   is
+      procedure Each (Address : System.Address; Count : Positive) is
+      begin
+         Model.Write_Floats (F, Address, Count);
+      end Each;
+
+      procedure Tables is
+      begin
+         Model.Write_Floats (F, Rope.all'Address, Rope'Length);
+      end Tables;
+
+      procedure Write_All is new Visit (Each, Tables);
+   begin
+      Model.Write_Header (F, S.Cfg);
+      Write_All (W);
+   end Write_Checkpoint;
 
    procedure Allocate (St : out Run_State) is
       --  Filled by loops, not aggregates, so nothing is built on the stack.

@@ -1,6 +1,7 @@
 with Ada.Characters.Handling;
 with Ada.Command_Line;
 with Ada.Containers.Indefinite_Vectors;
+with Ada.Directories;
 with Ada.Exceptions;
 with Ada.IO_Exceptions;
 with Ada.Real_Time;
@@ -48,8 +49,10 @@ with Llamada.Training;
 --  (compute capability below 8.0) runs them exact, and says so.
 --
 --    llamada_train train <checkpoint.bin> <shard.bin> <windows.txt>
---                        [--<setting>=<value> ...] [-iters <n>]
+--                        [--<setting>=<value> ...] [-iters <n>] [-save]
 --                        [-dump <dir>] [-matmul <form>] [-j <tasks>]
+--    llamada_train train <shard.bin> <windows.txt> --init_from=resume
+--                        [--<setting>=<value> ...] [-iters <n>] [-save] ...
 --
 --  train.py's training loop (Llamada.Trainer), from the checkpoint's
 --  weights with AdamW's moments at zero, on the windows listed, in order:
@@ -57,21 +60,34 @@ with Llamada.Training;
 --  * gradient_accumulation_steps.  The settings are train.py's, given as
 --  its configurator takes them (--learning_rate=5e-5), with its defaults:
 --  batch_size, gradient_accumulation_steps, max_iters, learning_rate,
---  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, and
---  device: cpu (llamada's default) or cuda (train.py's), which runs the
---  whole step (forward pass, loss, backward pass) on the GPU, its matmuls
---  as -matmul says (the CPU's output only with -matmul exact).  It runs
---  iterations 0 .. max_iters, as train.py does, or the
---  first n with -iters n.  Each iteration prints train.py's log line
---  (its loss being the last micro-step's batch mean), and its times to
---  standard error.
+--  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters, out_dir,
+--  init_from (resume only: llamada starts from a checkpoint, not from
+--  random weights), and device: cpu (llamada's default) or cuda
+--  (train.py's), which runs the whole step (forward pass, loss, backward
+--  pass) on the GPU, its matmuls as -matmul says (the CPU's output only
+--  with -matmul exact).  It runs iterations 0 .. max_iters, as train.py
+--  does, or the first n with -iters n (0 included).  Each iteration
+--  prints train.py's log line (its loss being the last micro-step's batch
+--  mean), and its times to standard error.
+--  -save writes, when the run stops, train.py's two checkpoint files into
+--  out_dir (train.py's "out" by default): model.bin, the weights in
+--  run.c's format, as train.py's model_export writes it, and ckpt.bin,
+--  llamada's form of its ckpt.pt (Llamada.Model.Saved_Magic): the
+--  iterations done, the weights and AdamW's moments.  (train.py saves only
+--  when it evaluates, which llamada_train does not do yet.)
+--  --init_from=resume takes the model and the moments from out_dir's
+--  ckpt.bin instead of a checkpoint, and goes on from the iteration after
+--  the last one done, to max_iters, or for n more with -iters n.  It goes
+--  on in the windows too, where train.py's reseeded iterator would read
+--  them from the first again (the user's choice): iteration K reads
+--  windows K * n + 1 .. (K + 1) * n, so a run stopped and resumed computes
+--  what one run does, bit for bit.
 --  -dump writes, into <dir>, each window's loss and each iteration's
 --  exact learning rate and norm to standard output, and as float32 files
 --  in the checkpoint's order: iter<k>.g_raw.bin, the gradient before
 --  clipping, iter<k>.g.bin after, and iter<k>.p.bin, .m.bin and .v.bin,
 --  the weights and moments after the step (scripts/check.ps1, piece
---  "training").  Nothing is saved otherwise: writing a checkpoint is not
---  done yet.
+--  "training").
 --
 --  -j sets how many tasks run at once (by default, one per processor);
 --  standard output is the same whatever it is.
@@ -98,8 +114,11 @@ procedure Llamada_Train is
          & "       llamada_train train <checkpoint.bin> <shard.bin>"
          & " <windows.txt> [--<setting>=<value> ...]"
          & ASCII.LF
-         & "                           [-iters <n>] [-dump <dir>]"
-         & " [-matmul exact|tf32x3] [-j <tasks>]");
+         & "                           [-iters <n>] [-save] [-dump <dir>]"
+         & " [-matmul exact|tf32x3] [-j <tasks>]"
+         & ASCII.LF
+         & "       llamada_train train <shard.bin> <windows.txt>"
+         & " --init_from=resume [...]");
       Set_Exit_Status (Failure);
    end Usage;
 
@@ -116,12 +135,33 @@ procedure Llamada_Train is
    Workers    : Positive :=
      Positive (System.Multiprocessors.Number_Of_CPUs);
    Dump_Dir   : String_Vectors.Vector;  --  empty, or the one directory
-   Iters      : Natural := 0;           --  0: train.py's max_iters + 1
+   Iters      : Natural := 0;           --  -iters, if Iters_Set
    Iters_Set  : Boolean := False;
+   Save_Set   : Boolean := False;       --  -save given
    Matmul     : Llamada.GPU.Precision := Llamada.GPU.TF32x3;
    Matmul_Set : Boolean := False;       --  -matmul given
 
    Start : constant Ada.Real_Time.Time := Ada.Real_Time.Clock;
+
+   --  The value of train.py's setting Name, the last --Name= given (as its
+   --  configurator takes them, in order), or Default.
+   function Setting_Value (Name, Default : String) return String is
+      Key : constant String := "--" & Name & "=";
+   begin
+      for S of reverse Setting loop
+         if S'Length >= Key'Length
+           and then S (S'First .. S'First + Key'Length - 1) = Key
+         then
+            return S (S'First + Key'Length .. S'Last);
+         end if;
+      end loop;
+      return Default;
+   end Setting_Value;
+
+   --  out_dir/ckpt.bin, which --init_from=resume reads (out_dir: train.py's
+   --  default "out").
+   function Saved_Checkpoint return String is
+     (Ada.Directories.Compose (Setting_Value ("out_dir", "out"), "ckpt.bin"));
 
    --  train.py's device setting, the last --device= given: "cpu" (llamada's
    --  default; train.py's is "cuda") or "cuda".
@@ -303,9 +343,11 @@ procedure Llamada_Train is
       return R;
    end Hex;
 
-   procedure Train_Loop (Checkpoint, Shard, Windows : String) is
+   --  From: a checkpoint, or with Resume, a saved one (ckpt.bin).
+   procedure Train_Loop (From, Shard, Windows : String; Resume : Boolean) is
       Cfg : constant Llamada.Model.Config :=
-        Llamada.Model.Read_Config (Checkpoint);
+        (if Resume then Llamada.Model.Read_Saved_Config (From)
+         else Llamada.Model.Read_Config (From));
 
       package Shape is new Llamada.Shapes (Cfg);
       package Engine is new Llamada.Engine (Shape);
@@ -359,6 +401,14 @@ procedure Llamada_Train is
                Use_GPU := True;
             elsif Name = "device" then
                raise Setting_Error with S & ": device is cpu or cuda";
+            elsif Name = "out_dir" then
+               null;  --  Setting_Value's, for -save and resuming
+            elsif Name = "init_from" and then Value = "resume" then
+               null;  --  the command line's form, and From, say so
+            elsif Name = "init_from" then
+               raise Setting_Error with
+                 S & ": init_from is resume (llamada starts from a"
+                 & " checkpoint, not from random weights)";
             else
                raise Setting_Error with
                  S & ": not one of train.py's settings that llamada_train"
@@ -391,6 +441,7 @@ procedure Llamada_Train is
       end Scientific;
 
       W, G        : Engine.Weights;
+      Rope        : Llamada.Vector_Access;
       Device_W    : aliased Tr.Device_Weights;
       On          : access constant Tr.Device_Weights := null;
       State       : Tr.Optimizer_State;
@@ -410,11 +461,32 @@ procedure Llamada_Train is
            "with decay_lr, max_iters must be more than warmup_iters:"
            & " train.py's get_lr divides by their difference";
       end if;
+      Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts);
+      if Max_Seq_Len /= Cfg.Seq_Len then
+         raise Llamada.Data.Format_Error with
+           Windows & ": windows of" & Max_Seq_Len'Image
+           & " positions, but the model's context is" & Cfg.Seq_Len'Image;
+      end if;
+      if Resume then
+         Loop_Of.Load_Saved (From, W, State, Rope);
+         Put_Line
+           (Standard_Error,
+            "resuming from " & From & " after" & State.Step'Image
+            & " iterations");
+      else
+         Engine.Load (From, W, Rope);
+         Tr.Allocate (W, State);
+      end if;
 
       declare
+         --  The iterations done (AdamW's steps), the first one to run.
+         Done    : constant Natural := State.Step;
          Per     : constant Positive := Loop_Of.Windows_Per_Iteration (Set);
-         Runs    : constant Positive :=
-           (if Iters_Set then Iters else Set.Max_Iters + 1);
+         --  train.py stops once iter_num passes max_iters, after a step:
+         --  from 0, max_iters + 1 iterations, and at least one.
+         Runs    : constant Natural :=
+           (if Iters_Set then Iters
+            else Natural'Max (1, Set.Max_Iters + 1 - Done));
          Tasks   : constant Positive := Positive'Min (Workers, Per);
          --  Every position of every window of an iteration: the loss's
          --  mean over a micro-step's batch, divided by
@@ -422,22 +494,15 @@ procedure Llamada_Train is
          Count   : constant Positive := Per * Cfg.Seq_Len;
          Dumping : constant Boolean := not Dump_Dir.Is_Empty;
       begin
-         Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts);
-         if Max_Seq_Len /= Cfg.Seq_Len then
-            raise Llamada.Data.Format_Error with
-              Windows & ": windows of" & Max_Seq_Len'Image
-              & " positions, but the model's context is" & Cfg.Seq_Len'Image;
-         end if;
-         if Starts'Length < Runs * Per then
+         if Runs > 0 and then Starts'Length < (Done + Runs) * Per then
             raise Setting_Error with
               Windows & ":" & Starts'Length'Image & " windows, but"
-              & Runs'Image & " iterations of" & Per'Image & " read"
-              & Positive'Image (Runs * Per);
+              & " iterations" & Done'Image & " to"
+              & Natural'Image (Done + Runs - 1) & ", of" & Per'Image
+              & " each, read" & Positive'Image ((Done + Runs) * Per);
          end if;
          Llamada.Data.Read_Shard (Shard, Ids);
-         Engine.Load (Checkpoint, W);
          Tr.Allocate_Gradients (W, G);
-         Tr.Allocate (W, State);
          if Use_GPU then
             Llamada.GPU.Open;
             Tr.Upload (W, Device_W, GPU_Matmul);
@@ -447,7 +512,7 @@ procedure Llamada_Train is
          end if;
          Loop_Of.Allocate (W, Tasks, Space, On_GPU => Use_GPU);
 
-         for It in 0 .. Runs - 1 loop
+         for It in Done .. Done + Runs - 1 loop
             declare
                First   : constant Positive := Starts'First + It * Per;
                Batch   : Llamada.Data.Start_Array renames
@@ -512,10 +577,22 @@ procedure Llamada_Train is
                   & Duration'Image (Spent.Backward / Per) & " s");
             end;
          end loop;
-         Put_Line
-           (Standard_Error,
-            "llamada_train: the trained weights are not saved (writing a"
-            & " checkpoint is not done yet)");
+         if Save_Set then
+            declare
+               Dir : constant String := Setting_Value ("out_dir", "out");
+            begin
+               Loop_Of.Save (Dir, W, State, Rope);
+               Put_Line
+                 (Standard_Error,
+                  "saved model.bin and ckpt.bin in " & Dir & " after"
+                  & State.Step'Image & " iterations");
+            end;
+         else
+            Put_Line
+              (Standard_Error,
+               "llamada_train: the trained weights are not saved (-save"
+               & " saves them)");
+         end if;
       end;
    end Train_Loop;
 
@@ -527,7 +604,10 @@ begin
          declare
             A : constant String := Argument (I);
          begin
-            if A = "-j" or else A = "-dump" or else A = "-iters"
+            if A = "-save" then
+               Save_Set := True;
+               I := I + 1;
+            elsif A = "-j" or else A = "-dump" or else A = "-iters"
               or else A = "-matmul"
             then
                if I = Argument_Count then
@@ -544,7 +624,7 @@ begin
                      Matmul := Llamada.GPU.Precision'Value (V);
                      Matmul_Set := True;
                   else
-                     Iters := Positive'Value (V);
+                     Iters := Natural'Value (V);
                      Iters_Set := True;
                   end if;
                exception
@@ -568,7 +648,7 @@ begin
    elsif Positional (1) = "pretokenize" and then Matmul_Set then
       raise Usage_Error;
    elsif Positional (1) /= "train"
-     and then (Iters_Set or else not Dump_Dir.Is_Empty
+     and then (Iters_Set or else Save_Set or else not Dump_Dir.Is_Empty
                or else (Positional (1) /= "eval"
                         and then not Setting.Is_Empty))
    then
@@ -580,8 +660,23 @@ begin
         (Positional (2), Positional (3), Positional (4), Positional (5));
    elsif Natural (Positional.Length) = 4 and then Positional (1) = "eval" then
       Eval (Positional (2), Positional (3), Positional (4));
+   elsif Positional (1) = "train"
+     and then Setting_Value ("init_from", "") = "resume"
+   then
+      --  train.py's resume takes the model from out_dir, not from a file
+      --  of the command line's.
+      if Natural (Positional.Length) = 4 then
+         raise Setting_Error with
+           "--init_from=resume takes the model from "
+           & Saved_Checkpoint & ": give no checkpoint";
+      elsif Natural (Positional.Length) /= 3 then
+         raise Usage_Error;
+      end if;
+      Train_Loop
+        (Saved_Checkpoint, Positional (2), Positional (3), Resume => True);
    elsif Natural (Positional.Length) = 4 and then Positional (1) = "train" then
-      Train_Loop (Positional (2), Positional (3), Positional (4));
+      Train_Loop
+        (Positional (2), Positional (3), Positional (4), Resume => False);
    else
       raise Usage_Error;
    end if;
@@ -598,7 +693,9 @@ exception
           | Llamada.Model.Format_Error
           | Llamada.Tokenizer.Format_Error
           | Llamada.Data.Format_Error
-          | Ada.IO_Exceptions.Name_Error =>
+          | Ada.IO_Exceptions.Name_Error
+          | Ada.IO_Exceptions.Use_Error
+          | Ada.IO_Exceptions.Device_Error =>
       Put_Line
         (Standard_Error,
          "llamada_train: " & Ada.Exceptions.Exception_Message (E));

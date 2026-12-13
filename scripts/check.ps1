@@ -31,7 +31,9 @@
 # shard; "validation" checks llamada_train's evaluation, train.py's
 # estimate_loss, against model.py on windows of them; "training" checks
 # llamada_train's training loop, two iterations of train.py's, against
-# model.py and torch, and one task against three. They need the shard
+# model.py and torch, one task against three, and its saved checkpoints
+# (model.bin, which run.c reads, and ckpt.bin) and a resumed run against
+# one that wasn't stopped, byte for byte. They need the shard
 # (-Data; README: Training data).
 #
 # The "gpu" piece runs llamada's GPU matmul (Llamada.GPU, PTX through the
@@ -922,6 +924,23 @@ function Test-Validation {
 #   most 1, torch's norm of llamada's gradient within 1e-12 of llamada's,
 #   the rate within 4 ulps of get_lr's), and iteration 0 not clipped, 1
 #   clipped, by llamada's account and by torch's coefficient.
+# And saving and resuming (llamada_train -save, --init_from=resume): the
+# one-task run also saves after its iteration. Its model.bin must be the
+# checkpoint's header and RoPE tables with that iteration's weights
+# (iter0.p.bin) in their places, which nothing else would see (run.c skips
+# the tables), and its ckpt.bin the count, those bytes and the moments
+# (iter0.m.bin, .v.bin); run.c must print from that model.bin what
+# llamada prints; and a run resumed from it for one iteration must write
+# iteration 1's files and lines as the run of two did, byte for byte, and
+# save over the files it resumed from: model.bin with iteration 1's
+# weights and the tables carried through ckpt.bin, ckpt.bin the count 2,
+# those and iteration 1's moments, and no .tmp file left. For
+# "training" alone (seconds each): a model saved untouched (-iters 0) must
+# write back the file it came from, tied and untied, and its ckpt.bin
+# those bytes after the count 0, with zero moments; and a missing,
+# truncated or foreign ckpt.bin, one with a second moment below 0,
+# init_from=scratch, and a checkpoint given with init_from=resume must each
+# be refused with its own line of llamada_train's.
 $trainSettings = '--batch_size=2 --gradient_accumulation_steps=2 --max_iters=2 --warmup_iters=0 --grad_clip=12.0'
 $trainTol = @{ Loss = 2e-4; L2 = 1e-4; Max = 1e-3; Norm = 1e-4; Moved = 1e-2 }
 
@@ -940,16 +959,19 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     $windows = Join-Path $scratchDir 'training_windows.txt'
     $dir = Join-Path $scratchDir $Name
     $dir1 = Join-Path $scratchDir "${Name}1"
-    foreach ($d in $dir, $dir1) {
+    $dir2 = Join-Path $scratchDir "${Name}2"           # the resumed run's
+    $save = Join-Path $scratchDir "${Name}_save"      # its out_dir
+    foreach ($d in $dir, $dir1, $dir2) {
         New-Item -ItemType Directory -Force $d | Out-Null
         Remove-Item (Join-Path $d '*.bin') -ErrorAction SilentlyContinue
     }
+    Remove-Item -Recurse -Force $save -ErrorAction SilentlyContinue
     cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\${Name}_prep.err"
     if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
     cmd /c "python -I tools\tinystories_ref.py train-windows ""$shard"" 8 ""$windows"" > nul 2>> out\${Name}_prep.err"
     if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
     $single = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
-        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $trainSettings $Extra -iters 1 -dump ""$dir1"" -j 1" `
+        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $trainSettings $Extra -iters 1 -save --out_dir=""$save"" -dump ""$dir1"" -j 1" `
         -RedirectStandardOutput out\${Name}_ada1.txt -RedirectStandardError out\${Name}_ada1.err
     $null = $single.Handle   # so that ExitCode is kept
     cmd /c "bin\llamada_train.exe train $Checkpoint ""$shard"" ""$windows"" $trainSettings $Extra -iters 2 -dump ""$dir"" -j 3 > out\${Name}_ada.txt 2> out\${Name}_ada.err"
@@ -957,10 +979,41 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     $single.WaitForExit()
     if ($code) { Get-Content out\${Name}_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
     if ($single.ExitCode) { Get-Content out\${Name}_ada1.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    # The one-task run's save, after iteration 0, compared now, before the
+    # resumed run puts its own in its place: model.bin, the checkpoint with
+    # that iteration's weights; ckpt.bin, the count, those, and the
+    # moments; and run.c reads that model.bin, printing what llamada prints
+    # from it. What differs is noted below.
+    $saveWhy = @()
+    $model = Get-SavedModel $Checkpoint (Join-Path $dir1 'iter0.p.bin')
+    if ((Get-FileHash -Algorithm SHA256 (Join-Path $save 'model.bin')).Hash -ne (Get-BytesHash @(, $model))) {
+        $saveWhy += "model.bin: not the checkpoint's header and RoPE tables with iteration 0's weights (iter0.p.bin)"
+    }
+    $m = [IO.File]::ReadAllBytes((Join-Path $dir1 'iter0.m.bin'))
+    $v = [IO.File]::ReadAllBytes((Join-Path $dir1 'iter0.v.bin'))
+    if ((Get-FileHash -Algorithm SHA256 (Join-Path $save 'ckpt.bin')).Hash -ne (Get-BytesHash @((Get-SavedPrefix 1), $model, $m, $v))) {
+        $saveWhy += "ckpt.bin: not the count 1, iteration 0's weights in model.bin's form, and its moments (iter0.m.bin, iter0.v.bin)"
+    }
+    $model = $null; $m = $null; $v = $null
+    cmd /c "bin\run_c.exe ""$save\model.bin"" -z $Tokenizer -t 0 -n 32 > ""$scratchDir\${Name}_run_c.txt"" 2> nul"
+    $cCode = $LASTEXITCODE
+    cmd /c "$Llamada ""$save\model.bin"" -z $Tokenizer -t 0 -n 32 > ""$scratchDir\${Name}_llamada.txt"" 2> nul"
+    $aCode = $LASTEXITCODE
+    $cText = [IO.File]::ReadAllBytes((Join-Path $scratchDir "${Name}_run_c.txt"))
+    $aText = [IO.File]::ReadAllBytes((Join-Path $scratchDir "${Name}_llamada.txt"))
+    if ($cCode -or $aCode -or $cText.Length -eq 0 -or [Convert]::ToBase64String($cText) -cne [Convert]::ToBase64String($aText)) {
+        $saveWhy += "the saved model.bin: run.c (status $cCode) and llamada (status $aCode) printed other text"
+    }
+    # The run resumed from that save, one iteration, while torch runs; it
+    # saves into the same out_dir, over the files it resumed from.
+    $resumed = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
+        -ArgumentList "train ""$shard"" ""$windows"" $trainSettings $Extra --init_from=resume --out_dir=""$save"" -iters 1 -save -dump ""$dir2"" -j 4" `
+        -RedirectStandardOutput out\${Name}_ada2.txt -RedirectStandardError out\${Name}_ada2.err
+    $null = $resumed.Handle
     cmd /c "bin\ref_dump.exe rope_coefficients $Checkpoint > ""$scratchDir\rope_coefficients.txt"" 2> ""$scratchDir\rope_coefficients.err"""
-    if ($LASTEXITCODE) { Get-Content (Join-Path $scratchDir 'rope_coefficients.err') | ForEach-Object { Write-Host "  $_" }; return $none }
+    if ($LASTEXITCODE) { $resumed.WaitForExit(); Get-Content (Join-Path $scratchDir 'rope_coefficients.err') | ForEach-Object { Write-Host "  $_" }; return $none }
     cmd /c "python tools\torch_ref.py training $Checkpoint ""$scratchDir\rope_coefficients.txt"" ""$shard"" ""$windows"" out\${Name}_ada.txt ""$dir"" $trainSettings > out\${Name}_py.txt 2> out\${Name}_py.err"
-    if ($LASTEXITCODE) { Get-Content out\${Name}_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    if ($LASTEXITCODE) { $resumed.WaitForExit(); Get-Content out\${Name}_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
 
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $bad = 0; $n = 0; $worst = 0.0; $moved = [double]::PositiveInfinity
@@ -1029,8 +1082,186 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     if (($three -join "`n") -cne ($one -join "`n") -or $three.Count -eq 0) {
         Note 'iteration 0: one task printed other lines than three tasks'; $script:badCount++
     }
+
+    # The one-task run's save, as compared above.
+    $before = $script:badCount
+    $n += 3
+    foreach ($why in $saveWhy) { Note $why; $script:badCount++ }
+    if ($Name -eq 'training') { $n += Test-SavedForms $shard $windows }
+
+    # Resumed: iteration 1's files and lines, as the run of two wrote them.
+    $resumed.WaitForExit()
+    if ($resumed.ExitCode) {
+        Get-Content out\${Name}_ada2.err | ForEach-Object { Write-Host "  $_" }
+        Note '--init_from=resume failed'; $script:badCount++
+    } else {
+        if (Test-Path (Join-Path $dir2 'iter0.*')) { Note 'the resumed run ran iteration 0'; $script:badCount++ }
+        foreach ($f in 'g_raw', 'g', 'p', 'm', 'v') {
+            $n++
+            $a = Join-Path $dir "iter1.$f.bin"; $b = Join-Path $dir2 "iter1.$f.bin"
+            if (-not (Test-Path $b) -or (Get-FileHash -Algorithm SHA256 $a).Hash -ne (Get-FileHash -Algorithm SHA256 $b).Hash) {
+                Note "iter1.$f.bin: the resumed run's differs from the run of two"; $script:badCount++
+            }
+        }
+        $n++
+        $two = @(Get-Content out\${Name}_ada.txt | Where-Object { $_ -match '^(iter 1 |1 \|)' })
+        $again = @(Get-Content out\${Name}_ada2.txt)
+        if (($two -join "`n") -cne ($again -join "`n") -or $two.Count -eq 0) {
+            Note 'iteration 1: the resumed run printed other lines than the run of two'; $script:badCount++
+        }
+        # Its save, in place of the one it resumed from: model.bin with the
+        # RoPE tables carried through ckpt.bin, ckpt.bin the count 2 and
+        # iteration 1's weights and moments, as the run of two has them;
+        # no .tmp file left.
+        $model = Get-SavedModel $Checkpoint (Join-Path $dir 'iter1.p.bin')
+        $n++
+        if ((Get-FileHash -Algorithm SHA256 (Join-Path $save 'model.bin')).Hash -ne (Get-BytesHash @(, $model))) {
+            Note "the resumed run's model.bin: not the checkpoint's header and RoPE tables with iteration 1's weights"; $script:badCount++
+        }
+        $m = [IO.File]::ReadAllBytes((Join-Path $dir 'iter1.m.bin'))
+        $v = [IO.File]::ReadAllBytes((Join-Path $dir 'iter1.v.bin'))
+        $n++
+        if ((Get-FileHash -Algorithm SHA256 (Join-Path $save 'ckpt.bin')).Hash -ne (Get-BytesHash @((Get-SavedPrefix 2), $model, $m, $v))) {
+            Note "the resumed run's ckpt.bin: not the count 2 and iteration 1's weights and moments"; $script:badCount++
+        }
+        $model = $null; $m = $null; $v = $null
+        $n++
+        if (Test-Path (Join-Path $save '*.tmp')) { Note "a .tmp file left in out_dir: $(Get-ChildItem $save -Filter *.tmp)"; $script:badCount++ }
+    }
+    # Kept only when something differs (C: is short of room).
+    if ($script:badCount -eq $before) {
+        Remove-Item -Recurse -Force $save -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $dir2 '*.bin') -ErrorAction SilentlyContinue
+    }
     if ($n -eq 0) { Note 'nothing compared'; $script:badCount++ }
     return @($script:badCount, $n, $script:worstRatio, $moved)
+}
+
+# The model.bin a save after an iteration must hold: the checkpoint From's
+# header and RoPE tables (which run.c skips), with the weights after the
+# step (iter<k>.p.bin, in the checkpoint's order without the tables)
+# where the checkpoint has its own, the classifier, when not shared, after
+# the tables.
+function Get-SavedModel([string]$From, [string]$Weights) {
+    $ck = [IO.File]::ReadAllBytes((Resolve-Path $From))
+    $p = [IO.File]::ReadAllBytes($Weights)
+    $dim = [BitConverter]::ToInt32($ck, 0); $vocab = [BitConverter]::ToInt32($ck, 20)
+    $cls = if ($vocab -lt 0) { [long](-$vocab) * $dim * 4 } else { 0 }
+    $rope = $ck.Length - 28 - $p.Length
+    $body = $p.Length - $cls
+    $out = [byte[]]::new($ck.Length)
+    [Array]::Copy($ck, 0, $out, 0, 28)
+    [Array]::Copy($p, 0, $out, 28, $body)
+    [Array]::Copy($ck, 28 + $body, $out, 28 + $body, $rope)
+    [Array]::Copy($p, $body, $out, 28 + $body + $rope, $cls)
+    return , $out
+}
+
+# ckpt.bin's first 20 bytes: "llamada-ckpt", version 1, the count.
+function Get-SavedPrefix([int]$Iterations) {
+    $b = [byte[]]::new(20)
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('llamada-ckpt'), 0, $b, 0, 12)
+    [Array]::Copy([BitConverter]::GetBytes([int]1), 0, $b, 12, 4)
+    [Array]::Copy([BitConverter]::GetBytes($Iterations), 0, $b, 16, 4)
+    return , $b
+}
+
+# SHA-256 of the byte arrays one after another (Get-FileHash's form), and
+# then of Zeros zero bytes.
+function Get-BytesHash($Parts, [long]$Zeros = 0) {
+    $h = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    foreach ($b in $Parts) { $h.AppendData([byte[]]$b) }
+    $z = [byte[]]::new(1MB)
+    for ($left = $Zeros; $left -gt 0; $left -= $z.Length) {
+        $h.AppendData($z, 0, [int][Math]::Min($left, $z.Length))
+    }
+    return [BitConverter]::ToString($h.GetHashAndReset()).Replace('-', '')
+}
+
+# "training"'s own cases of -save and --init_from=resume (Test-Training):
+# a model saved untouched, tied and untied, and six resumes or starts
+# that must be refused. Returns how many it compared.
+function Test-SavedForms([string]$Shard, [string]$Windows) {
+    $count = 0
+    $models = @($Checkpoint)
+    $untied = Join-Path $scratchDir 'training_untied.bin'
+    if (New-UntiedCopy $Checkpoint $untied) { $models += $untied }
+    $k = 0
+    foreach ($mdl in $models) {
+        $k++
+        $rt = Join-Path $scratchDir "training_round$k"
+        Remove-Item -Recurse -Force $rt -ErrorAction SilentlyContinue
+        $count++
+        cmd /c "bin\llamada_train.exe train ""$mdl"" ""$Shard"" ""$Windows"" -iters 0 -save --out_dir=""$rt"" > nul 2> out\training_round.err"
+        if ($LASTEXITCODE) {
+            Get-Content out\training_round.err | ForEach-Object { Write-Host "  $_" }
+            Note "-iters 0 -save failed on $(Split-Path -Leaf $mdl)"; $script:badCount++
+            continue
+        }
+        $ck = [IO.File]::ReadAllBytes((Resolve-Path $mdl))
+        $heads = [BitConverter]::ToInt32($ck, 12); $seq = [BitConverter]::ToInt32($ck, 24)
+        $rope = [long]$seq * ([BitConverter]::ToInt32($ck, 0) / $heads) * 4
+        if ((Get-FileHash -Algorithm SHA256 (Join-Path $rt 'model.bin')).Hash -ne (Get-FileHash -Algorithm SHA256 $mdl).Hash) {
+            Note "saved untouched, $(Split-Path -Leaf $mdl) is not its model.bin, byte for byte"; $script:badCount++
+        }
+        if ((Get-FileHash -Algorithm SHA256 (Join-Path $rt 'ckpt.bin')).Hash -ne
+            (Get-BytesHash @((Get-SavedPrefix 0), $ck) (2 * ($ck.Length - 28 - $rope)))) {
+            Note "saved untouched, $(Split-Path -Leaf $mdl)'s ckpt.bin is not the count 0, the model and zero moments"; $script:badCount++
+        }
+        $ck = $null
+        if ($k -gt 1) { Remove-Item -Recurse -Force $rt -ErrorAction SilentlyContinue }
+    }
+    Remove-Item -Force $untied -ErrorAction SilentlyContinue
+    # Refused, each with its own one line of llamada_train's (the run's
+    # settings valid, so that nothing else refuses it): no ckpt.bin; a
+    # truncated one; run.c's checkpoint as one; one with a second moment
+    # below 0 (AdamW takes their square roots); init_from=scratch; a
+    # checkpoint given with init_from=resume.
+    $cut = Join-Path $scratchDir 'training_cut'; $foreign = Join-Path $scratchDir 'training_foreign'
+    $negative = Join-Path $scratchDir 'training_negative'
+    Remove-Item -Recurse -Force (Join-Path $scratchDir 'training_none') -ErrorAction SilentlyContinue
+    foreach ($d in $cut, $foreign, $negative) { New-Item -ItemType Directory -Force $d | Out-Null }
+    $round = Join-Path $scratchDir 'training_round1\ckpt.bin'
+    if (Test-Path $round) {
+        Copy-Item $round (Join-Path $cut 'ckpt.bin')
+        $f = [IO.File]::Open((Join-Path $cut 'ckpt.bin'), 'Open'); $f.SetLength($f.Length - 4); $f.Close()
+        Copy-Item $round (Join-Path $negative 'ckpt.bin')
+        # its last float, the last second moment, -1
+        $f = [IO.File]::Open((Join-Path $negative 'ckpt.bin'), 'Open'); $f.Seek(-4, 'End') | Out-Null
+        $f.Write([BitConverter]::GetBytes([single]-1.0), 0, 4); $f.Close()
+        Remove-Item -Recurse -Force (Split-Path $round) -ErrorAction SilentlyContinue
+    }
+    Copy-Item $Checkpoint (Join-Path $foreign 'ckpt.bin')
+    $resume = "$trainSettings --init_from=resume -iters 1"
+    $cases = @(
+        @('no ckpt.bin', "train ""$Shard"" ""$Windows"" $resume --out_dir=""$scratchDir\training_none""",
+          'training_none\ckpt.bin: '),
+        @('a truncated ckpt.bin', "train ""$Shard"" ""$Windows"" $resume --out_dir=""$cut""",
+          'its header implies'),
+        @("run.c's checkpoint as ckpt.bin", "train ""$Shard"" ""$Windows"" $resume --out_dir=""$foreign""",
+          'not a checkpoint llamada_train saved (no'),
+        @('a second moment below 0', "train ""$Shard"" ""$Windows"" $resume --out_dir=""$negative""",
+          'a second moment below 0'),
+        @('init_from=scratch', "train $Checkpoint ""$Shard"" ""$Windows"" $trainSettings --init_from=scratch -iters 1",
+          'init_from is resume'),
+        @('a checkpoint with init_from=resume', "train $Checkpoint ""$Shard"" ""$Windows"" $resume --out_dir=""$foreign""",
+          'give no checkpoint'))
+    foreach ($c in $cases) {
+        $why, $line, $words = $c
+        $count++
+        cmd /c "bin\llamada_train.exe $line > out\training_refused.txt 2> out\training_refused.err"
+        $code = $LASTEXITCODE
+        $err = @(Get-Content out\training_refused.err)
+        if ($code -ne 1 -or (Get-Item out\training_refused.txt).Length -ne 0 -or $err.Count -lt 1 -or
+            -not $err[-1].StartsWith('llamada_train: ') -or -not $err[-1].Contains($words) -or
+            ($err.Count -gt 1 -and -not ($err.Count -eq 2 -and $err[0].StartsWith('resuming from ')))) {
+            Note "$why`: not refused with its line (status $code): $($err -join ' / ')"; $script:badCount++
+        }
+    }
+    foreach ($d in $cut, $foreign, $negative, $untied, (Join-Path $scratchDir 'training_round1'), (Join-Path $scratchDir 'training_round2')) {
+        Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+    }
+    return $count
 }
 
 # The backward pass's matmuls on the GPU ("gpu" piece): they keep the
@@ -1331,7 +1562,8 @@ foreach ($p in $pieces) {
             $message = "OK   {0,-8} {1} elements of {2} cases within their bounds (worst at {3:0.00} of it); on the" +
                        " tensor cores, {4} gradient tensors within the CPU's tolerances of float64 autograd (worst at" +
                        " {5:0.00}), logits within {6:0.0e+0}, mean losses within {7:0.0e+0}; {8} training values" +
-                       " within their bounds (worst at {9:0.00}), one task the same bits as three"
+                       " within their bounds (worst at {9:0.00}), one task the same bits as three, saved and" +
+                       " resumed the same bits as one run"
             Write-Host ($message -f $p, $kN, $cases, $kWorst['TF32X3'], $g3[1], $g3[2], $g3[4], $g3[5], $t3[1], $t3[2])
         }
         continue
@@ -1347,7 +1579,10 @@ foreach ($p in $pieces) {
         } else {
             $message = "OK   {0} {1} losses, gradients, norms, rates and steps of two iterations within bounds of" +
                        " model.py and torch in float64 (worst at {2:0.00} of its bound); the step moved the" +
-                       " gradient {3:0.0e+0}; one task gives the same bits as three"
+                       " gradient {3:0.0e+0}; one task gives the same bits as three; saved and resumed, the same" +
+                       " bits as one run, model.bin the trained weights in run.c's format (run.c prints what llamada" +
+                       " does from it), a model saved untouched its own file (tied and untied), and six bad" +
+                       " starts refused"
             Write-Host ($message -f $p, $n, $worst, $moved)
         }
         continue

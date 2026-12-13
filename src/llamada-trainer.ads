@@ -1,5 +1,6 @@
 with Llamada.Data;
 with Llamada.GPU;
+with Llamada.Model;
 with Llamada.Training;
 
 --  train.py's training loop (lines 263-301), an iteration at a time: the
@@ -13,6 +14,7 @@ generic
 package Llamada.Trainer is
 
    use type T.E.Layer_Array_Ref;
+   use type T.E.Vocab_Dim_Ref;
 
    --  train.py's settings for the loop, named and defaulted as it names
    --  and defaults them.  Like train.py, lr_decay_iters is Max_Iters and
@@ -133,5 +135,36 @@ package Llamada.Trainer is
       LR     : Long_Float)
      with Pre => W.Layers /= null and then G.Layers /= null
                  and then State.M.Layers /= null;
+
+   --  llamada_train's -save, train.py's checkpoint: into Dir (made if it
+   --  isn't there), model.bin, W as a checkpoint in run.c's format
+   --  (train.py's model_export, version 0), and ckpt.bin, llamada's
+   --  checkpoint of the run (Model.Saved_Magic): State.Step, the
+   --  iterations done, then W and AdamW's moments.  Rope: the RoPE tables
+   --  W's checkpoint carried.  Each file is written under its name with
+   --  ".tmp" added, then put in place of the last one: a run stopped while
+   --  writing leaves that one whole, and one stopped between deleting it
+   --  and the rename leaves the new one, whole, under the ".tmp" name.
+   procedure Save
+     (Dir   : String;
+      W     : T.E.Weights;
+      State : T.Optimizer_State;
+      Rope  : Vector_Access)
+     with Pre => W.Layers /= null and then State.M.Layers /= null
+                 and then (W.Classifier = W.Token_Embedding)
+                          = T.E.S.Cfg.Shared_Classifier
+                 and then Rope /= null
+                 and then Long_Long_Integer (Rope'Length)
+                          = Model.Rope_Floats (T.E.S.Cfg);
+
+   --  --init_from=resume: W, State and Rope from the ckpt.bin at Path,
+   --  as Save wrote them (Model.Open_Saved's checks, that its model is
+   --  shaped as T.E.S.Cfg, and that no second moment is below 0 or a
+   --  NaN).
+   procedure Load_Saved
+     (Path  : String;
+      W     : out T.E.Weights;
+      State : out T.Optimizer_State;
+      Rope  : out Vector_Access);
 
 end Llamada.Trainer;

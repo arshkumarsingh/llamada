@@ -1,4 +1,6 @@
+with Ada.Directories;
 with Ada.Real_Time;
+with Ada.Streams.Stream_IO;
 
 with Llamada.Parallel_For;
 
@@ -235,5 +237,82 @@ package body Llamada.Trainer is
           Weight_Decay => S.Weight_Decay,
           others       => <>));
    end Step;
+
+   procedure Save
+     (Dir   : String;
+      W     : T.E.Weights;
+      State : T.Optimizer_State;
+      Rope  : Vector_Access)
+   is
+      package SIO renames Ada.Streams.Stream_IO;
+
+      Model_Path : constant String := Ada.Directories.Compose (Dir, "model");
+      Saved_Path : constant String := Ada.Directories.Compose (Dir, "ckpt");
+      F          : SIO.File_Type;
+
+      --  Tmp in Path's place.  Rename won't replace a file, so the last
+      --  one goes first: a run stopped in between leaves Tmp, whole.
+      procedure Replace (Tmp, Path : String) is
+      begin
+         if Ada.Directories.Exists (Path) then
+            Ada.Directories.Delete_File (Path);
+         end if;
+         Ada.Directories.Rename (Tmp, Path);
+      end Replace;
+   begin
+      Ada.Directories.Create_Path (Dir);
+      SIO.Create (F, SIO.Out_File, Model_Path & ".bin.tmp");
+      T.E.Write_Checkpoint (F, W, Rope);
+      SIO.Close (F);
+      SIO.Create (F, SIO.Out_File, Saved_Path & ".bin.tmp");
+      Model.Write_Saved_Prefix (F, State.Step);
+      T.E.Write_Checkpoint (F, W, Rope);
+      T.E.Write_Tensors (F, State.M);
+      T.E.Write_Tensors (F, State.V);
+      SIO.Close (F);
+      Replace (Model_Path & ".bin.tmp", Model_Path & ".bin");
+      Replace (Saved_Path & ".bin.tmp", Saved_Path & ".bin");
+   exception
+      when others =>
+         if SIO.Is_Open (F) then
+            SIO.Close (F);
+         end if;
+         raise;
+   end Save;
+
+   procedure Load_Saved
+     (Path  : String;
+      W     : out T.E.Weights;
+      State : out T.Optimizer_State;
+      Rope  : out Vector_Access)
+   is
+      use type Model.Config;
+      R    : Model.Reader;
+      Cfg  : Model.Config;
+      Done : Natural;
+   begin
+      Model.Open_Saved (R, Path, Cfg, Done);
+      if Cfg /= T.E.S.Cfg then
+         raise Model.Format_Error with
+           Path & ": not the model these shapes were made for";
+      end if;
+      T.E.Read_Weights (R, W);
+      Rope := Model.Rope (R);
+      T.Allocate (W, State);
+      T.E.Read_Tensors (R, State.M);
+      T.E.Read_Tensors (R, State.V);
+      State.Step := Done;
+      Model.Close (R);
+      --  AdamW takes their square roots.
+      if not T.E.Not_Negative (State.V) then
+         raise Model.Format_Error with
+           Path & ": a second moment below 0, or not a number: not a"
+           & " checkpoint llamada_train saved";
+      end if;
+   exception
+      when others =>
+         Model.Abandon (R);
+         raise;
+   end Load_Saved;
 
 end Llamada.Trainer;

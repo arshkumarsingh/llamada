@@ -1,3 +1,6 @@
+with Ada.Streams.Stream_IO;
+
+with Llamada.Model;
 with Llamada.Sampling;
 with Llamada.Shapes;
 
@@ -59,12 +62,52 @@ package Llamada.Engine is
    --  instantiated with.
    procedure Load (Path : String; W : out Weights);
 
-   --  Write every tensor of X to the file File_Name as float32 in memory
-   --  order, in the checkpoint's order (run.c's memory_map_weights), each
-   --  once, without the header or the RoPE tables: weights, gradients and
-   --  AdamW's moments as the training checks read them.
+   --  The same, and Rope, the RoPE tables the checkpoint carries
+   --  (Model.Rope), for a checkpoint written from W.
+   procedure Load (Path : String; W : out Weights; Rope : out Vector_Access);
+
+   --  Load's tensors from R, opened (by Model.Open or Model.Open_Saved) on
+   --  a file whose header the caller found to be S.Cfg.
+   procedure Read_Weights (R : in out Model.Reader; W : out Weights);
+
+   --  Write every tensor of X to F as float32 in memory order, in the
+   --  checkpoint's order (run.c's memory_map_weights), each once, without
+   --  the header or the RoPE tables: weights, gradients and AdamW's moments
+   --  as the training checks read them, and as a saved checkpoint holds
+   --  the moments.  Read_Tensors reads them back into X.
+   procedure Write_Tensors
+     (F : Ada.Streams.Stream_IO.File_Type; X : Weights)
+     with Pre => X.Layers /= null;
+
+   procedure Read_Tensors (R : in out Model.Reader; X : Weights)
+     with Pre => X.Layers /= null;
+
+   --  The same into a new file, File_Name.
    procedure Write_Tensors (File_Name : String; X : Weights)
      with Pre => X.Layers /= null;
+
+   --  Whether every element of X is 0 or more, none a NaN: true of
+   --  AdamW's second moments, averages of squares.
+   function Not_Negative (X : Weights) return Boolean
+     with Pre => X.Layers /= null;
+
+   --  W as a checkpoint in run.c's format, as train.py's model_export
+   --  writes model.bin (export.py's legacy_export): S.Cfg's header, the
+   --  tensors as Write_Tensors writes them, with Rope after the final norm,
+   --  where run.c steps over the tables.  A model loaded and written
+   --  unchanged gives its file back, byte for byte.  The classifier is
+   --  shared as S.Cfg says, so as W's is: export.py asks torch.equal
+   --  instead, the same for model.py's models, which are always tied.
+   procedure Write_Checkpoint
+     (F    : Ada.Streams.Stream_IO.File_Type;
+      W    : Weights;
+      Rope : Vector_Access)
+     with Pre => W.Layers /= null
+                 and then (W.Classifier = W.Token_Embedding)
+                          = S.Cfg.Shared_Classifier
+                 and then Rope /= null
+                 and then Long_Long_Integer (Rope'Length)
+                          = Model.Rope_Floats (S.Cfg);
 
    type Cache_Array is array (Layer_Index) of Cache_Ref;
    type Cache_Array_Ref is access Cache_Array;
