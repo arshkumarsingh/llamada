@@ -34,7 +34,9 @@
 # model.py and torch, one task against three, and its saved checkpoints
 # (model.bin, which run.c reads, and ckpt.bin) and a resumed run against
 # one that wasn't stopped, byte for byte. They need the shard
-# (-Data; README: Training data).
+# (-Data; README: Training data). "windows" checks the windows training
+# reads across shards and passes over them against tinystories.py's own
+# PretokDataset, on small shards it makes.
 #
 # The "gpu" piece runs llamada's GPU matmul (Llamada.GPU, PTX through the
 # CUDA driver) on the kernels piece's matmul cases and two built ones, and
@@ -72,8 +74,8 @@
 param(
     [ValidateSet('all', 'weights', 'math', 'kernels', 'shapes', 'prove',
                  'forward', 'sequence', 'loss', 'backward', 'gradients',
-                 'optimizer', 'stories', 'validation', 'training', 'generate',
-                 'sample', 'decode', 'encode', 'text', 'gpu', 'tf32')]
+                 'optimizer', 'stories', 'windows', 'validation', 'training',
+                 'generate', 'sample', 'decode', 'encode', 'text', 'gpu', 'tf32')]
     [string[]]$Piece = 'all',
     [string]$Checkpoint = 'models/stories15M.bin',
     # the token sequences "loss" and "gradients" run
@@ -91,8 +93,8 @@ Set-Location (Join-Path $PSScriptRoot '..')
 
 $all = 'weights', 'math', 'kernels', 'shapes', 'prove', 'forward',
        'sequence', 'loss', 'backward', 'gradients', 'optimizer', 'stories',
-       'validation', 'training', 'generate', 'sample', 'decode', 'encode',
-       'text', 'gpu', 'tf32'
+       'windows', 'validation', 'training', 'generate', 'sample', 'decode',
+       'encode', 'text', 'gpu', 'tf32'
 # The training pieces' files (60 MB a tensor set) go outside OneDrive.
 $scratchDir = Join-Path $env:TEMP 'llamada-check'
 New-Item -ItemType Directory -Force $scratchDir | Out-Null
@@ -110,8 +112,8 @@ if ($Jobs -gt 1 -and $pieces.Count -gt 1) {
     # Longest first, as timed in a development build (10 December 2026).
     $longest = 'prove', 'gpu', 'training', 'text', 'encode', 'generate',
                'gradients', 'validation', 'optimizer', 'stories', 'forward',
-               'sequence', 'tf32', 'decode', 'sample', 'loss', 'backward',
-               'kernels', 'math', 'weights', 'shapes'
+               'sequence', 'tf32', 'decode', 'sample', 'loss', 'windows',
+               'backward', 'kernels', 'math', 'weights', 'shapes'
     $queue = [Collections.Generic.Queue[string]]::new()
     foreach ($q in $longest + $pieces) {
         if ($q -in $pieces -and -not $queue.Contains($q)) { $queue.Enqueue($q) }
@@ -798,6 +800,127 @@ function Test-Stories {
     return @($bad, $count, $ids)
 }
 
+# The "windows" piece: the windows training reads across shards. On 50
+# small shards of random ids (data00 .. data49, shard k with 1 + k mod 5
+# windows and a last partial batch of 37k mod 256 ids, so every count of
+# windows and of left-over ids comes up), tinystories_ref.py train-windows
+# lists the first 400 windows of the training split, past two passes over
+# its 49 shards, and llamada_train windows reads them: it must print,
+# byte for byte, every window's 257 ids as tinystories.py's own
+# PretokDataset yields them (torch_ref.py pretok). That holds the lift
+# (the names shuffled, each shard's windows in turn from the same rng, the
+# next pass's names shuffled again in place, the last partial batch
+# dropped, data00 left to the validation split) and llamada's reading
+# (each shard in its place in one array of ids) to train.py's own. Then:
+# the list made from data26.bin alone (train-windows on a shard, as the
+# other pieces make theirs) must be the folder's list's first shard, so a
+# list made from more shards goes on from one made from fewer;
+# tinystories_ref.py must refuse a count that reads on into a shard that
+# isn't there, naming it; and llamada_train must refuse, each with its own
+# line: a file that names shards given a shard, one that names none given
+# a folder, a named shard that isn't there, one not a whole number of ids,
+# a window that runs past its shard (into the next, in the one array),
+# windows before the first "shard" line, and, in a list of one shard's
+# windows (the form every other piece uses), a window one id past it.
+function Test-Windows {
+    $none = @(1, 0, 0)
+    cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
+    if ($LASTEXITCODE) {
+        Write-Host '  python with torch and numpy is needed (README: Setup)'
+        return $none
+    }
+    New-Item -ItemType Directory -Force out | Out-Null
+    $root = Join-Path $scratchDir 'windows'
+    $folder = Join-Path $root 'TinyStories_all_data'   # as tinystories.py names it
+    Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $rng = [Random]::new(2026)
+    $size = @{}
+    for ($k = 0; $k -lt 50; $k++) {
+        $ids = 256 * (1 + $k % 5 + 1) + ($k * 37) % 256
+        $b = [byte[]]::new(2 * $ids); $rng.NextBytes($b)
+        $name = 'data{0:D2}.bin' -f $k
+        [IO.File]::WriteAllBytes((Join-Path $folder $name), $b)
+        $size[$name] = $ids
+    }
+    $count = 400
+    $windows = Join-Path $root 'windows.txt'
+    cmd /c "python -I tools\tinystories_ref.py train-windows ""$folder"" $count ""$windows"" > nul 2> out\windows_py.err"
+    if ($LASTEXITCODE) { Get-Content out\windows_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "python tools\torch_ref.py pretok ""$folder"" $count > out\windows_py.txt 2>> out\windows_py.err"
+    if ($LASTEXITCODE) { Get-Content out\windows_py.err | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }; return $none }
+    cmd /c "bin\llamada_train.exe windows ""$folder"" ""$windows"" > out\windows_ada.txt 2> out\windows_ada.err"
+    if ($LASTEXITCODE) { Get-Content out\windows_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
+    $bad = 0; $n = 0
+    $py = @(Get-Content out\windows_py.txt); $ada = @(Get-Content out\windows_ada.txt)
+    for ($i = 0; $i -lt [Math]::Max($py.Count, $ada.Count); $i++) {
+        $n++
+        if ($i -ge $py.Count -or $i -ge $ada.Count -or $py[$i] -cne $ada[$i]) {
+            if ($bad -lt $Show) { Write-Host "  window $($i + 1): llamada's ids are not PretokDataset's" }
+            $bad++
+        }
+    }
+    if ($py.Count -ne $count) { Write-Host "  PretokDataset gave $($py.Count) windows, not $count"; $bad++ }
+    # Past two passes over the 49 shards.
+    $lines = @(Get-Content $windows)
+    $readings = @($lines | Where-Object { $_.StartsWith('shard ') }).Count
+    $n++
+    if ($readings -le 2 * 49) { Write-Host "  $readings shard readings: the windows don't reach a third pass"; $bad++ }
+    # The list made from data26.bin alone: the folder's list's first shard.
+    $alone = Join-Path $root 'alone.txt'
+    $w26 = [Math]::Floor($size['data26.bin'] / 256) - 1
+    cmd /c "python -I tools\tinystories_ref.py train-windows ""$folder\data26.bin"" $w26 ""$alone"" > nul 2>> out\windows_py.err"
+    $code = $LASTEXITCODE
+    $first = @(Get-Content $alone -ErrorAction SilentlyContinue)
+    $n++
+    if ($code -or $first.Count -ne $w26 + 1 -or $first[0] -cne $lines[0] -or $lines[1] -cne 'shard data26.bin' -or
+        ($first[1..$w26] -join "`n") -cne ($lines[2..($w26 + 1)] -join "`n") -or -not $lines[$w26 + 2].StartsWith('shard ')) {
+        Write-Host "  the list made from data26.bin alone is not the folder's list's first shard"; $bad++
+    }
+    # A folder holding data26.bin alone: a count past its windows reads on
+    # into data24.bin, which isn't there.
+    $only = Join-Path $root 'only26\TinyStories_all_data'
+    New-Item -ItemType Directory -Force $only | Out-Null
+    Copy-Item (Join-Path $folder 'data26.bin') $only
+    cmd /c "python -I tools\tinystories_ref.py train-windows ""$only"" $($w26 + 1) ""$root\past.txt"" > nul 2> out\windows_past.err"
+    $code = $LASTEXITCODE
+    $n++
+    if (-not $code -or -not ((Get-Content out\windows_past.err -Raw) -match "into data24\.bin, which isn't there")) {
+        Write-Host "  tinystories_ref.py: a count past data26.bin's windows, with no data24.bin, not refused naming it (status $code)"; $bad++
+    }
+    # llamada_train's refusals.
+    $odd = Join-Path $root 'odd'
+    New-Item -ItemType Directory -Force $odd | Out-Null
+    $b = [IO.File]::ReadAllBytes((Join-Path $folder 'data24.bin'))
+    [IO.File]::WriteAllBytes((Join-Path $odd 'data24.bin'), $b[0..($b.Length - 2)])
+    [IO.File]::WriteAllText((Join-Path $root 'odd.txt'), "max_seq_len 256`nshard data24.bin`n0`n")
+    # data24 after it, so that the window would read on into it.
+    [IO.File]::WriteAllText((Join-Path $root 'past26.txt'), "max_seq_len 256`nshard data26.bin`n$($size['data26.bin'] - 256)`nshard data24.bin`n0`n")
+    [IO.File]::WriteAllText((Join-Path $root 'before.txt'), "max_seq_len 256`n0`nshard data26.bin`n0`n")
+    [IO.File]::WriteAllText((Join-Path $root 'past_one.txt'), "max_seq_len 256`n0`n$($size['data26.bin'] - 256)`n")
+    $cases = @(
+        @('a file that names shards, given a shard', """$folder\data26.bin"" ""$windows""", 'names its shards: give the folder'),
+        @('a file that names no shard, given a folder', """$folder"" ""$alone""", 'names no shard: give the shard'),
+        @('a named shard that is not there', """$only"" ""$windows""", 'data24.bin: no such shard'),
+        @('a shard not a whole number of ids', """$odd"" ""$root\odd.txt""", 'data24.bin: not a whole number of uint16 ids'),
+        @('a window past its shard', """$folder"" ""$root\past26.txt""", "runs past data26.bin's"),
+        @('windows before the first shard line', """$folder"" ""$root\before.txt""", 'windows before its first "shard" line'),
+        @('a window past the shard of a list of one', """$folder\data26.bin"" ""$root\past_one.txt""", "window 2 at $($size['data26.bin'] - 256) runs past"))
+    foreach ($c in $cases) {
+        $why, $line, $words = $c
+        $n++
+        cmd /c "bin\llamada_train.exe windows $line > out\windows_refused.txt 2> out\windows_refused.err"
+        $code = $LASTEXITCODE
+        $err = @(Get-Content out\windows_refused.err)
+        if ($code -ne 1 -or (Get-Item out\windows_refused.txt).Length -ne 0 -or $err.Count -ne 1 -or
+            -not $err[0].StartsWith('llamada_train: ') -or -not $err[0].Contains($words)) {
+            Write-Host "  $why`: not refused with its line (status $code): $($err -join ' / ')"; $bad++
+        }
+    }
+    if ($bad -eq 0) { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue }
+    return @($bad, $n, $readings)
+}
+
 # The "validation" piece: llamada_train eval against model.py (torch_ref.py
 # validation) on the first 8 windows train.py's validation batches would
 # read from the stories above, pretokenized, with eight tasks; and at the
@@ -990,8 +1113,15 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     }
     $stories = Get-CheckStories
     if (-not $stories) { return $none }
-    $shard = Join-Path $scratchDir 'training.bin'
+    # The shard stands for data26.bin, train.py's first training shard, in
+    # a folder of its own, and the training windows are listed from the
+    # folder (a "shard data26.bin" line, then the starts listed from the
+    # shard alone), so that every run here reads a folder of shards as the
+    # long runs do; the validation windows come from the shard.
+    $shards = Join-Path $scratchDir 'training_shards'
+    $shard = Join-Path $shards 'data26.bin'
     $windows = Join-Path $scratchDir 'training_windows.txt'
+    New-Item -ItemType Directory -Force $shards | Out-Null
     $dir = Join-Path $scratchDir $Name
     $dir1 = Join-Path $scratchDir "${Name}1"
     $dir2 = Join-Path $scratchDir "${Name}2"           # the resumed run's
@@ -1007,20 +1137,20 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     Remove-Item -Recurse -Force $save, $saveE, $saveB -ErrorAction SilentlyContinue
     cmd /c "bin\llamada_train.exe pretokenize $Checkpoint $Tokenizer ""$stories"" ""$shard"" -j 8 > nul 2> out\${Name}_prep.err"
     if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
-    cmd /c "python -I tools\tinystories_ref.py train-windows ""$shard"" 8 ""$windows"" > nul 2>> out\${Name}_prep.err"
+    cmd /c "python -I tools\tinystories_ref.py train-windows ""$shards"" 8 ""$windows"" > nul 2>> out\${Name}_prep.err"
     if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
     cmd /c "python -I tools\tinystories_ref.py windows ""$shard"" 5 ""$valWindows"" > nul 2>> out\${Name}_prep.err"
     if ($LASTEXITCODE) { Get-Content out\${Name}_prep.err | ForEach-Object { Write-Host "  $_" }; return $none }
     $val = """$shard"" ""$valWindows"""   # the validation shard and windows
     $single = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
-        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $trainSettings $Extra -iters 1 -save --out_dir=""$save"" -dump ""$dir1"" -j 1" `
+        -ArgumentList "train $Checkpoint ""$shards"" ""$windows"" $trainSettings $Extra -iters 1 -save --out_dir=""$save"" -dump ""$dir1"" -j 1" `
         -RedirectStandardOutput out\${Name}_ada1.txt -RedirectStandardError out\${Name}_ada1.err
     $null = $single.Handle   # so that ExitCode is kept
     $evalOnly = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
-        -ArgumentList "train $Checkpoint ""$shard"" ""$windows"" $val $trainSettings $Extra --eval_iters=2 --eval_only=True -save --out_dir=""$saveE"" -dump ""$dirE"" -j 1" `
+        -ArgumentList "train $Checkpoint ""$shards"" ""$windows"" $val $trainSettings $Extra --eval_iters=2 --eval_only=True -save --out_dir=""$saveE"" -dump ""$dirE"" -j 1" `
         -RedirectStandardOutput out\${Name}_adaE.txt -RedirectStandardError out\${Name}_adaE.err
     $null = $evalOnly.Handle
-    cmd /c "bin\llamada_train.exe train $Checkpoint ""$shard"" ""$windows"" $val $trainSettings $evalSettings --always_save_checkpoint=True $Extra --out_dir=""$saveB"" -iters 2 -dump ""$dir"" -j 3 > out\${Name}_ada.txt 2> out\${Name}_ada.err"
+    cmd /c "bin\llamada_train.exe train $Checkpoint ""$shards"" ""$windows"" $val $trainSettings $evalSettings --always_save_checkpoint=True $Extra --out_dir=""$saveB"" -iters 2 -dump ""$dir"" -j 3 > out\${Name}_ada.txt 2> out\${Name}_ada.err"
     $code = $LASTEXITCODE
     $single.WaitForExit()
     $evalOnly.WaitForExit()
@@ -1107,7 +1237,7 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     # resumed from; from the run of two's, without always_save_checkpoint;
     # and from it with eval_interval 2 and eval_only. The last two read
     # windows 3 and 4 (gradient_accumulation_steps 1), and write nothing.
-    $resume = "train ""$shard"" ""$windows"" $val $trainSettings $Extra --init_from=resume"
+    $resume = "train ""$shards"" ""$windows"" $val $trainSettings $Extra --init_from=resume"
     $resumed = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
         -ArgumentList "$resume $evalSettings --out_dir=""$save"" -iters 1 -save -dump ""$dir2"" -j 4" `
         -RedirectStandardOutput out\${Name}_ada2.txt -RedirectStandardError out\${Name}_ada2.err
@@ -1225,7 +1355,7 @@ function Test-Training([string]$Extra = '', [string]$Name = 'training') {
     $before = $script:badCount
     $n += 8
     foreach ($why in $saveWhy) { Note $why; $script:badCount++ }
-    if ($Name -eq 'training') { $n += Test-SavedForms $shard $windows $valWindows }
+    if ($Name -eq 'training') { $n += Test-SavedForms $shards $windows $shard $valWindows }
 
     # Resumed: iteration 1's files and lines, as the run of two wrote them.
     $resumed.WaitForExit()
@@ -1345,7 +1475,7 @@ function Get-BytesHash($Parts, [long]$Zeros = 0) {
 # "training"'s own cases of -save and --init_from=resume (Test-Training):
 # a model saved untouched, tied and untied, and twelve resumes or starts
 # that must be refused. Returns how many it compared.
-function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValWindows) {
+function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [string]$ValWindows) {
     $count = 0
     $models = @($Checkpoint)
     $untied = Join-Path $scratchDir 'training_untied.bin'
@@ -1435,10 +1565,10 @@ function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValWindows) 
         @('an evaluation setting without validation data', "train $Checkpoint ""$Shard"" ""$Windows"" $trainSettings --eval_interval=1 -iters 1",
           '--eval_interval=1: evaluating needs the validation shard'),
         @('training windows fewer than an evaluation reads',
-          "train $Checkpoint ""$Shard"" ""$Windows"" ""$Shard"" ""$ValWindows"" $trainSettings --eval_iters=5 -iters 1",
+          "train $Checkpoint ""$Shard"" ""$Windows"" ""$ValShard"" ""$ValWindows"" $trainSettings --eval_iters=5 -iters 1",
           "$(Split-Path -Leaf $Windows): 8 windows, but an evaluation reads the first 10"),
         @('validation windows fewer than an evaluation reads',
-          "train $Checkpoint ""$Shard"" ""$Windows"" ""$Shard"" ""$ValWindows"" $trainSettings --eval_iters=3 -iters 1",
+          "train $Checkpoint ""$Shard"" ""$Windows"" ""$ValShard"" ""$ValWindows"" $trainSettings --eval_iters=3 -iters 1",
           "$(Split-Path -Leaf $ValWindows): 5 windows, but an evaluation reads the first 6"))
     foreach ($c in $cases) {
         $why, $line, $words = $c
@@ -1799,6 +1929,23 @@ foreach ($p in $pieces) {
             $message = "OK   {0} {1} window losses and their mean within {2:0.0e+0} of model.py's;" +
                        " one task gives the same bits as eight"
             Write-Host ($message -f $p, $n, $worst)
+        }
+        continue
+    }
+    if ($p -eq 'windows') {
+        $bad, $n, $readings = Test-Windows
+        if ($bad -and -not $n) {
+            Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
+            $failed++
+        } elseif ($bad) {
+            Write-Host ("FAIL {0,-8} {1} of {2} comparisons failed (above)" -f $p, $bad, $n)
+            $failed++
+        } else {
+            $message = "OK   {0,-8} 400 windows over {1} readings of 49 shards (past two passes) read as" +
+                       " tinystories.py's own PretokDataset yields them, byte for byte; a list made from" +
+                       " data26 alone the start of one made from the folder; a count past the shards there" +
+                       " refused, and seven bad shard folders and files"
+            Write-Host ($message -f $p, $readings)
         }
         continue
     }

@@ -1038,14 +1038,20 @@ def training(checkpoint, coefficients, shard, windows_file, val_shard, val_windo
     p64 = named_params(model64)
 
     # the windows, as PretokDataset cuts them, and train.py's batches of them
-    def read_windows(path):
+    def read_windows(path, shard_path):
+        """The windows file's max_seq_len and starts, all in the shard at
+        shard_path: any "shard" line must name it."""
         with open(path, encoding="ascii") as f:
             lines = f.read().split("\n")
-        return int(lines[0].split()[1]), [int(s) for s in lines[1:] if s]
+        for s in lines[1:]:
+            if s.startswith("shard "):
+                assert s[len("shard "):] == os.path.basename(shard_path), (path, s)
+        return (int(lines[0].split()[1]),
+                [int(s) for s in lines[1:] if s and not s.startswith("shard ")])
 
-    max_seq_len, starts = read_windows(windows_file)
+    max_seq_len, starts = read_windows(windows_file, shard)
     m = np.memmap(shard, dtype=np.uint16, mode="r")
-    val_seq_len, val_starts = read_windows(val_windows)
+    val_seq_len, val_starts = read_windows(val_windows, val_shard)
     assert val_seq_len == max_seq_len
     vm = np.memmap(val_shard, dtype=np.uint16, mode="r")
 
@@ -1229,6 +1235,41 @@ def validation(checkpoint, shard, windows_file):
     print(f"mean {mean:.8E} windows {len(losses)}")
 
 
+# ------------------------------------------------------------ the windows
+
+
+def pretok(folder, count):
+    """The first `count` windows train.py's training batches read, as
+    tinystories.py's own PretokDataset yields them (split "train", no
+    DataLoader workers, no DDP), from the shards in folder, which must be
+    named TinyStories_all_data as tinystories.py names it: "window <k>
+    ids ..." with x's ids and y's last, the window's max_seq_len + 1 ids.
+    tinystories.py imports requests, tqdm and sentencepiece, which
+    PretokDataset doesn't use; stand-ins take the place of those not
+    installed."""
+    import contextlib
+    import types
+    for name in ("requests", "tqdm", "sentencepiece"):
+        try:
+            __import__(name)
+        except ImportError:
+            stub = types.ModuleType(name)
+            stub.tqdm = lambda *args, **kwargs: None
+            stub.SentencePieceProcessor = object
+            sys.modules[name] = stub
+    import tinystories
+    folder = os.path.abspath(folder)
+    assert os.path.basename(folder) == "TinyStories_all_data"
+    tinystories.DATA_CACHE_DIR = os.path.dirname(folder)
+    ds = tinystories.PretokDataset("train", 256, 32000, "llama2")
+    it = iter(ds)
+    for k in range(1, count + 1):
+        with contextlib.redirect_stdout(sys.stderr):  # its "Created a PretokDataset"
+            x, y = next(it)
+        ids = [int(v) for v in x] + [int(y[-1])]
+        print(f"window {k} ids " + " ".join(str(v) for v in ids))
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     if len(sys.argv) == 4 and sys.argv[1] == "loss":
@@ -1243,6 +1284,8 @@ if __name__ == "__main__":
         validation(*sys.argv[2:])
     elif len(sys.argv) >= 10 and sys.argv[1] == "training":
         training(*sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "pretok":
+        pretok(sys.argv[2], int(sys.argv[3]))
     else:
         sys.exit("usage: python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>\n"
                  "       python tools/torch_ref.py backward <checkpoint.bin> <rope_coefficients.txt>\n"

@@ -33,6 +33,16 @@ first. <shard.bin> stands for that shard (the user unpacks only the
 shards in use); counts past its windows are refused, as they would need
 the next shard (data24.bin).
 
+    python -I tools/tinystories_ref.py train-windows <folder> <count> <windows.txt>
+
+the same across the shards pretokenized in <folder>, data26.bin first,
+then data24.bin, ..., and over the 49 again in PretokDataset's next
+order once all are read. Each shard's length decides how many draws its
+shuffle takes, so every shard the windows reach, and every one before
+it, must be there; a count that would read on into one that isn't is
+refused, naming it. Before each shard's starts the file says
+"shard <name>" (llamada_train then takes the folder for the shard).
+
 The standard library only, so it runs with python -I.
 """
 import json
@@ -154,12 +164,67 @@ def train_windows(shard_path, count, out):
     print(f"{count} windows of {shard_path}, standing for {first}", file=sys.stderr)
 
 
+def train_windows_folder(folder, count, out):
+    # PretokDataset.__iter__, lines 185-223, split "train", across the
+    # shards: the while True loop as written, the in-place reshuffle of
+    # the names included. The plumbing changes as in windows(): starts
+    # kept rather than windows yielded, each shard's length from its size;
+    # and the names are those sorted(glob) gives once all 50 shards are
+    # pretokenized, each looked up in folder when the loop reaches it.
+    max_seq_len = MAX_SEQ_LEN
+    worker_id = 0  # train.py: num_workers=0, so no worker_info
+    rank = 0  # no DDP
+    seed = 42 + worker_id + 1337 * rank
+    rng = random.Random(seed)
+    shard_filenames = [f"data{k:02d}.bin" for k in range(50)]  # sorted(glob(...))
+    shard_filenames = shard_filenames[1:]  # the train split
+    runs = []  # (shard, its starts), in the order read
+    n = 0
+    while n < count:  # while True, until count windows
+        rng.shuffle(shard_filenames)
+        for shard in shard_filenames:
+            path = os.path.join(folder, shard)
+            if not os.path.isfile(path):
+                sys.exit(f"{folder}: {count} windows would read on into {shard}, "
+                         f"which isn't there (after {n} windows)")
+            size = os.path.getsize(path)
+            if size % 2:
+                sys.exit(f"{path}: not a whole number of uint16 ids")
+            m_len = size // 2  # len(np.memmap(shard, dtype=np.uint16))
+            num_batches = m_len // max_seq_len
+            num_batches -= 1  # drop the last partial batch
+            assert num_batches > 0, "this shard is way too small? investigate."
+            ixs = list(range(num_batches))
+            rng.shuffle(ixs)
+            starts = []
+            for ix in ixs:
+                start = ix * max_seq_len
+                end = start + max_seq_len + 1
+                assert end <= m_len
+                starts.append(start)
+                n += 1
+                if n == count:
+                    break
+            runs.append((shard, starts))
+            if n == count:
+                break
+    with open(out, "w", encoding="ascii", newline="\n") as o:
+        o.write(f"max_seq_len {max_seq_len}\n")
+        for shard, starts in runs:
+            o.write(f"shard {shard}\n")
+            for st in starts:
+                o.write(f"{st}\n")
+    print(f"{count} windows of {len(runs)} shard readings in {folder}", file=sys.stderr)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if len(a) in (3, 4) and a[0] == "stories":
         stories(a[1], a[2], a[3] if len(a) == 4 else None)
     elif len(a) == 4 and a[0] == "windows":
         windows(a[1], int(a[2]), a[3])
+    elif len(a) == 4 and a[0] == "train-windows" and os.path.isdir(a[1]):
+        train_windows_folder(a[1], int(a[2]), a[3])
     elif len(a) == 4 and a[0] == "train-windows":
         train_windows(a[1], int(a[2]), a[3])
     else:

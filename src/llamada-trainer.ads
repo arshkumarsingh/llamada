@@ -105,7 +105,7 @@ package Llamada.Trainer is
    procedure Batch_Gradient
      (W       : T.E.Weights;
       Ids     : Data.Id_Array;
-      Starts  : Data.Start_Array;
+      Starts  : Data.Offset_Array;
       Count   : Positive;
       Space   : in out Workspace;
       Workers : Positive;
@@ -136,7 +136,7 @@ package Llamada.Trainer is
      (S       : Settings;
       W       : T.E.Weights;
       Ids     : Data.Id_Array;
-      Starts  : Data.Start_Array;
+      Starts  : Data.Offset_Array;
       Space   : in out Workspace;
       Workers : Positive;
       Mean    : out Real;

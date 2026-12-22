@@ -8,7 +8,7 @@ package body Llamada.Evaluation is
      (W      : T.E.Weights;
       A      : in out T.Activations;
       Ids    : Data.Id_Array;
-      Starts : Data.Start_Array;
+      Starts : Data.Offset_Array;
       K      : Positive;
       Mean   : out Real;
       On     : access constant T.Device_Weights := null)
@@ -50,7 +50,7 @@ package body Llamada.Evaluation is
    procedure Window_Losses
      (W       : T.E.Weights;
       Ids     : Data.Id_Array;
-      Starts  : Data.Start_Array;
+      Starts  : Data.Offset_Array;
       Workers : Positive;
       Losses  : out Loss_Array;
       On      : access constant T.Device_Weights := null)

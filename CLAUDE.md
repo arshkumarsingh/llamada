@@ -16,8 +16,8 @@ it, then stop for the user's review before starting the next.
   Checks are scoped to what a change can affect (the user's choice): for
   each piece, run its new or changed pieces and the pieces whose programs
   it touched (`llamada_dump` or `Diagnostics`: the dump pieces;
-  `llamada_train`, `Trainer` or `Data`: `stories`, `validation`,
-  `training`; `Engine`, `Forward` or the kernels: nearly all), with
+  `llamada_train`, `Trainer` or `Data`: `stories`, `windows`,
+  `validation`, `training`; `Engine`, `Forward` or the kernels: nearly all), with
   `-Piece`, under both `alr build` and `alr build --release`; `prove`
   only when a SPARK unit or `Math`'s contracts change. Say in the commit
   which ran. Before closing a milestone, or every few pieces, run the
@@ -197,7 +197,19 @@ it, then stop for the user's review before starting the next.
   `llamada_train` does the rest. Stories are encoded with `run.c`'s
   `encode()`, not sentencepiece (the user's choice), checked byte for
   byte against `ref_dump pretokenize` (piece `stories`); the evaluation
-  against `model.py` (piece `validation`).
+  against `model.py` (piece `validation`). Training shards are prepared
+  in `train.py`'s order (data26, data24, data20, ...: each shard's length
+  sets how many draws the next shuffle takes, so a list needs every shard
+  before the ones it reaches), and each new one is compared once, whole,
+  with `ref_dump pretokenize` (32 processes on slices of its stories),
+  the user's choice: `scripts/prepare-shard.ps1 <name>` does both. Windows across shards name their shard ("shard
+  data26.bin" lines) and take a folder in place of a shard (the user's
+  choice); `Data.Read_Shards` puts the shards in one array of ids, gives
+  each window's offset in it beside its start in its shard (which is
+  what llamada prints), and holds each window to its own shard's end. The windows are checked
+  against `tinystories.py`'s own `PretokDataset` (piece `windows`,
+  `torch_ref.py pretok` importing it with stand-ins for the modules it
+  doesn't use), not only against the lift.
 - A run saves `train.py`'s two files into `out_dir`: `model.bin` in
   `run.c`'s format (`Engine.Write_Checkpoint`; the RoPE tables carried
   over from the file it started from, so a model saved untouched writes

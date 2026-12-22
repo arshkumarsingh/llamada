@@ -33,6 +33,16 @@ with Llamada.Training;
 --  (Llamada.Data.Pretokenize); the checkpoint gives the vocabulary's size,
 --  as run.c takes it.
 --
+--    llamada_train windows <shard.bin | folder> <windows.txt>
+--
+--  The ids of each window of a windows file, as training reads them:
+--  "window <k> ids <id> ..." (scripts/check.ps1, piece "windows", against
+--  what tinystories.py's own PretokDataset yields).  A windows file that
+--  tinystories_ref.py train-windows wrote for a folder of shards names
+--  them ("shard data26.bin" before that shard's windows), and takes the
+--  folder that holds them in place of a shard, here and in eval and
+--  train (Llamada.Data.Read_Shards).
+--
 --    llamada_train eval <checkpoint.bin> <shard.bin> <windows.txt>
 --                       [--device=cpu|cuda] [-matmul <form>] [-j <tasks>]
 --
@@ -122,6 +132,8 @@ procedure Llamada_Train is
         (Standard_Error,
          "usage: llamada_train pretokenize <checkpoint.bin> <tokenizer.bin>"
          & " <stories> <shard.bin> [-j <tasks>]"
+         & ASCII.LF
+         & "       llamada_train windows <shard.bin | folder> <windows.txt>"
          & ASCII.LF
          & "       llamada_train eval <checkpoint.bin> <shard.bin>"
          & " <windows.txt> [--device=cpu|cuda] [-matmul <form>]"
@@ -264,6 +276,26 @@ procedure Llamada_Train is
          & Workers'Image & " tasks");
    end Pretokenize;
 
+   --  llamada_train windows: each window's ids, as training reads them.
+   procedure Print_Windows (Shard, Windows : String) is
+      Ids         : Llamada.Data.Id_Array_Ref;
+      Starts      : Llamada.Data.Start_Array_Ref;
+      Shards      : Llamada.Data.Shard_List;
+      Offsets     : Llamada.Data.Offset_Array_Ref;
+      Max_Seq_Len : Positive;
+   begin
+      Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts, Shards);
+      Llamada.Data.Read_Shards
+        (Shard, Windows, Max_Seq_Len, Shards, Starts.all, Offsets, Ids);
+      for K in Offsets'Range loop
+         Put ("window" & K'Image & " ids");
+         for P in 0 .. Max_Seq_Len loop
+            Put (Ids (Offsets (K) + P)'Image);
+         end loop;
+         New_Line;
+      end loop;
+   end Print_Windows;
+
    procedure Eval (Checkpoint, Shard, Windows : String) is
       Cfg : constant Llamada.Model.Config :=
         Llamada.Model.Read_Config (Checkpoint);
@@ -279,6 +311,8 @@ procedure Llamada_Train is
       W           : Engine.Weights;
       Ids         : Llamada.Data.Id_Array_Ref;
       Starts      : Llamada.Data.Start_Array_Ref;
+      Shards      : Llamada.Data.Shard_List;
+      Offsets     : Llamada.Data.Offset_Array_Ref;
       Max_Seq_Len : Positive;
       Device_W    : aliased Train.Device_Weights;
       On          : access constant Train.Device_Weights := null;
@@ -288,7 +322,7 @@ procedure Llamada_Train is
             raise Setting_Error with S & ": eval takes only --device";
          end if;
       end loop;
-      Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts);
+      Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts, Shards);
       if Max_Seq_Len /= Cfg.Seq_Len then
          raise Llamada.Data.Format_Error with
            Windows & ": windows of" & Max_Seq_Len'Image
@@ -297,7 +331,8 @@ procedure Llamada_Train is
       if Starts'Length = 0 then
          raise Llamada.Data.Format_Error with Windows & ": no windows";
       end if;
-      Llamada.Data.Read_Shard (Shard, Ids);
+      Llamada.Data.Read_Shards
+        (Shard, Windows, Cfg.Seq_Len, Shards, Starts.all, Offsets, Ids);
       Engine.Load (Checkpoint, W);
       if Device = "cuda" then
          Llamada.GPU.Open;
@@ -315,7 +350,8 @@ procedure Llamada_Train is
          Square : Long_Float := 0.0;
          Error  : Long_Float := 0.0;
       begin
-         Eval.Window_Losses (W, Ids.all, Starts.all, Workers, Losses, On);
+         Eval.Window_Losses
+           (W, Ids.all, Offsets.all, Workers, Losses, On);
          for K in Losses'Range loop
             Put ("window " & Trim (K'Image) & " start "
                  & Trim (Starts (K)'Image) & " loss ");
@@ -504,6 +540,12 @@ procedure Llamada_Train is
       Starts      : Llamada.Data.Start_Array_Ref;
       Val_Ids     : Llamada.Data.Id_Array_Ref;
       Val_Starts  : Llamada.Data.Start_Array_Ref;
+      Shards      : Llamada.Data.Shard_List;
+      Val_Shards  : Llamada.Data.Shard_List;
+      --  Where the windows start in Ids and Val_Ids (Read_Shards); Starts
+      --  and Val_Starts are where they start in their shards.
+      Offsets     : Llamada.Data.Offset_Array_Ref;
+      Val_Offsets : Llamada.Data.Offset_Array_Ref;
       Max_Seq_Len : Positive;
       --  train.py's best_val_loss.
       Best        : Llamada.Real := Llamada.Model.First_Best_Val_Loss;
@@ -533,7 +575,7 @@ procedure Llamada_Train is
            "with decay_lr, max_iters must be more than warmup_iters:"
            & " train.py's get_lr divides by their difference";
       end if;
-      Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts);
+      Llamada.Data.Read_Windows (Windows, Max_Seq_Len, Starts, Shards);
       if Max_Seq_Len /= Cfg.Seq_Len then
          raise Llamada.Data.Format_Error with
            Windows & ": windows of" & Max_Seq_Len'Image
@@ -541,7 +583,8 @@ procedure Llamada_Train is
       end if;
       if Evaluating then
          Need_Evaluated (Windows, Starts'Length);
-         Llamada.Data.Read_Windows (Val_Windows, Max_Seq_Len, Val_Starts);
+         Llamada.Data.Read_Windows
+           (Val_Windows, Max_Seq_Len, Val_Starts, Val_Shards);
          if Max_Seq_Len /= Cfg.Seq_Len then
             raise Llamada.Data.Format_Error with
               Val_Windows & ": windows of" & Max_Seq_Len'Image
@@ -588,9 +631,12 @@ procedure Llamada_Train is
               & Natural'Image (Done + Steps - 1) & ", of" & Per'Image
               & " each, read" & Positive'Image ((Done + Steps) * Per);
          end if;
-         Llamada.Data.Read_Shard (Shard, Ids);
+         Llamada.Data.Read_Shards
+           (Shard, Windows, Cfg.Seq_Len, Shards, Starts.all, Offsets, Ids);
          if Evaluating then
-            Llamada.Data.Read_Shard (Val_Shard, Val_Ids);
+            Llamada.Data.Read_Shards
+              (Val_Shard, Val_Windows, Cfg.Seq_Len, Val_Shards,
+               Val_Starts.all, Val_Offsets, Val_Ids);
          end if;
          Tr.Allocate_Gradients (W, G);
          if Use_GPU then
@@ -618,11 +664,11 @@ procedure Llamada_Train is
                   Dir   : constant String := Setting_Value ("out_dir", "out");
                begin
                   Loop_Of.Estimate_Loss
-                    (Set, W, Ids.all, Starts.all, Space.all, Tasks, Train,
+                    (Set, W, Ids.all, Offsets.all, Space.all, Tasks, Train,
                      On);
                   Loop_Of.Estimate_Loss
-                    (Set, W, Val_Ids.all, Val_Starts.all, Space.all, Tasks,
-                     Val, On);
+                    (Set, W, Val_Ids.all, Val_Offsets.all, Space.all,
+                     Tasks, Val, On);
                   Put_Line ("step " & Trim (It'Image) & ": train loss "
                             & Fixed_4 (Long_Float (Train)) & ", val loss "
                             & Fixed_4 (Long_Float (Val)));
@@ -649,8 +695,8 @@ procedure Llamada_Train is
             exit when It = 0 and then Evaluating and then Set.Eval_Only;
             declare
                First   : constant Positive := Starts'First + It * Per;
-               Batch   : Llamada.Data.Start_Array renames
-                 Starts (First .. First + Per - 1);
+               Batch   : Llamada.Data.Offset_Array renames
+                 Offsets (First .. First + Per - 1);
                Name    : constant String :=
                  (if Dumping then Dump_Dir (1) & "/iter" & Trim (It'Image)
                   else "");
@@ -669,7 +715,7 @@ procedure Llamada_Train is
                   for K in Batch'Range loop
                      Put ("iter " & Trim (It'Image) & " window "
                           & Trim (K'Image) & " start "
-                          & Trim (Batch (K)'Image) & " loss ");
+                          & Trim (Starts (K)'Image) & " loss ");
                      Real_IO.Put (Losses (K), Fore => 1, Aft => 8, Exp => 3);
                      New_Line;
                   end loop;
@@ -779,7 +825,9 @@ begin
 
    if Positional.Is_Empty or else Natural (Dump_Dir.Length) > 1 then
       raise Usage_Error;
-   elsif Positional (1) = "pretokenize" and then Matmul_Set then
+   elsif (Positional (1) = "pretokenize" or else Positional (1) = "windows")
+     and then Matmul_Set
+   then
       raise Usage_Error;
    elsif Positional (1) /= "train"
      and then (Iters_Set or else Save_Set or else not Dump_Dir.Is_Empty
@@ -792,6 +840,9 @@ begin
    then
       Pretokenize
         (Positional (2), Positional (3), Positional (4), Positional (5));
+   elsif Natural (Positional.Length) = 3 and then Positional (1) = "windows"
+   then
+      Print_Windows (Positional (2), Positional (3));
    elsif Natural (Positional.Length) = 4 and then Positional (1) = "eval" then
       Eval (Positional (2), Positional (3), Positional (4));
    elsif Positional (1) = "train"

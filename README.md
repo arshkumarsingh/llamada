@@ -98,8 +98,12 @@ the tensor cores (the `training` and `tf32` checks). And, given the
 validation shard, a run evaluates as `train.py` does: `estimate_loss`
 every `eval_interval` iterations, within 2e-4 of `model.py`'s in float64
 (it comes within 1e-7, and 1.7e-7 on the tensor cores), saving where
-`train.py` saves. Next: training
-data past `data26`, and the long runs.
+`train.py` saves. And training reads on past `data26`, its first shard,
+into the next, as `train.py` does: a folder of shards, its windows those
+`tinystories.py`'s own `PretokDataset` yields, byte for byte, across
+shards and passes over them (the `windows` check); `data24`, the second,
+is prepared, and gives `run.c`'s `encode()`'s bytes. Next: the long
+runs, and the shards they read.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -122,6 +126,7 @@ OK   backward 146307 gradient values within bounds of float64 autograd (worst at
 OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst at 0.03 of it); the oracle's own checks at 0.29 of theirs; logits within 3.1e-5, mean losses within 8.4e-7
 OK   optimizer 470 learning rates, norms and tensors within bounds of torch in float64 (worst at 0.76 of its bound); torch's own float32 AdamW at 0.73
 OK   stories  312 stories, 65065 ids match run.c's encode() byte for byte, with 1 and 8 tasks
+OK   windows  400 windows over 132 readings of 49 shards (past two passes) read as tinystories.py's own PretokDataset yields them, byte for byte; a list made from data26 alone the start of one made from the folder; a count past the shards there refused, and seven bad shard folders and files
 OK   validation 8 window losses and their mean within 1.2e-5 of model.py's; one task gives the same bits as eight
 OK   training 625 losses, gradients, norms, rates, steps and evaluations of two iterations within bounds of model.py and torch in float64 (worst at 0.87 of its bound); the step moved the gradient 9.1e-1; one task gives the same bits as three; evaluated and saved where train.py does (always_save_checkpoint, an improvement, an equal loss, eval_interval, eval_only, at iteration 0 only); saved and resumed, the same bits as one run, model.bin the trained weights in run.c's format (run.c prints what llamada does from it), a model saved untouched its own file (tied and untied), and twelve bad starts refused
 OK   generate 598 lines match run.c bit for bit
@@ -253,8 +258,13 @@ loaded in   24 ms
      `best_val_loss` carried through `ckpt.bin`), when given the
      validation shard (both builds; on the CPU and the tensor cores, and
      the GPU's bytes the CPU's)
-   - [ ] Training runs on TinyStories on the GPU (data past `data26`, the
-     long runs)
+   - [x] Data past `data26`: a folder of shards (`tinystories_ref.py
+     train-windows` on a folder names each shard before its windows),
+     read as `tinystories.py`'s own `PretokDataset` yields it across
+     shards and passes; `data24` prepared and checked against `run.c`'s
+     `encode()`, byte for byte
+   - [ ] Training runs on TinyStories on the GPU (the long runs, and the
+     shards they read)
 
 ## How it is checked
 
@@ -426,7 +436,42 @@ loaded in   24 ms
   shard holds beyond printable ASCII and newline (curly quotes, dashes, a
   tab, é, ñ, an ellipsis, a no-break space), the two that are empty once
   stripped, the longest (4,251 bytes) and the last. Once, the whole
-  shard: 100,000 stories, 20,658,981 ids, the same bytes from both.
+  shard: 100,000 stories, 20,658,981 ids, the same bytes from both. And
+  once for each training shard prepared past `data26` (`data24` so far),
+  the whole shard, `run.c`'s `encode()` run as 32 processes on slices of
+  the stories: the same bytes.
+- **The windows, against tinystories.py's own PretokDataset.** The
+  `windows` piece writes 50 small shards of random ids (`data00` to
+  `data49`, shard k with 1 + k mod 5 windows and 37k mod 256 ids left
+  over, so every count of each comes up), lists the first 400 windows of
+  `train.py`'s training split with `tinystories_ref.py train-windows` on
+  the folder (132 readings of a shard: past two passes over the 49), and
+  `llamada_train windows` must print every window's 257 ids, byte for
+  byte, as `tinystories.py`'s own `PretokDataset` yields them
+  (`torch_ref.py pretok` imports it, with stand-ins for `requests`,
+  `tqdm` and `sentencepiece`, which it imports but doesn't use). That
+  holds the lift (the names shuffled, each shard's windows from the same
+  `random.Random(42)` in turn, the next pass's names shuffled again in
+  place, the last partial batch dropped, `data00` left to validation) and
+  llamada's reading (each shard in its place in one array of ids, each
+  window within its own shard) to `train.py`'s own. The list made from
+  `data26.bin` alone (as the other pieces make theirs) must be the
+  folder's list's first shard, so a list made from more shards goes on
+  from one made from fewer. `tinystories_ref.py` must refuse a count that
+  reads on into a shard that isn't there, naming it, and `llamada_train`
+  seven bad inputs, each with its own line: a file that names shards
+  given a shard, one that names none given a folder, a named shard that
+  isn't there, one not a whole number of ids, a window that runs past its
+  shard (into the next, in the one array), windows before the first
+  "shard" line, and, in a list of one shard's windows (the form every
+  other piece uses), a window one id past it. Once, on the real folder
+  (`data24` and `data26`): the list made from it starts with the 512
+  windows of `train_windows.txt` made from `data26.bin` alone;
+  `llamada_train windows` reads the three windows either side of the
+  step from `data26` into `data24` as the shards hold them; and `eval` on
+  the folder gives those six windows the losses, bit for bit, that it
+  gives them from two lists of one shard each, printing each window's
+  start in its shard, as the list has it.
 - **The evaluation, against model.py.** The `validation` piece
   pretokenizes those stories, lists the first 8 windows `train.py`'s
   validation batches would read from them (`tinystories_ref.py`, with
@@ -440,7 +485,9 @@ loaded in   24 ms
 - **The training loop, against model.py and torch.** The `training`
   piece runs `llamada_train train` on windows of those stories, as
   `train.py`'s training batches would read them from its first training
-  shard (`tinystories_ref.py train-windows`): two iterations of two
+  shard (`tinystories_ref.py train-windows` on a folder holding them as
+  `data26.bin`, so every run in the piece reads a folder of shards, as
+  the long runs do): two iterations of two
   micro-steps of two windows, at `train.py`'s rate of 5e-4 with no warmup
   (5e-4, then 2.5e-4: neither 0, so the second gradient is taken where
   the first step moved the weights), and `grad_clip` 12.0, between the
@@ -1165,16 +1212,59 @@ window losses (`torch_ref.py validation`) are within 1.1e-5 of these. It took ab
 with 24 tasks, in a release build. The windows vary from 0.54 to 2.86.
 
 Training reads `train.py`'s training split. Its batches come from the
-49 training shards in an order Python's `random` picks, `data26` first;
-only that shard is unpacked so far (100,000 stories, 20,668,097 ids):
+49 training shards in an order Python's `random` picks, `data26` first,
+then `data24`, `data20`, `data12`, `data05`, ...; only those two are
+unpacked so far. A shard takes about 6 minutes to pretokenize with 32
+tasks (`data26`: 340 seconds in a release build; `data24`: 370), and
+holds about 80,700 windows, 157 iterations of `train.py`'s 512:
 
 ```powershell
-tar -xzf C:\llamada-data\TinyStories_all_data.tar.gz -C C:\llamada-data\TinyStories_all_data ./data26.json
-python -I tools\tinystories_ref.py stories $d\data26.json $d\data26.stories
-bin\llamada_train pretokenize models\stories15M.bin ref\llama2.c\tokenizer.bin $d\data26.stories $d\data26.bin
+tar -xzf C:\llamada-data\TinyStories_all_data.tar.gz -C C:\llamada-data\TinyStories_all_data ./data26.json ./data24.json
+foreach ($n in 'data26', 'data24') {
+  python -I tools\tinystories_ref.py stories $d\$n.json $d\$n.stories
+  bin\llamada_train pretokenize models\stories15M.bin ref\llama2.c\tokenizer.bin $d\$n.stories $d\$n.bin
+}
 python -I tools\tinystories_ref.py train-windows $d\data26.bin 512 $d\train_windows.txt
 bin\llamada_train train models\stories15M.bin $d\data26.bin $d\train_windows.txt --learning_rate=5e-5 --warmup_iters=10 --max_iters=1000 -iters 1
 ```
+
+(`data26` and `data24`: 20,668,097 and 20,612,077 ids, 80,733 and 80,514
+windows.) Given the folder instead of a shard, `train-windows` lists the
+windows on across the shards in the order `train.py` reads them, and over
+the 49 again, in `PretokDataset`'s next order, once all are read:
+
+```powershell
+python -I tools\tinystories_ref.py train-windows $d 161247 $d\train_windows_2.txt
+bin\llamada_train train models\stories15M.bin $d $d\train_windows_2.txt ...
+```
+
+The file says `shard data26.bin` before that shard's starts, and
+`shard data24.bin` before the next's, and `llamada_train` then takes the
+folder that holds them where it took a shard (in `eval` and `train`, and
+`windows`, which prints each window's ids). Each shard's length decides
+how many draws its shuffle takes, so `train-windows` needs every shard
+the windows reach, and every one before it: one window more than these
+two hold is refused, naming `data20.bin`. A list made from more shards
+goes on from one made from fewer (its first 512 windows are
+`train_windows.txt`'s), so a run resumed with a longer list reads on as
+before. `train` reads every shard the list names, one after another, into
+one array of ids, and holds each window to its own shard's end; what it
+prints of a window (`eval`'s lines, `-dump`'s) is its start in its shard,
+as the list has it. All 49 shards would be about 1.01e9 ids, 2.0 GB, in
+the one array; only two have been read together so far.
+
+To prepare the next shard (in `train.py`'s order: `data20`, `data12`,
+`data05`, ...), with a release build in `bin\`:
+
+```powershell
+.\scripts\prepare-shard.ps1 data20
+```
+
+It unpacks the shard's JSON, takes its stories out, pretokenizes them,
+then compares the shard with `run.c`'s own `encode()`, byte for byte (the
+user's choice: every shard prepared is checked), with 32 `ref_dump
+pretokenize` processes on slices of its stories at once: about 6 minutes
+each. Preparing `data24` again with it gave the same file.
 
 `train` takes `train.py`'s settings as its `configurator.py` takes them
 (`--name=value`), with its defaults (`batch_size` 128,
@@ -1298,7 +1388,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-kernel_proofs.ad[sb]` | Never called: instantiates `Shapes` for any valid `Config`, so GNATprove proves the typed kernels |
 | `src/llamada-engine.ad[sb]` | Generic over a `Shapes` instance: typed `Weights`, their loader and writers (`Write_Checkpoint`, `run.c`'s format; `Write_Tensors`), `Run_State`, `Forward` |
 | `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, and `Backward`, each a step for every position before the next, on the CPU or wholly on the GPU, the activations kept there (`Device_Weights`, `Device_Activations`, `Device_Gradients`, typed by shape as records, so that no GPU operation is inherited with matrices of one type); `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
-| `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` |
+| `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` (one shard's, or a folder's, naming its shards), `Read_Shards` (the shards a list names, in one array of ids) |
 | `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss (`Window_Loss`), in tasks |
 | `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory, streams, copies and launches on them |
 | `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, the window's tokens, and its matmuls' `Precision`: exact, or 3xTF32 on the tensor cores); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting |
@@ -1314,14 +1404,14 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |
 | `src/llamada-diagnostics.ad[sb]` | Summary and the bit-exact dumps |
 | `src/llamada_dump.adb` | Dump tool, one subcommand per piece, plus `info` (`bin/llamada_dump`) |
-| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize`, `eval` and `train`, with `-save`, `--init_from=resume` and, given the validation shard, `train.py`'s evaluation and its saves (`bin/llamada_train`) |
+| `src/llamada_train.adb` | `llama2.c`'s training scripts so far: `pretokenize`, `windows`, `eval` and `train` (on a shard or a folder of them), with `-save`, `--init_from=resume` and, given the validation shard, `train.py`'s evaluation and its saves (`bin/llamada_train`) |
 | `tools/ref_dump.c` | The same dumps from `run.c`'s own code; `rope_coefficients`: `run.c`'s RoPE cosines and sines for the `backward` piece's oracle; and `pretokenize`, stories encoded by `run.c`'s `encode()` |
-| `tools/tinystories_ref.py` | What needs Python's own functions, lifted from `tinystories.py`: the stories out of a shard's JSON, and the windows `train.py`'s validation and training batches read |
-| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, the `validation` piece's window losses, and the `training` piece's iterations of `train.py`'s loop and its evaluations |
+| `tools/tinystories_ref.py` | What needs Python's own functions, lifted from `tinystories.py`: the stories out of a shard's JSON, and the windows `train.py`'s validation and training batches read (training's from one shard, or across a folder of them) |
+| `tools/torch_ref.py` | `ref/llama2.c/model.py` as the oracle for training: the checkpoint loaded into it, the `loss` piece's lines, the `backward` piece's exact gradients and bounds (with `run.c`'s RoPE cosines and sines, from `ref_dump rope_coefficients`), the `gradients` piece's comparison of every weight's gradient, the `optimizer` piece's torch AdamW, the `validation` piece's window losses, the `training` piece's iterations of `train.py`'s loop and its evaluations, and the `windows` piece's windows, from `tinystories.py`'s own `PretokDataset` |
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
-| `scripts/` | C reference build, `check.ps1`, and `speed.ps1` |
+| `scripts/` | C reference build, `check.ps1`, `speed.ps1`, and `prepare-shard.ps1` (one training shard, checked against `run.c`'s `encode()`) |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
 
