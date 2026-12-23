@@ -114,6 +114,16 @@ window by window, the trained model's loss is 0.0031 above stories15M's
 `run.c` and `llamada` print the same bytes from the trained weights (see
 "The long run").
 
+Milestone 7, `run.c`'s chat mode with the model on the GPU, has begun.
+Its first piece runs `run.c`'s `forward()` on the GPU a position at a
+time, as generation does: `Llamada.Device_Engine` copies the weights to
+the device once and keeps the KV cache there, computes each position's
+key and value straight into their cache rows, as `run.c` does, through
+views of device memory (`GPU.Rows_Of`), and attends from that position
+over the rows before it; only the logits come back to the host. They are
+`run.c`'s at all 256 positions, bit for bit, on stories15M and on an
+untied copy whose classifier is not the embedding (the `gpu` check).
+
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 Once upon a time, there was a little girl named Lily. She loved to play
@@ -126,7 +136,7 @@ achieved tok/s: ...
 OK   weights  42 lines match run.c bit for bit
 OK   math     3469 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
-OK   shapes   the engine compiles; all 29 wrong statements are type errors on their own line
+OK   shapes   the engine compiles; all 36 wrong statements are type errors on their own line
 OK   prove    2048 checks: 1815 proved, 233 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
@@ -143,7 +153,7 @@ OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
 OK   text     48 command lines give run.c's bytes and exit code
-OK   gpu      49479 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU); 17129 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
+OK   gpu      81991 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU; forward () a position at a time, tied and untied); 18345 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
 OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 611 training values within their bounds (worst at 0.80), one task the same bits as three, evaluated and saved where train.py does, saved and resumed the same bits as one run
 ```
 
@@ -279,6 +289,19 @@ loaded in   24 ms
      by window with exact matmuls, within the +0.005 fixed before it; the
      trained weights give `run.c`'s bytes in `llamada`
      (`scripts/long-run.ps1`)
+7. [ ] Chat mode (`run.c`'s `chat()`), the model on the GPU: each
+   token's forward pass there, `run.c`'s bits; reading the input, the
+   tokenizer, sampling and printing stay on the host (top-p's order of
+   equal probabilities is C's `qsort`'s). Both the user's choice, as is
+   the GPU by default where there is one.
+   - [x] `run.c`'s `forward()` on the GPU, a position at a time:
+     `Llamada.Device_Engine`, the KV cache kept on the device; every
+     position's logits bit-identical to `run.c`'s, tied and untied (both
+     builds)
+   - [ ] `llamada` on the GPU by default, `--device=cpu` for the CPU,
+     the `text` piece's command lines on both
+   - [ ] Chat mode: `run.c`'s `chat()`, its turns read from standard
+     input, byte for byte against `run.c`, on both devices
 
 ## How it is checked
 
@@ -607,43 +630,61 @@ loaded in   24 ms
   sequence takes four and the 37-position one a part of one; the norms,
   RoPE, attention, SwiGLU and the residual adds each in one launch too;
   and every activation's hash and the logits, copied back, must be
-  `ref_dump sequence`'s, bit for bit. The rest of the step's kernels
-  (`llamada_dump gpu_step`) are each compared with the CPU's computation
-  of the same in the same run, bit for bit: RMS norm, RoPE (on all 256
-  positions, and backward), attention (37 positions, all 256, and with
-  key/value heads shared by two query heads, which stories15M doesn't
-  have), the residual add, SwiGLU (with built inputs past +-89, where
-  `exp` overflows), the loss (on logits from the weights, and built rows:
-  a largest value tied between +0 and -0, a spread so wide that nearly
-  every exponential underflows, the largest in the last column), and the
-  backward kernels of each. They share one `exp`, which must be this
-  CPU's `expf` on every float (`llamada_dump gpu_exp`, all 4,278,190,082
-  that aren't NaNs; see "Things that bite"). Then the backward pass's
-  matmuls, also not in `run.c`: `llamada_dump gpu_backward` runs each on
-  the GPU and then the CPU's computation of the same, and every line must
-  match, bit for bit: the input gradient DX = W'g for every weight shape
-  (37 positions, and one), the weights' gradient added from the weight
-  itself as a non-zero start, the embedding's rows (a token repeated at
-  several positions, its terms added in position order), one gradient
-  added to another, and "saturate", built: sums past float's largest,
-  which the input gradient takes in double and then saturates to the
-  largest float with its sign (`Math.To_Real`; one is halfway to 2^128,
-  which rounds to even, to infinity). Then the whole backward pass: the
-  `gradients` dump with the matmuls on the GPU (`gpu_gradients`) must
-  write the CPU's bytes, every gradient file of three sequences each
-  added to the last, and so must two iterations of `llamada_train train
-  --device=cuda`, with one task and with three: the same lines, and the
-  same gradient, parameter and moment files, as the CPU's run. Both on
-  stories15M and on an untied copy the piece makes (its classifier a
-  copy of the embedding, a tensor of its own, kept, added and copied
-  back apart on the device), with the whole step on the GPU. And
-  `llamada_train eval --device=cuda`, with
+  `ref_dump sequence`'s, bit for bit. Then `run.c`'s `forward()` a
+  position at a time on the GPU (`llamada_dump gpu_forward`, through
+  `Llamada.Device_Engine`): the `forward` piece's 256 positions, each
+  one token's pass with the KV cache kept on the device and its logits
+  copied back, must be `ref_dump forward`'s, bit for bit, on stories15M
+  and on an untied copy the piece makes, whose classifier is the
+  embedding's rows in reverse order (a copy with the embedding's own
+  values would hide the embedding read in the classifier's place). Each
+  of six mutations fails it: the first position left out of either
+  attention kernel, views that ignore their first row, RoPE reading its
+  table's row 0, the key and value caches swapped, and the embedding as
+  the classifier, which only the untied copy shows (`check.ps1` itself
+  fails on that one); `gpu_sequence`, whose passes start at position 0
+  and don't go through `Device_Engine`, passes all six. The
+  rest of the step's kernels (`llamada_dump gpu_step`) are each compared
+  with the CPU's computation of the same in the same run, bit for bit:
+  RMS norm, RoPE (on all 256 positions, and backward), attention (37
+  positions, all 256, and with key/value heads shared by two query
+  heads, which stories15M doesn't have), the kernels as `Device_Engine`
+  runs a later position on its own (attention from the last position,
+  from three in the middle, and with shared heads from the last; RoPE
+  and a matmul writing through a view of one cache row, the last and
+  another, every row of the cache shown, so that a write into the wrong
+  row shows), the residual add, SwiGLU (with built inputs past +-89,
+  where `exp` overflows), the loss (on logits from the weights, and
+  built rows: a largest value tied between +0 and -0, a spread so wide
+  that nearly every exponential underflows, the largest in the last
+  column), and the backward kernels of each. They share one `exp`, which
+  must be this CPU's `expf` on every float (`llamada_dump gpu_exp`, all
+  4,278,190,082 that aren't NaNs; see "Things that bite"). Then the
+  backward pass's matmuls, also not in `run.c`: `llamada_dump
+  gpu_backward` runs each on the GPU and then the CPU's computation of
+  the same, and every line must match, bit for bit: the input gradient
+  DX = W'g for every weight shape (37 positions, and one), the weights'
+  gradient added from the weight itself as a non-zero start, the
+  embedding's rows (a token repeated at several positions, its terms
+  added in position order), one gradient added to another, and
+  "saturate", built: sums past float's largest, which the input gradient
+  takes in double and then saturates to the largest float with its sign
+  (`Math.To_Real`; one is halfway to 2^128, which rounds to even, to
+  infinity). Then the whole backward pass: the `gradients` dump with the
+  matmuls on the GPU (`gpu_gradients`) must write the CPU's bytes, every
+  gradient file of three sequences each added to the last, and so must
+  two iterations of `llamada_train train --device=cuda`, with one task
+  and with three: the same lines, and the same gradient, parameter and
+  moment files, as the CPU's run. Both on stories15M and on an untied
+  copy the piece makes (its classifier a copy of the embedding, a tensor
+  of its own, kept, added and copied back apart on the device), with the
+  whole step on the GPU. And `llamada_train eval --device=cuda`, with
   one task and with three, must print the bytes the CPU's `eval` prints,
-  on 4 windows of the `validation` piece's stories.
-  Without an NVIDIA GPU or driver the piece is skipped, saying why (the
-  user's choice); hiding every device (`CUDA_VISIBLE_DEVICES=-1`) shows it
-  does. Its GPU runs are `-matmul exact`: the default, the tensor cores,
-  gives other bits.
+  on 4 windows of the `validation` piece's stories. Without an NVIDIA
+  GPU or driver the piece is skipped, saying why (the user's choice);
+  hiding every device (`CUDA_VISIBLE_DEVICES=-1`) shows it does. Its GPU
+  runs are `-matmul exact`: the default, the tensor cores, gives other
+  bits.
 - **The tensor cores, against the CPU and float64.** The `tf32` piece
   checks the matmuls in 3xTF32 (`Llamada.GPU.TF32x3`, one kernel for the
   forward matmul and both backward ones). `llamada_dump tf32` runs each
@@ -683,7 +724,8 @@ loaded in   24 ms
   on K, SwiGLU on a `Dim` vector, FFN-sized RMS norm weights, Q into the
   key cache, the FFN's hidden state into the residual, the embedding row
   looked up by position, a cache row indexed by token, and `Forward`
-  called with token and position swapped), and sixteen in `Training`'s.
+  called with token and position swapped), sixteen in `Training`'s, and
+  seven in `Device_Engine`'s.
   On the CPU, five in the forward pass (`W2` as the gate, keys from Wq,
   the FFN norm over hidden rows, a query row into the key cache, logits
   rows as the classifier's input) and five in the backward pass (W2's
@@ -692,13 +734,17 @@ loaded in   24 ms
   gradients swapped, attention's backward into a key gradient); on the
   GPU, six (queries from Wk, an activation passed as the weight, the FFN
   norm over hidden rows, Wk as attention's keys, W1's gradient into
-  W2's, the embedding's gradient from hidden rows). Each must fail with a
-  type error on its own line and nowhere else. These are generic bodies,
-  compiled with no dimension known, so only the types can reject them.
-  The GPU's matrices are records around `GPU.Device_Matrix`, not types
-  derived from it: a derived type would inherit every GPU operation with
-  all its matrices of one type, under which the activation passed as a
-  weight would compile. The types can't reject a swap between two weights of one
+  W2's, the embedding's gradient from hidden rows). In
+  `Device_Engine`'s, a position at a time on the GPU: the key from Wq,
+  the query into the key cache, RoPE with Q and K swapped, attention on
+  the key, W1 as the down projection, a cache row taken by token, the
+  logits from Wq. Each must fail with a type error on its own line and
+  nowhere else. These are generic bodies, compiled with no dimension
+  known, so only the types can reject them. The GPU's matrices are
+  records around `GPU.Device_Matrix`, not types derived from it: a
+  derived type would inherit every GPU operation with all its matrices
+  of one type, under which the activation passed as a weight would
+  compile. The types can't reject a swap between two weights of one
   shape (W1's gradient into W3's): the `gpu` piece's byte comparisons
   catch that one (a mutation showed it).
 - **By proof.** The `prove` piece runs GNATprove (all three provers, a
@@ -1523,8 +1569,9 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `src/llamada-training.ad[sb]` | Generic over an engine: the forward pass over a whole sequence, keeping every activation (`Activations`), the loss, and `Backward`, each a step for every position before the next, on the CPU or wholly on the GPU, the activations kept there (`Device_Weights`, `Device_Activations`, `Device_Gradients`, typed by shape as records, so that no GPU operation is inherited with matrices of one type); `train.py`'s optimizer step (`Learning_Rate`, `Clip_Gradients`, `Step`) |
 | `src/llamada-data.ad[sb]` | TinyStories as `train.py` reads it: `Pretokenize` (stories to a shard of uint16 ids, with `run.c`'s encoder), `Read_Shard`, `Read_Windows` (one shard's, or a folder's, naming its shards), `Read_Shards` (the shards a list names, in one array of ids) |
 | `src/llamada-evaluation.ad[sb]` | Generic over a `Training` instance: `train.py`'s `estimate_loss`, each window's loss (`Window_Loss`), in tasks |
-| `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory, streams, copies and launches on them |
-| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, the window's tokens, and its matmuls' `Precision`: exact, or 3xTF32 on the tensor cores); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting |
+| `src/llamada-cuda.ad[sb]` | The little of NVIDIA's CUDA driver API llamada uses (`nvcuda.dll`, loaded at run time): a context on device 0, PTX modules, device memory (and parts of it, never freed), streams, copies and launches on them |
+| `src/llamada-gpu.ad[sb]` | Kernels on the GPU, in PTX, each the CPU's order and rounding: `Matmul`, one thread a row; matrices kept on the device; a task's `Workspace` (its stream, scratch, the window's tokens, and its matmuls' `Precision`: exact, or 3xTF32 on the tensor cores); for rows of positions on the device, the matmuls and their backward, and the rest of the training step (`Embed_Rows`, `RMS_Norm_Rows`, `Rope_Rows`, `Attention_Rows`, from position 0 or a later one, `SwiGLU_Rows`, `Cross_Entropy_Rows`, and their backward), launched without waiting; views of a matrix's rows (`Rows_Of`), the same memory |
+| `src/llamada-device_engine.ad[sb]` | Generic over an engine and its `Training`: `run.c`'s `forward()` on the GPU, a position at a time (`Run_State` on the device, the KV cache kept there, `Forward` leaving the logits on the host), on `Training`'s `Device_Weights`, exact matmuls only |
 | `src/llamada-gpu-step_ptx.ads` | The PTX of the training step's kernels other than the matmuls, one module, as they share `expf_cpu`: this CPU's `expf`, in double-double arithmetic |
 | `src/llamada-gpu-tf32_ptx.ad[sb]` | The tensor cores' matmul, in a module of its own (sm_80, so that the exact kernels still load on older GPUs): `tf32x3_mm`, one kernel for the forward matmul and both backward ones (their strides are parameters), 3xTF32 through `mma.sync.m16n8k8`, each 8 terms added in float to nearest; `tf32_reduce`, a split sum's chunks added in double |
 | `src/llamada-trainer.ad[sb]` | Generic over a `Training` instance: `train.py`'s training loop, an iteration at a time: the batch's gradient in tasks (added in window order, on the GPU too), clipping, the rate and the AdamW step, with `train.py`'s settings; `estimate_loss` during a run, on the tasks' own activations; saving the run (`model.bin`, `ckpt.bin`) and resuming it |

@@ -113,10 +113,22 @@ it, then stop for the user's review before starting the next.
   over a `Shapes` instance) is the typed model, run state and `Forward`
   that `llamada` and the `forward`, `generate` and `weights` dumps use,
   loaded through its own typed loader from the file; both loaders share
-  `Model.Read_Tensors`. Wrong-shaped statements go into `$shapeCases` in
+  `Model.Read_Tensors`. `Llamada.Device_Engine` is that `Forward` on the
+  GPU, a position at a time (milestone 7: the model on the GPU, the
+  user's choice), on `Training`'s `Device_Weights`, exact matmuls only:
+  the KV cache on the device, each position's key and value computed
+  into their cache rows through `GPU.Rows_Of` (views of device memory,
+  `CUDA.Part`s, never freed), attention from that position
+  (`Attention_Rows`' `First`). It is checked by `llamada_dump
+  gpu_forward` against `ref_dump forward`, on the checkpoint and on an
+  untied copy whose classifier is not the embedding (`New-UntiedCopy
+  -Reversed`; equal values would hide one read for the other), and its
+  kernels in `gpu_step` at a later position on its own (the last, and
+  others: position 0 hides a dropped `First` or a view at row 0).
+  Wrong-shaped statements go into `$shapeCases` in
   `check.ps1`, each one statement away from the real `Forward` (or its
   caller in `Generation`, or `Llamada.Training`'s `Forward` and
-  `Backward`).
+  `Backward`, or `Device_Engine`'s `Forward`).
 - Training (milestone 6) starts from the released stories15M, the user's
   choice. `ref/llama2.c` has no training code, so what `run.c` computes
   stays bit for bit (`Llamada.Training.Forward` against a copy of
@@ -156,8 +168,9 @@ it, then stop for the user's review before starting the next.
   pass's, the loss's) is checked against the CPU's kernel bit for bit,
   each fed from the weights or built (`llamada_dump gpu_backward` and
   `gpu_step`, the CPU's lines under "cpu."), and a whole pass or training
-  run with it must write the CPU run's bytes (`gpu_sequence` against
-  `run.c`, `gpu_gradients`, `train --device=cuda`), tied and untied.
+  run with it must write the CPU run's bytes (`gpu_sequence` and
+  `gpu_forward` against `run.c`, `gpu_gradients`, `train
+  --device=cuda`), tied and untied.
   Ordered sums stay in order (one thread a sum, or a thread adding a
   tile of values others computed); nothing adds with atomics. The step's
   `exp` (`Step_PTX`'s `expf_cpu`) is this CPU's `expf`, MinGW's through

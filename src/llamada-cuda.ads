@@ -59,10 +59,20 @@ package Llamada.CUDA is
    procedure Allocate (B : out Buffer; Bytes : Positive)
      with Pre => Is_Open;
    procedure Free (B : in out Buffer)
-     with Pre => Is_Open;
+     with Pre => Is_Open and then not Is_Part (B);
 
    function Pointer (B : Buffer) return Device_Pointer;
    function Size (B : Buffer) return Natural;
+
+   --  The Bytes bytes of B from byte Offset on: the same device memory, not
+   --  a copy, so that what is written into the one is in the other (as
+   --  run.c writes a position's key straight into its cache row).  A part
+   --  is never freed: only B is.
+   function Part (B : Buffer; Offset, Bytes : Natural) return Buffer
+     with Pre  => Offset <= Size (B) and then Bytes <= Size (B) - Offset,
+          Post => Is_Part (Part'Result) and then Size (Part'Result) = Bytes;
+
+   function Is_Part (B : Buffer) return Boolean;
 
    --  A queue of work on the device, as a task uses one: what is put on a
    --  stream runs in order, and apart from other streams.  The null
@@ -126,8 +136,9 @@ private
    type Kernel is new System.Address;
 
    type Buffer is record
-      Pointer : Device_Pointer := 0;
-      Bytes   : Natural := 0;
+      Pointer  : Device_Pointer := 0;
+      Bytes    : Natural := 0;
+      Borrowed : Boolean := False;  --  a Part of another Buffer
    end record;
 
    type Stream is new System.Address;

@@ -33,6 +33,17 @@ package Llamada.GPU is
    function Rows (M : Device_Matrix) return Natural;
    function Cols (M : Device_Matrix) return Natural;
 
+   --  Rows First .. First + Count - 1 of M: the same device memory, not a
+   --  copy (CUDA.Part), so that a kernel writing into them writes into M,
+   --  as run.c computes a position's key and value straight into their
+   --  cache rows.  Kernels take it as they take any matrix of Count rows.
+   function Rows_Of
+     (M : Device_Matrix; First : Natural; Count : Positive)
+      return Device_Matrix
+     with Pre  => First <= Rows (M) and then Count <= Rows (M) - First,
+          Post => Rows (Rows_Of'Result) = Count
+                  and then Cols (Rows_Of'Result) = Cols (M);
+
    --  Copy the Rows by Cols floats at From (a Matrix's, or a typed one's
    --  with the same layout) to the device, into M.
    procedure Upload
@@ -203,9 +214,11 @@ package Llamada.GPU is
                  and then Rows (Table) >= Count
                  and then Rows (Q) >= Count and then Rows (K) >= Count;
 
-   --  Kernels.Attention (Xb (t), Att (t), Q (t), Keys, Values, t,
+   --  Kernels.Attention (Xb (t), Att (t), Q (t), Keys, Values, First + t,
    --  Head_Size) for t = 0 .. Count - 1: Keys and Values one row a
-   --  position (the cache), Att's rows a span of Rows (Keys) a head.
+   --  position (the cache), Att's rows a span of Rows (Keys) a head.  Row t
+   --  of Xb, Att and Q is position First + t's: a sequence's every
+   --  position from 0, or a later position on its own (Device_Engine).
    procedure Attention_Rows
      (Xb        : Device_Matrix;
       Att       : Device_Matrix;
@@ -214,14 +227,16 @@ package Llamada.GPU is
       Values    : Device_Matrix;
       Head_Size : Positive;
       Count     : Positive;
-      Space     : Workspace)
+      Space     : Workspace;
+      First     : Natural := 0)
      with Pre => Is_Open and then Is_Created (Space)
                  and then Cols (Xb) = Cols (Q)
                  and then Cols (Q) mod Head_Size = 0
                  and then Cols (Keys) mod Head_Size = 0
                  and then Cols (Values) = Cols (Keys)
                  and then Cols (Att) = (Cols (Q) / Head_Size) * Rows (Keys)
-                 and then Rows (Keys) >= Count;
+                 and then First <= Rows (Keys)
+                 and then Count <= Rows (Keys) - First;
 
    --  Into's rows := A's + B's, element by element (Into may be A).
    procedure Add_Rows

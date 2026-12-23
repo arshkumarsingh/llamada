@@ -22,7 +22,7 @@ procedure Llamada_Dump is
    type Command is
      (Info, Weights, Math, Kernels, GPU, GPU_Backward, GPU_Exp, GPU_Step,
       TF32,
-      Forward, Sequence, GPU_Sequence,
+      Forward, GPU_Forward, Sequence, GPU_Sequence,
       Loss, Backward, Gradients, GPU_Gradients, TF32x3_Gradients, Optimizer,
       Generate, Sample,
       Decode, Encode);
@@ -38,7 +38,7 @@ procedure Llamada_Dump is
          "usage: llamada_dump"
          & " <info|weights|math|kernels|gpu|gpu_backward|gpu_exp|gpu_step"
          & "|tf32"
-         & "|forward"
+         & "|forward|gpu_forward"
          & "|sequence"
          & "|gpu_sequence"
          & "|backward|generate"
@@ -94,6 +94,9 @@ begin
       when GPU_Step => Llamada.Diagnostics.Dump_GPU_Step (CP);
       when TF32     => Llamada.Diagnostics.Dump_TF32 (CP);
       when Forward  => Llamada.Diagnostics.Dump_Forward (Argument (2), CP.Cfg);
+      when GPU_Forward =>
+         Llamada.Diagnostics.Dump_Forward
+           (Argument (2), CP.Cfg, On_GPU => True);
       when Sequence =>
          Llamada.Diagnostics.Dump_Sequence (Argument (2), CP.Cfg);
       when GPU_Sequence =>

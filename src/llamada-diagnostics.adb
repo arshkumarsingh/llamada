@@ -9,6 +9,7 @@ with System.Machine_Code;
 with System.Multiprocessors;
 
 with Llamada.CUDA;
+with Llamada.Device_Engine;
 with Llamada.Generation;
 with Llamada.Engine;
 with Llamada.Kernels;
@@ -1643,6 +1644,138 @@ package body Llamada.Diagnostics is
          Put_Rows (Label & ".att", Att.all, 0);
       end Attention_Case;
 
+      --  The kernels as Device_Engine runs them, a later position on its
+      --  own.  Attention for positions First .. First + N - 1 alone (Q's
+      --  rows), over every head.
+      procedure Attention_From_Case
+        (Label        : String;
+         Q            : Matrix;
+         Keys, Values : Matrix;
+         First        : Natural;
+         On_GPU       : Boolean)
+      is
+         N   : constant Positive := Q'Length (1);
+         Xb  : constant Matrix_Access := new Matrix (0 .. N - 1, 0 .. D - 1);
+         Att : constant Matrix_Access :=
+           new Matrix (0 .. N - 1, 0 .. N_Heads * Seq - 1);
+      begin
+         for V of Att.all loop
+            V := 0.0;
+         end loop;
+         if On_GPU then
+            declare
+               DXb  : Llamada.GPU.Device_Matrix;
+               DAtt : constant Llamada.GPU.Device_Matrix :=
+                 On_Device (Att.all);
+            begin
+               Llamada.GPU.Allocate_Zero (DXb, N, D);
+               Llamada.GPU.Attention_Rows
+                 (DXb, DAtt, On_Device (Q), On_Device (Keys),
+                  On_Device (Values), Head_Size, N, Space, First => First);
+               Get (Xb.all, DXb);
+               Get (Att.all, DAtt);
+            end;
+         else
+            for T in 0 .. N - 1 loop
+               declare
+                  X : constant Vector_Access := new Vector (0 .. D - 1);
+                  A : constant Vector_Access := Row (Att.all, T);
+               begin
+                  Attention (X.all, A.all, Row (Q, T).all, Keys, Values,
+                             First + T, Head_Size);
+                  for J in X'Range loop
+                     Xb (T, J) := X (J);
+                  end loop;
+                  for J in A'Range loop
+                     Att (T, J) := A (J);
+                  end loop;
+               end;
+            end loop;
+         end if;
+         Put_Rows (Label & ".xb", Xb.all, 1);
+         Put_Rows (Label & ".att", Att.all, 0);
+      end Attention_From_Case;
+
+      --  RoPE of Q's one row at position Pos, the key a cache row seen
+      --  through Rows_Of and the cosines and sines RoPE's table's row Pos
+      --  the same way; every row of the cache shown, so that a write into
+      --  another row shows too.
+      procedure Rope_Row_Case
+        (Label  : String;
+         Q      : Matrix;
+         Cache  : Matrix;
+         Pos    : Natural;
+         On_GPU : Boolean)
+      is
+         QO : constant Matrix_Access := Copy (Q);
+         CO : constant Matrix_Access := Copy (Cache);
+      begin
+         if On_GPU then
+            declare
+               DQ : constant Llamada.GPU.Device_Matrix := On_Device (Q);
+               DC : constant Llamada.GPU.Device_Matrix := On_Device (Cache);
+            begin
+               Llamada.GPU.Rope_Rows
+                 (DQ, Llamada.GPU.Rows_Of (DC, Pos, 1),
+                  Llamada.GPU.Rows_Of (On_Device (Table.all), Pos, 1),
+                  Head_Size, 1, False, Space);
+               Get (QO.all, DQ);
+               Get (CO.all, DC);
+            end;
+         else
+            declare
+               QR : constant Vector_Access := Row (Q, 0);
+               KR : constant Vector_Access := Row (Cache, Pos);
+            begin
+               Rope (QR.all, KR.all, Pos, Head_Size);
+               for J in QR'Range loop
+                  QO (0, J) := QR (J);
+               end loop;
+               for J in KR'Range loop
+                  CO (Pos, J) := KR (J);
+               end loop;
+            end;
+         end if;
+         Put_Rows (Label & ".q", QO.all, 1);
+         Put_Rows (Label & ".cache", CO.all, 0);
+      end Rope_Row_Case;
+
+      --  X's one row times WM, straight into the cache's row Pos through
+      --  Rows_Of, as Device_Engine computes a position's key and value;
+      --  every row of the cache shown.
+      procedure Matmul_Row_Case
+        (Label  : String;
+         X      : Matrix;
+         WM     : Matrix;
+         Cache  : Matrix;
+         Pos    : Natural;
+         On_GPU : Boolean)
+      is
+         CO : constant Matrix_Access := Copy (Cache);
+      begin
+         if On_GPU then
+            declare
+               DC : constant Llamada.GPU.Device_Matrix := On_Device (Cache);
+            begin
+               Llamada.GPU.Matmul_Rows
+                 (Llamada.GPU.Rows_Of (DC, Pos, 1), On_Device (X),
+                  On_Device (WM), 1, Space);
+               Get (CO.all, DC);
+            end;
+         else
+            declare
+               R : constant Vector_Access :=
+                 new Vector (0 .. WM'Length (1) - 1);
+            begin
+               Matmul (R.all, Row (X, 0).all, WM);
+               for J in R'Range loop
+                  CO (Pos, J) := R (J);
+               end loop;
+            end;
+         end if;
+         Put_Rows (Label, CO.all, 0);
+      end Matmul_Row_Case;
+
       procedure Add_Case (Label : String; A, B : Matrix; On_GPU : Boolean) is
          N : constant Positive := A'Length (1);
          O : constant Matrix_Access := new Matrix (A'Range (1), A'Range (2));
@@ -1707,6 +1840,8 @@ package body Llamada.Diagnostics is
       Vals_GQA  : constant Matrix_Access := Weight_Rows (Seq, Half, 300);
       Hiddens   : constant Matrix_Access := Weight_Rows (Count, H_Dim, 0);
       Hiddens2  : constant Matrix_Access := Weight_Rows (Count, H_Dim, 7);
+      One_Q     : constant Matrix_Access := Weight_Rows (1, D, 400);
+      Three_Q   : constant Matrix_Access := Weight_Rows (3, D, 500);
       Wide      : constant Matrix_Access :=
         new Matrix (0 .. 0, 0 .. H_Dim - 1);
       Tokens    : Word_Array (0 .. Count - 1);
@@ -1731,6 +1866,25 @@ package body Llamada.Diagnostics is
          Add_Case (Prefix & "add", Dims.all, Dims2.all, On_GPU);
          SwiGLU_Case (Prefix & "swiglu", Hiddens.all, Hiddens2.all, On_GPU);
          SwiGLU_Case (Prefix & "swiglu_built", Wide.all, Wide.all, On_GPU);
+         --  One position on its own, as Device_Engine runs it: the last
+         --  position, and a few from the middle (position 0 would hide a
+         --  first position or a table row left out).
+         Attention_From_Case (Prefix & "attention_last", One_Q.all,
+                              Keys.all, Values.all, Seq - 1, On_GPU);
+         Attention_From_Case (Prefix & "attention_from", Three_Q.all,
+                              Keys.all, Values.all, Seq / 2, On_GPU);
+         if (D / Head_Size) mod (Half / Head_Size) = 0 then
+            Attention_From_Case (Prefix & "attention_shared_last",
+                                 One_Q.all, Keys_GQA.all, Vals_GQA.all,
+                                 Seq - 1, On_GPU);
+         end if;
+         Rope_Row_Case (Prefix & "rope_row_last", One_Q.all, Keys.all,
+                        Seq - 1, On_GPU);
+         Rope_Row_Case (Prefix & "rope_row", One_Q.all, Keys.all, 1, On_GPU);
+         Matmul_Row_Case (Prefix & "matmul_row_last", One_Q.all,
+                          LW.Wk.all, Values.all, Seq - 1, On_GPU);
+         Matmul_Row_Case (Prefix & "matmul_row", One_Q.all, LW.Wv.all,
+                          Values.all, Seq / 2, On_GPU);
       end Forward_Cases;
 
       --  The backward kernels.  RMS norm's and SwiGLU's from rows of the
@@ -2694,20 +2848,36 @@ package body Llamada.Diagnostics is
       Put_Line ("tf32 cases" & Cases'Image);
    end Dump_TF32;
 
-   procedure Dump_Forward (Path : String; C : Config) is
+   procedure Dump_Forward
+     (Path : String; C : Config; On_GPU : Boolean := False)
+   is
       package Shape is new Llamada.Shapes (C);
       package Engine is new Llamada.Engine (Shape);
+      package Train is new Llamada.Training (Engine);
+      package Device is new Llamada.Device_Engine (Engine, Train);
       use Shape;
 
       procedure Put_Vocab is new Put_Array (Vocab_Index, Vocab_Array);
       function Fnv_Vocab is new Fnv_Of (Vocab_Index, Vocab_Array);
 
-      W  : Engine.Weights;
-      St : Engine.Run_State;
+      W      : Engine.Weights;
+      St     : Engine.Run_State;
+      DW     : Train.Device_Weights;
+      DS     : Device.Run_State;
+      Logits : Engine.Vocab_Ref;  --  where the logits are left
    begin
-      --  Through the typed engine and its own loader, as llamada runs.
+      --  Through the typed engine and its own loader, as llamada runs; on
+      --  the GPU, through Device_Engine, the weights copied there.
       Engine.Load (Path, W);
-      Engine.Allocate (St);
+      if On_GPU then
+         Llamada.GPU.Open;
+         Train.Upload (W, DW, Llamada.GPU.Exact);
+         Device.Allocate (DS);
+         Logits := DS.Logits;
+      else
+         Engine.Allocate (St);
+         Logits := St.Logits;
+      end if;
       for Pos in Position loop
          declare
             --  A fixed sequence from integer arithmetic, identical in C;
@@ -2715,14 +2885,18 @@ package body Llamada.Diagnostics is
             P     : constant Natural := Natural (Pos);
             Token : constant Natural := (P * 7919 + 1) mod C.Vocab_Size;
          begin
-            Engine.Forward (W, St, Vocab_Index (Token), Pos);
+            if On_GPU then
+               Device.Forward (DW, DS, Vocab_Index (Token), Pos);
+            else
+               Engine.Forward (W, St, Vocab_Index (Token), Pos);
+            end if;
             Put_Line
               ("pos " & Img (P)
                & " token " & Img (Token)
-               & " argmax " & Img (Engine.Sampling.Argmax (St.Logits.all))
-               & " fnv " & Hex (Fnv_Vocab (St.Logits.all)));
+               & " argmax " & Img (Engine.Sampling.Argmax (Logits.all))
+               & " fnv " & Hex (Fnv_Vocab (Logits.all)));
             if P <= 2 or else P = C.Seq_Len - 1 then
-               Put_Vocab ("logits.p" & Img (P), St.Logits.all);
+               Put_Vocab ("logits.p" & Img (P), Logits.all);
             end if;
          end;
       end loop;

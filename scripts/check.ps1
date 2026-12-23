@@ -42,7 +42,9 @@
 # CUDA driver) on the kernels piece's matmul cases and two built ones, and
 # must give run.c's matmul's bits (ref_dump gpu); then the CPU matmul again,
 # with the GPU open; then Training's forward pass with its matmuls on the
-# GPU, against ref_dump sequence (every activation and the logits); and
+# GPU, against ref_dump sequence (every activation and the logits); then
+# Device_Engine, run.c's forward () a position at a time on the GPU, against
+# ref_dump forward (every position's logits), tied and untied; and
 # llamada_train eval --device=cuda, with one task and three, must print the
 # CPU's bytes. Without an NVIDIA GPU or driver it is skipped, saying why
 # (the user's choice), rather than failed. Its GPU runs are -matmul exact:
@@ -273,8 +275,9 @@ function Test-Text {
 
 # Wrong statements for the "shapes" piece, each swapped into a copy of the
 # engine's real source: Forward in src/llamada-engine.adb, its caller in
-# src/llamada-generation.adb, and the sequence Forward and Backward in
-# src/llamada-training.adb. All are generic bodies, compiled with no
+# src/llamada-generation.adb, the sequence Forward and Backward in
+# src/llamada-training.adb, and Forward on the GPU a position at a time in
+# src/llamada-device_engine.adb. All are generic bodies, compiled with no
 # dimension known, so only the index types can reject these.
 $shapeCases = @(
     @('engine', 'Wq into the FFN buffer', 'Matmul (Q, Xb, LW.Wq.all);', 'Matmul (Hb, Xb, LW.Wq.all);'),
@@ -305,10 +308,17 @@ $shapeCases = @(
     @('training', "on the GPU, the FFN norm over hidden rows", 'RMS_Norm_Rows (LA.Xb_FFN, LA.X_Mid, LD.RMS_FFN, Count, Space);', 'RMS_Norm_Rows (LA.Xb_FFN, LA.Hb2, LD.RMS_FFN, Count, Space);'),
     @('training', "on the GPU, Wk as attention's keys", '(LA.Xb_Out, LA.Att, LA.Q, LA.Keys, LA.Values, Count, Space);', '(LA.Xb_Out, LA.Att, LA.Q, LD.Wk, LA.Values, Count, Space);'),
     @('training', "on the GPU, W1's gradient into W2's", 'Backward_Weights_Rows (LDG.W1, BD.DHb, LA.Xb_FFN, Count, Space);', 'Backward_Weights_Rows (LDG.W2, BD.DHb, LA.Xb_FFN, Count, Space);'),
-    @('training', "on the GPU, the embedding's gradient from hidden rows", 'Embedding_Backward (DG.Embedding, BD.DX, Count, Space);', 'Embedding_Backward (DG.Embedding, BD.DH, Count, Space);')
+    @('training', "on the GPU, the embedding's gradient from hidden rows", 'Embedding_Backward (DG.Embedding, BD.DX, Count, Space);', 'Embedding_Backward (DG.Embedding, BD.DH, Count, Space);'),
+    @('device', 'a position at a time, the key from Wq', 'Matmul (K, St.Xb, LD.Wk, Space);', 'Matmul (K, St.Xb, LD.Wq, Space);'),
+    @('device', 'a position at a time, the query into the key cache', 'Matmul (St.Q, St.Xb, LD.Wq, Space);', 'Matmul (St.Keys (L), St.Xb, LD.Wq, Space);'),
+    @('device', 'a position at a time, RoPE with Q and K swapped', 'Rope (St.Q, K, Row (D.Rope, Pos), Space);', 'Rope (K, St.Q, Row (D.Rope, Pos), Space);'),
+    @('device', "a position at a time, attention on the key", 'Attention (St.Xb, St.Att, St.Q, Keys, Values, Pos, Space);', 'Attention (St.Xb, St.Att, K, Keys, Values, Pos, Space);'),
+    @('device', 'a position at a time, W1 as the down projection', 'Matmul (St.Xb, St.H, LD.W2, Space);', 'Matmul (St.Xb, St.H, LD.W1, Space);'),
+    @('device', 'a position at a time, the cache row by token', 'K      : constant T.KV_Rows_Device := Row (Keys, Pos);', 'K      : constant T.KV_Rows_Device := Row (Keys, Token);'),
+    @('device', 'a position at a time, the logits from Wq', 'Matmul (St.Device_Logits, St.Xb, D.Classifier, Space);', 'Matmul (St.Device_Logits, St.Xb, D.Layers (Layer_Index''First).Wq, Space);')
 )
 $shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb'
-                   training = 'llamada-training.adb' }
+                   training = 'llamada-training.adb'; device = 'llamada-device_engine.adb' }
 
 # Compile out\shapes\<File> (semantic check only) with the project's own
 # switches; return the exit code and the compiler's lines.
@@ -1595,8 +1605,11 @@ function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [s
 # parameter and moment file and printed line of "training"'s two
 # iterations and their evaluations, with one task and three. On stories15M and on an untied copy
 # (its classifier a copy of the embedding, a tensor of its own: on the
-# device apart, added and copied back apart), which this makes.
-function New-UntiedCopy([string]$From, [string]$To) {
+# device apart, added and copied back apart), which this makes. With
+# -Reversed, the classifier is the embedding's rows in reverse order, values
+# of its own, so that a forward pass reading the embedding in its place
+# shows (training's copies part as soon as a step updates them).
+function New-UntiedCopy([string]$From, [string]$To, [switch]$Reversed) {
     $b = [IO.File]::ReadAllBytes((Resolve-Path $From))
     $dim = [BitConverter]::ToInt32($b, 0)
     $vocab = [BitConverter]::ToInt32($b, 20)
@@ -1605,7 +1618,12 @@ function New-UntiedCopy([string]$From, [string]$To) {
     $f = [IO.File]::Create($To)
     try {
         $f.Write($b, 0, $b.Length)
-        $f.Write($b, 28, $vocab * $dim * 4)   # the embedding, after the rest
+        if ($Reversed) {
+            $row = $dim * 4
+            for ($r = $vocab - 1; $r -ge 0; $r--) { $f.Write($b, 28 + $r * $row, $row) }
+        } else {
+            $f.Write($b, 28, $vocab * $dim * 4)   # the embedding, after the rest
+        }
     } finally { $f.Close() }
     return $true
 }
@@ -1732,22 +1750,32 @@ foreach ($p in $pieces) {
         # The CPU's references for the backward pass's checks, at once, in
         # the background (Start-GPUBackward); compared at the end.
         $gpuState = Start-GPUBackward
-        # The matmul cases, then the GPU's forward pass against run.c's.
+        # The matmul cases, then the GPU's forward passes against run.c's:
+        # Training's over whole sequences, and Device_Engine's a position at
+        # a time, on the checkpoint and on an untied copy whose classifier
+        # is not the embedding.
         $bad = 0; $n = 0
-        foreach ($pair in @(@('gpu', 'gpu', 'out\gpu_ada.txt'), @('gpu_sequence', 'sequence', 'out\gpu_sequence_ada.txt'))) {
-            $ours, $theirs, $file = $pair
+        $pairs = @(@('gpu', 'gpu', 'out\gpu_ada.txt', $Checkpoint),
+                   @('gpu_sequence', 'sequence', 'out\gpu_sequence_ada.txt', $Checkpoint),
+                   @('gpu_forward', 'forward', 'out\gpu_forward_ada.txt', $Checkpoint))
+        $untiedForward = Join-Path $scratchDir 'gpu_forward_untied.bin'
+        if (New-UntiedCopy $Checkpoint $untiedForward -Reversed) {
+            $pairs += , @('gpu_forward', 'forward', 'out\gpu_forward_untied_ada.txt', $untiedForward)
+        }
+        foreach ($pair in $pairs) {
+            $ours, $theirs, $file, $model = $pair
             if ($ours -ne 'gpu') {
-                cmd /c "bin\llamada_dump.exe $ours $Checkpoint > $file 2> out\gpu_ada.err"
+                cmd /c "bin\llamada_dump.exe $ours ""$model"" > $file 2> out\gpu_ada.err"
                 if ($LASTEXITCODE) { Get-Content out\gpu_ada.err | ForEach-Object { Write-Host "  $_" }; $bad++; continue }
             }
-            $c = @(& bin/ref_dump.exe $theirs $Checkpoint)
+            $c = @(& bin/ref_dump.exe $theirs $model)
             if ($LASTEXITCODE) { throw "ref_dump $theirs failed" }
             $ada = @(Get-Content $file)
             $m = [Math]::Max($c.Count, $ada.Count)
             for ($i = 0; $i -lt $m; $i++) {
                 if ($c[$i] -cne $ada[$i]) {
                     if ($bad -lt $Show) {
-                        Write-Host "  $ours, line $($i + 1)"
+                        Write-Host "  $ours ($(Split-Path -Leaf $model)), line $($i + 1)"
                         Write-Host "    run.c   : $($c[$i])"
                         Write-Host "    llamada : $($ada[$i])"
                     }
@@ -1756,6 +1784,7 @@ foreach ($p in $pieces) {
             }
             $n += $m
         }
+        Remove-Item -Force $untiedForward -ErrorAction SilentlyContinue
         # The GPU's other kernels, each on the GPU and then on the CPU in
         # the same run (its "cpu." lines), fed from the weights or built:
         # bit for bit. gpu_backward: the backward pass's matmuls; gpu_step:
@@ -1839,7 +1868,8 @@ foreach ($p in $pieces) {
             $failed++
         } else {
             $message = "OK   {0,-8} {1} lines match run.c bit for bit (matmuls; the training step's forward pass, all" +
-                       " on the GPU); {2} lines of the other kernels match the CPU's; exp matches expf on all {3}" +
+                       " on the GPU; forward () a position at a time, tied and untied); {2} lines of the other" +
+                       " kernels match the CPU's; exp matches expf on all {3}" +
                        " floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the" +
                        " GPU, {4} gradient and training outputs are the CPU's bytes ({5} models; 1 and 3 tasks)"
             Write-Host ($message -f $p, $n, $kernN, $expN, $backN, $backModels)

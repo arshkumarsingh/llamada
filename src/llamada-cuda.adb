@@ -311,7 +311,7 @@ package body Llamada.CUDA is
       P : aliased Device_Pointer;
    begin
       Check (Alloc (P'Access, size_t (Bytes)), "cuMemAlloc");
-      B := (Pointer => P, Bytes => Bytes);
+      B := (Pointer => P, Bytes => Bytes, Borrowed => False);
    end Allocate;
 
    procedure Free (B : in out Buffer) is
@@ -319,11 +319,17 @@ package body Llamada.CUDA is
       if B.Pointer /= 0 then
          Check (Free_Memory (B.Pointer), "cuMemFree");
       end if;
-      B := (Pointer => 0, Bytes => 0);
+      B := (Pointer => 0, Bytes => 0, Borrowed => False);
    end Free;
 
    function Pointer (B : Buffer) return Device_Pointer is (B.Pointer);
    function Size (B : Buffer) return Natural is (B.Bytes);
+
+   function Part (B : Buffer; Offset, Bytes : Natural) return Buffer is
+     ((Pointer => B.Pointer + Device_Pointer (Offset), Bytes => Bytes,
+       Borrowed => True));
+
+   function Is_Part (B : Buffer) return Boolean is (B.Borrowed);
 
    procedure Create (S : out Stream) is
       Handle : aliased Address;

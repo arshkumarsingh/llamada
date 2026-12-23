@@ -488,6 +488,13 @@ package body Llamada.GPU is
    function Rows (M : Device_Matrix) return Natural is (M.Rows);
    function Cols (M : Device_Matrix) return Natural is (M.Cols);
 
+   function Rows_Of
+     (M : Device_Matrix; First : Natural; Count : Positive)
+      return Device_Matrix is
+     ((Data => CUDA.Part (M.Data, First * M.Cols * 4, Count * M.Cols * 4),
+       Rows => Count,
+       Cols => M.Cols));
+
    procedure Upload
      (M : out Device_Matrix; From : System.Address; Rows, Cols : Positive)
    is
@@ -901,7 +908,8 @@ package body Llamada.GPU is
       Values    : Device_Matrix;
       Head_Size : Positive;
       Count     : Positive;
-      Space     : Workspace)
+      Space     : Workspace;
+      First     : Natural := 0)
    is
       N_Heads  : constant Positive := Q.Cols / Head_Size;
       KV_Heads : constant Positive := Keys.Cols / Head_Size;
@@ -916,6 +924,7 @@ package body Llamada.GPU is
       Seq_32   : aliased constant Interfaces.Unsigned_32 := U32 (Keys.Rows);
       Mul_32   : aliased constant Interfaces.Unsigned_32 :=
         U32 (N_Heads / KV_Heads);
+      First_32 : aliased constant Interfaces.Unsigned_32 := U32 (First);
       --  sqrtf (head_size), as Kernels.Attention takes it.
       Root     : aliased constant Real := Math.Sqrt (Real (Head_Size));
    begin
@@ -928,7 +937,7 @@ package body Llamada.GPU is
          Arguments =>
            (Att_P'Address, Q_P'Address, K_P'Address, HS_32'Address,
             Dim_32'Address, KV_32'Address, Seq_32'Address, Mul_32'Address,
-            Root'Address),
+            Root'Address, First_32'Address),
          On        => Space.On,
          Wait      => False);
       CUDA.Launch
@@ -938,7 +947,8 @@ package body Llamada.GPU is
          Threads   => Positive'Min (Head_Size, Threads),
          Arguments =>
            (Xb_P'Address, Att_P'Address, V_P'Address, HS_32'Address,
-            Dim_32'Address, KV_32'Address, Seq_32'Address, Mul_32'Address),
+            Dim_32'Address, KV_32'Address, Seq_32'Address, Mul_32'Address,
+            First_32'Address),
          On        => Space.On,
          Wait      => False);
    end Attention_Rows;

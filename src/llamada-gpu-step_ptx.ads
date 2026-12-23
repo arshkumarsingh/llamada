@@ -642,18 +642,19 @@ private package Llamada.GPU.Step_PTX is
      & "RPDONE:" & LF
      & "  ret;" & LF
      & "}" & LF
-     --  attn_scores (att, q, k, hs, dim, kvdim, seq, kvmul, root): block
-     --  (t, h) (position t, query head h of nctaid.y), threads s: the
-     --  attention weights of t's query in head h over the cached keys of
-     --  positions 0 .. t, as run.c computes them: each score the dot
-     --  product in order, divided by root (sqrtf (head_size), from the
-     --  CPU); then softmax: thread 0 the largest (the first kept), the
-     --  threads exp (score - largest), thread 0 their sum in order, the
-     --  threads each over the sum.  Into att's row t, span h (seq wide).
+     --  attn_scores (att, q, k, hs, dim, kvdim, seq, kvmul, root, first):
+     --  block (t, h) (row t, position first + t, query head h of
+     --  nctaid.y), threads s: the attention weights of q's row t in head h
+     --  over the cached keys of positions 0 .. first + t, as run.c computes
+     --  them: each score the dot product in order, divided by root
+     --  (sqrtf (head_size), from the CPU); then softmax: thread 0 the
+     --  largest (the first kept), the threads exp (score - largest), thread
+     --  0 their sum in order, the threads each over the sum.  Into att's row
+     --  t, span h (seq wide).
      & ".visible .entry attn_scores (.param .u64 p_att, .param .u64 p_q," & LF
      & "    .param .u64 p_k, .param .u32 p_hs, .param .u32 p_dim," & LF
      & "    .param .u32 p_kvdim, .param .u32 p_seq, .param .u32 p_kvmul," & LF
-     & "    .param .f32 p_root)" & LF
+     & "    .param .f32 p_root, .param .u32 p_first)" & LF
      & "{" & LF
      & "  .reg .pred %p<6>;" & LF
      & "  .reg .b32 %r<24>;" & LF
@@ -670,6 +671,7 @@ private package Llamada.GPU.Step_PTX is
      & "  ld.param.u32 %r4, [p_seq];" & LF
      & "  ld.param.u32 %r5, [p_kvmul];" & LF
      & "  ld.param.f32 %f1, [p_root];" & LF
+     & "  ld.param.u32 %r18, [p_first];" & LF
      & "  cvta.to.global.u64 %rd1, %rd1;" & LF
      & "  cvta.to.global.u64 %rd2, %rd2;" & LF
      & "  cvta.to.global.u64 %rd3, %rd3;" & LF
@@ -691,7 +693,10 @@ private package Llamada.GPU.Step_PTX is
      & "  mul.wide.u32 %rd5, %r13, %r4;" & LF
      & "  shl.b64 %rd5, %rd5, 2;" & LF
      & "  add.u64 %rd5, %rd1, %rd5;" & LF
-     --  scores, s = this thread's, then every ntid-th, up to t
+     --  from here on %r6 is the position, first + t, which bounds the
+     --  positions read (the rows above are row t's)
+     & "  add.u32 %r6, %r6, %r18;" & LF
+     --  scores, s = this thread's, then every ntid-th, up to the position
      & "  mov.u32 %r14, %r9;" & LF
      & "ASSCORE:" & LF
      & "  setp.gt.u32 %p1, %r14, %r6;" & LF
@@ -794,12 +799,14 @@ private package Llamada.GPU.Step_PTX is
      & "ASDONE:" & LF
      & "  ret;" & LF
      & "}" & LF
-     --  attn_values (xb, att, v, hs, dim, kvdim, seq, kvmul): block (t, h),
-     --  threads i of hs: xb[t][h hs + i] = the sum over s = 0 .. t, in order,
-     --  of att's weight times v[s][(h / kvmul) hs + i], from 0.
+     --  attn_values (xb, att, v, hs, dim, kvdim, seq, kvmul, first): block
+     --  (t, h), threads i of hs: xb[t][h hs + i] = the sum over s = 0 ..
+     --  first + t, in order, of att's weight (row t) times
+     --  v[s][(h / kvmul) hs + i], from 0.
      & ".visible .entry attn_values (.param .u64 p_xb, .param .u64 p_att," & LF
      & "    .param .u64 p_v, .param .u32 p_hs, .param .u32 p_dim," & LF
-     & "    .param .u32 p_kvdim, .param .u32 p_seq, .param .u32 p_kvmul)" & LF
+     & "    .param .u32 p_kvdim, .param .u32 p_seq, .param .u32 p_kvmul," & LF
+     & "    .param .u32 p_first)" & LF
      & "{" & LF
      & "  .reg .pred %p<3>;" & LF
      & "  .reg .b32 %r<20>;" & LF
@@ -827,6 +834,9 @@ private package Llamada.GPU.Step_PTX is
      & "  mul.wide.u32 %rd5, %r13, %r4;" & LF
      & "  shl.b64 %rd5, %rd5, 2;" & LF
      & "  add.u64 %rd5, %rd2, %rd5;" & LF
+     --  %r19: the position, first + t, the last s
+     & "  ld.param.u32 %r18, [p_first];" & LF
+     & "  add.u32 %r19, %r6, %r18;" & LF
      & "  mov.u32 %r14, %r9;" & LF
      & "AVCOL:" & LF
      & "  setp.ge.u32 %p1, %r14, %r1;" & LF
@@ -839,7 +849,7 @@ private package Llamada.GPU.Step_PTX is
      & "  mov.f32 %f1, 0f00000000;" & LF
      & "  mov.u32 %r16, 0;" & LF
      & "AVSUM:" & LF
-     & "  setp.gt.u32 %p2, %r16, %r6;" & LF
+     & "  setp.gt.u32 %p2, %r16, %r19;" & LF
      & "  @%p2 bra AVSTORE;" & LF
      & "  ld.global.f32 %f2, [%rd8];" & LF
      & "  ld.global.f32 %f3, [%rd6];" & LF

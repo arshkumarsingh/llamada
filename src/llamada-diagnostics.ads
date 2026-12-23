@@ -74,8 +74,11 @@ package Llamada.Diagnostics is
    --  fixed token sequence.  Per position, the argmax and an
    --  order-sensitive hash of all the logits' bits; every logit for
    --  positions 0, 1, 2 and the last.  Through the typed engine, loaded
-   --  from Path, whose header is C.
-   procedure Dump_Forward (Path : String; C : Llamada.Model.Config);
+   --  from Path, whose header is C.  On_GPU: through Device_Engine, a
+   --  position at a time on the GPU (piece "gpu"); raises CUDA.No_GPU
+   --  without one.
+   procedure Dump_Forward
+     (Path : String; C : Llamada.Model.Config; On_GPU : Boolean := False);
 
    --  Piece "sequence": Llamada.Training's forward pass over whole
    --  sequences: the "forward" piece's sequence, then a shorter one through
