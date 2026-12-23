@@ -228,6 +228,21 @@ it, then stop for the user's review before starting the next.
   is: the validation loss rises at iteration 1 by more than twice the
   bound, by torch's account. C: is short of room: a check deletes the big
   files it makes once they compare equal.
+- The long run is `scripts/long-run.ps1`, which holds its settings (the
+  user's: 1,000 iterations of 512 windows from stories15M, the gentle
+  restart, an evaluation of all 12,800 validation windows every 100, a
+  save at each). `ckpt.bin` carries no settings, so the same line starts
+  the run and resumes it; change them there, never on a resume's command
+  line. It runs a release build copied to `C:\llamada-data\long-run`, so
+  `bin/` keeps the development one (`prepare-shard.ps1` runs
+  `bin\llamada_train.exe`: build release for it, development after).
+  Its check is `-Report`, the bound fixed before the run (the user's
+  choice): stories15M's and the run's `model.bin`'s losses on the 12,800
+  windows with exact matmuls (stories15M's must be `val_losses.txt`'s
+  bytes), paired window by window, the mean difference at most +0.005,
+  then the `run.c` pieces on the new weights (`check.ps1 -Checkpoint`).
+  `check.ps1` doesn't repeat the run (three hours); a new long run gets
+  its bound, and a rehearsal stopped and resumed, before it starts.
 - Tasks go through `Llamada.Parallel_For`: each item's result in its own
   place, combined in item order afterwards, each task with its own
   scratch (its own `Activations`), the weights shared read-only, so the

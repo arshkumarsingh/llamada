@@ -38,7 +38,7 @@ of `run.c`'s), nearly all of it in the kernels, and with the checks of
 the proved kernels suppressed, the rest kept, `llamada` runs as fast as
 `run.c` (see "Speed").
 
-Milestone 6, training, has started, from the released stories15M rather
+Milestone 6, training, is done, from the released stories15M rather
 than from scratch (see "Milestones" for why): `Llamada.Training` runs a
 whole sequence through the model layer by layer, keeping every activation
 the backward pass will need, and gives `run.c`'s logits bit for bit (the
@@ -102,8 +102,17 @@ every `eval_interval` iterations, within 2e-4 of `model.py`'s in float64
 into the next, as `train.py` does: a folder of shards, its windows those
 `tinystories.py`'s own `PretokDataset` yields, byte for byte, across
 shards and passes over them (the `windows` check); `data24`, the second,
-is prepared, and gives `run.c`'s `encode()`'s bytes. Next: the long
-runs, and the shards they read.
+is prepared, and gives `run.c`'s `encode()`'s bytes. And the long run:
+from stories15M, 1,000 iterations of `train.py`'s 512 windows on the
+tensor cores, over seven shards (each checked against `run.c`'s
+`encode()`), with the user's gentle restart (AdamW's moments at zero, a
+short warmup to 5e-5, cosine down to 0). The validation loss rose by
+0.011 while the rate was high and came most of the way back as it
+annealed: over the 12,800 validation windows, with exact matmuls and
+window by window, the trained model's loss is 0.0031 above stories15M's
+(standard error 0.00005), within the +0.005 fixed before the run, and
+`run.c` and `llamada` print the same bytes from the trained weights (see
+"The long run").
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -196,7 +205,7 @@ loaded in   24 ms
      overflow justified
    - [x] The speed experiment: with checks, 0.64x of `run.c`'s speed;
      with the proved kernels' checks suppressed, the same speed as `run.c`
-6. [ ] Training, measured against stories15M's validation loss of 1.072.
+6. [x] Training, measured against stories15M's validation loss of 1.072.
    It starts from the released checkpoint: `train.py`'s defaults (128 ×
    256 × 4 tokens a step for 100,000 steps, about 13 billion tokens) would
    take about nine years on one CPU thread at today's speed. `ref/llama2.c`
@@ -263,8 +272,13 @@ loaded in   24 ms
      read as `tinystories.py`'s own `PretokDataset` yields it across
      shards and passes; `data24` prepared and checked against `run.c`'s
      `encode()`, byte for byte
-   - [ ] Training runs on TinyStories on the GPU (the long runs, and the
-     shards they read)
+   - [x] The long run: 1,000 iterations from stories15M on the tensor
+     cores, over seven shards (`data20`, `data12`, `data05`, `data45` and
+     `data27` prepared and checked against `run.c`'s `encode()`), with the
+     gentle restart; the validation loss 0.0031 above stories15M's, window
+     by window with exact matmuls, within the +0.005 fixed before it; the
+     trained weights give `run.c`'s bytes in `llamada`
+     (`scripts/long-run.ps1`)
 
 ## How it is checked
 
@@ -1243,28 +1257,34 @@ The file says `shard data26.bin` before that shard's starts, and
 folder that holds them where it took a shard (in `eval` and `train`, and
 `windows`, which prints each window's ids). Each shard's length decides
 how many draws its shuffle takes, so `train-windows` needs every shard
-the windows reach, and every one before it: one window more than these
-two hold is refused, naming `data20.bin`. A list made from more shards
+the windows reach, and every one before it: with only these two
+prepared, one window more than they held was refused, naming
+`data20.bin`. A list made from more shards
 goes on from one made from fewer (its first 512 windows are
 `train_windows.txt`'s), so a run resumed with a longer list reads on as
 before. `train` reads every shard the list names, one after another, into
 one array of ids, and holds each window to its own shard's end; what it
 prints of a window (`eval`'s lines, `-dump`'s) is its start in its shard,
 as the list has it. All 49 shards would be about 1.01e9 ids, 2.0 GB, in
-the one array; only two have been read together so far.
+the one array; seven have been read together (the long run's, 144 million
+ids).
 
-To prepare the next shard (in `train.py`'s order: `data20`, `data12`,
-`data05`, ...), with a release build in `bin\`:
+To prepare the next shard (in `train.py`'s order: `data26`, `data24`,
+`data20`, `data12`, `data05`, `data45` and `data27` are prepared, and
+`data10` comes next), with a release build in `bin\` (and the development
+one built again afterwards):
 
 ```powershell
-.\scripts\prepare-shard.ps1 data20
+.\scripts\prepare-shard.ps1 data10
 ```
 
 It unpacks the shard's JSON, takes its stories out, pretokenizes them,
 then compares the shard with `run.c`'s own `encode()`, byte for byte (the
 user's choice: every shard prepared is checked), with 32 `ref_dump
 pretokenize` processes on slices of its stories at once: about 6 minutes
-each. Preparing `data24` again with it gave the same file.
+each. Preparing `data24` again with it gave the same file. The five
+the long run added took 14 to 17 minutes each, both halves, one after
+another (22 December); all five gave `run.c`'s bytes.
 
 `train` takes `train.py`'s settings as its `configurator.py` takes them
 (`--name=value`), with its defaults (`batch_size` 128,
@@ -1346,6 +1366,119 @@ validation loss isn't exactly `train.py`'s data's. Nor was 1.072 computed
 as llamada computes: `train.py` evaluated under bfloat16 autocast on a
 GPU. The two agree well within the standard error all the same.
 
+## The long run
+
+Milestone 6 ends with a real run: stories15M's training continued on
+TinyStories, on the GPU, for 1,000 iterations, with the settings the
+user chose. `scripts/long-run.ps1` holds them, because `ckpt.bin`
+carries none and a resumed run must be given the ones it began with:
+the same line starts the run and resumes it, and says so, changing
+nothing, once the run is done.
+
+```powershell
+.\scripts\long-run.ps1           # starts the run, or resumes it
+.\scripts\long-run.ps1 -Report   # judges it
+```
+
+The settings are `train.py`'s, with its defaults where the user didn't
+choose otherwise: `batch_size` 128 and `gradient_accumulation_steps` 4,
+so 512 windows of 256 tokens an iteration; AdamW with `train.py`'s
+`weight_decay`, betas and `grad_clip`, its moments starting at zero (the
+released checkpoint has none); the gentle restart, a warmup of 50
+iterations to 5e-5 (a tenth of `train.py`'s peak) and `train.py`'s cosine
+down to 0 at iteration 1,000; the matmuls on the tensor cores (3xTF32);
+and an evaluation every 100 iterations of all 12,800 validation windows
+(`eval_iters` 100, `train.py`'s) and the first 12,800 training windows,
+saving at each (`always_save_checkpoint`), so a stopped run loses at most
+100 iterations. Its 1,001 iterations read 512,512 windows over seven
+shards, in `train.py`'s order. The run's log, its `model.bin` and
+`ckpt.bin` stay in `C:\llamada-data\long-run`, beside the release build
+that ran it.
+
+| step | rate | train loss | val loss |
+|---:|---:|---:|---:|
+| 0 | 0 | 1.0566 | 1.0718 |
+| 100 | 4.97e-5 | 1.0544 | 1.0815 |
+| 200 | 4.70e-5 | 1.0587 | 1.0823 |
+| 300 | 4.19e-5 | 1.0603 | 1.0824 |
+| 400 | 3.50e-5 | 1.0600 | 1.0810 |
+| 500 | 2.71e-5 | 1.0592 | 1.0798 |
+| 600 | 1.89e-5 | 1.0579 | 1.0782 |
+| 700 | 1.13e-5 | 1.0567 | 1.0768 |
+| 800 | 5.27e-6 | 1.0557 | 1.0757 |
+| 900 | 1.35e-6 | 1.0552 | 1.0750 |
+| 1000 | 0 | 1.0550 | 1.0749 |
+
+These are the run's own evaluations, on the tensor cores; the last is of
+the final weights, as the last step's rate is 0. Step 0's validation
+loss is the CPU's 1.0718. The restart lifts it by about 0.01 within the
+first 100 iterations, while the rate is near its peak, and it stays
+there until the rate falls; then it comes back down, 0.0012 to 0.0016
+every 100 iterations at first, less as the rate goes to zero. AdamW
+scales each weight's step to about the rate, whatever its gradient, so
+even at 5e-5 one step can move a batch's loss by up to about 0.1, to
+first order (a gradient of norm 0.7 spread over 15 million weights; an
+estimate, not measured): a converged model is knocked out of its
+minimum, and the anneal brings it back most of the way. A rehearsal of
+20 iterations, whose anneal was 50 times shorter, ended 0.007 above
+where it began, on its 256 validation windows. The train split's
+estimate, always on the same first 12,800 windows of `data26`
+(`train.py` starts its iterators again for each evaluation), goes the
+other way, down by 0.0016: those windows are iterations 0 to 24's,
+trained on early in the run.
+
+`-Report` is the check, its bound fixed before the run (the user's
+choice): it evaluates stories15M and the run's `model.bin` on the 12,800
+validation windows with exact matmuls, so with the CPU's bits
+(stories15M's losses must be the bytes of the CPU's `val_losses.txt`,
+and are), pairs them window by window, and holds the mean difference,
+after minus before, to at most +0.005: the run may not make the model
+worse by more than about half a percent, and any improvement passes. The
+pairing matters: each mean's standard error is 0.0022, but the
+difference's is 0.00005, as both sides move together from window to
+window. Then it runs `check.ps1`'s `run.c` pieces (`weights`, `forward`,
+`generate`, `sample`, `text`) with the trained weights as `-Checkpoint`:
+
+```text
+OK   long run: mean difference +0.003107 (standard error 5.4e-05) over 12800 windows, after minus before (means 1.074906 and 1.071799); at most +0.005
+OK   sample   77 lines match run.c bit for bit
+OK   weights  42 lines match run.c bit for bit
+OK   forward  16256 lines match run.c bit for bit
+OK   generate 623 lines match run.c bit for bit
+OK   text     48 command lines give run.c's bytes and exit code
+```
+
+The loss went down on 30.1% of the windows and up on 69.9%; the median
+window moved by +0.0030, the 10th and 90th percentiles by -0.0041 and
++0.0105, the extremes by -0.033 and +0.090. So the run left the model
+a little worse on the validation split, by 0.29%, everywhere a little
+rather than anywhere much: the anneal brought it most of the way back,
+not all of it (the last 100 iterations, at rates below 1.4e-6, moved it
+by 0.0001). The check fails when it should: the same
+restart without its anneal (`--decay_lr=False`, 50 iterations at 5e-5)
+ends 0.0104 above, and fails the bound; a pairing shifted by one window
+is refused at the first; and stories15M's losses on the tensor cores
+are not the CPU's bytes, and fail. Greedily, the trained model tells
+stories15M's story word for word as far as "It was the sun!", then its
+own:
+
+```text
+> bin\llamada C:\llamada-data\long-run\out\model.bin -z ref\llama2.c\tokenizer.bin -t 0
+Once upon a time, there was a little girl named Lily. She loved to play
+outside in the sunshine. One day, she saw a big, red ball in the sky. It
+was the sun! She wanted to touch it, but it was too high up.
+Lily decided to climb up a tall tree to get closer to the ball. ...
+```
+
+Before it ran, a rehearsal (`-Rehearse`: the same settings for 20
+iterations, into another folder) was stopped after iteration 13 and
+started again with the same line: it resumed from step 12's save and
+wrote the uninterrupted rehearsal's `model.bin` and `ckpt.bin`, byte for
+byte. The run itself took 3 hours 13 minutes (22 December): its
+iterations from 8.6 to 21 seconds, 9.4 on average, against 6.6 measured
+the same day on the same build, and its evaluations 2.7 to 3.3
+minutes each. As elsewhere on this laptop, single timings mean little.
+
 ## Build and run
 
 ```powershell
@@ -1411,7 +1544,7 @@ inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
 | `tests/loss/sequences.txt` | The token sequences the `loss` piece runs, read by both sides |
 | `tools/utf8.manifest`, `tools/utf8.rc` | UTF-8 code page for `bin/run_c_utf8.exe` |
 | `llamada.adc` | Configuration pragmas for every unit (loop invariants not checked at run time) |
-| `scripts/` | C reference build, `check.ps1`, `speed.ps1`, and `prepare-shard.ps1` (one training shard, checked against `run.c`'s `encode()`) |
+| `scripts/` | C reference build, `check.ps1`, `speed.ps1`, `prepare-shard.ps1` (one training shard, checked against `run.c`'s `encode()`), and `long-run.ps1` (the long run's settings, and its check) |
 | `ref/llama2.c` | Upstream, unmodified (submodule) |
 | `models/` | Checkpoints (not committed) |
 
