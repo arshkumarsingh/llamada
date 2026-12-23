@@ -1,9 +1,11 @@
 # llamada
 
 A Llama-style transformer engine in Ada: inference first, then training,
-CPU only, at the ~15M-parameter scale. It starts as a port of `run.c` from
-Andrej Karpathy's [llama2.c](https://github.com/karpathy/llama2.c), whose
-list of ports covers about 20 languages but not Ada.
+at the ~15M-parameter scale, on the CPU and on an NVIDIA GPU (through
+its driver alone, nothing else to install). It starts as a port of
+`run.c` from Andrej Karpathy's
+[llama2.c](https://github.com/karpathy/llama2.c), whose list of ports
+covers about 20 languages but not Ada.
 
 The name is *llama* + *Ada*, and *llamada* is Spanish for "a call".
 
@@ -122,7 +124,13 @@ key and value straight into their cache rows, as `run.c` does, through
 views of device memory (`GPU.Rows_Of`), and attends from that position
 over the rows before it; only the logits come back to the host. They are
 `run.c`'s at all 256 positions, bit for bit, on stories15M and on an
-untied copy whose classifier is not the embedding (the `gpu` check).
+untied copy whose classifier is not the embedding (the `gpu` check). And
+`llamada` now runs its model there by default, where there is a GPU (the
+user's choice), and prints the same bytes as `run.c`: every command line
+of the `text` check runs on the GPU and again with `--device=cpu`, its
+own flag, which keeps the model on the CPU. On the GPU it says so on
+stderr, which lets the check see which device the default picked; with
+no GPU it runs on the CPU, and `--device=cuda` refuses.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -152,7 +160,7 @@ OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
-OK   text     48 command lines give run.c's bytes and exit code
+OK   text     106 runs give run.c's bytes and exit code: 49 command lines, each on the GPU (the default) and with --device=cpu, 3 also with --device=cuda; --device=cpu last and between pairs; an unknown device a usage error in both; with no GPU visible, the default on the CPU and --device=cuda refused
 OK   gpu      81991 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU; forward () a position at a time, tied and untied); 18345 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
 OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 611 training values within their bounds (worst at 0.80), one task the same bits as three, evaluated and saved where train.py does, saved and resumed the same bits as one run
 ```
@@ -298,8 +306,8 @@ loaded in   24 ms
      `Llamada.Device_Engine`, the KV cache kept on the device; every
      position's logits bit-identical to `run.c`'s, tied and untied (both
      builds)
-   - [ ] `llamada` on the GPU by default, `--device=cpu` for the CPU,
-     the `text` piece's command lines on both
+   - [x] `llamada` on the GPU by default, `--device=cpu` for the CPU,
+     the `text` piece's command lines on both (both builds)
    - [ ] Chat mode: `run.c`'s `chat()`, its turns read from standard
      input, byte for byte against `run.c`, on both devices
 
@@ -773,23 +781,43 @@ loaded in   24 ms
   named tensor, since two fields of one type (`Wk` and `Wv`) could be
   swapped without a compile error.
 - **End to end.** The `text` piece runs `run_c.exe` and `llamada.exe`
-  themselves with 48 command lines (default steps, `-n 1`, `-n 40`; `-n
+  themselves with 49 command lines (default steps, `-n 1`, `-n 40`; `-n
   0`, `-n 1000` and `-n -5`, which all mean `seq_len`; `-i ""`; `-t 0.0`
   with unused `-p` and `-s`; `-t abc`, `-t -1` and `-n 12abc` as atof and
   atoi read them; a missing value, an unknown flag and an empty one;
   prompts: plain, cut short by `-n 4`, with leading, doubled and trailing
   spaces, with quotes and punctuation, a single letter, the special
-  tokens' text, and `café`, `naïve résumé`, `日本語` and a dog emoji;
-  seeded sampling: top-p by default and at `-p 2`, `-p -1` (all three
-  0.9), `-p 1` and `-p 0` (`sample_mult`), with a prompt, temperatures
-  from 0.01 to 2, and `1e30`, where every probability is equal; seeds as
-  `atoi` reads them; `-t` and `-p` too big for a float or a double; and
-  `-t 8e-38`, where softmax's `x - max` overflows to minus infinity)
-  and compares the bytes each writes to stdout, through `cmd` redirection
+  tokens' text, `--device=cpu` as a prompt (a value, not llamada's
+  flag), and `café`, `naïve résumé`, `日本語` and a dog emoji; seeded
+  sampling: top-p by default and at `-p 2`, `-p -1` (all three 0.9), `-p
+  1` and `-p 0` (`sample_mult`), with a prompt, temperatures from 0.01
+  to 2, and `1e30`, where every probability is equal; seeds as `atoi`
+  reads them; `-t` and `-p` too big for a float or a double; and `-t
+  8e-38`, where softmax's `x - max` overflows to minus infinity) and
+  compares the bytes each writes to stdout, through `cmd` redirection
   into files so PowerShell never re-encodes them, plus the exit codes.
   The non-ASCII prompts run against `run_c_utf8.exe`, the same `run.c`
   linked with a manifest that gives it UTF-8 as its code page, with one
-  ASCII line to show the manifest changes nothing else.
+  ASCII line to show the manifest changes nothing else. `llamada` runs
+  every line twice: on its default device, the GPU where there is one,
+  and with `--device=cpu` right after the checkpoint (`run.c` gets the
+  line without it); three lines once more with `--device=cuda`. On the
+  GPU `llamada` prints `llamada: on the GPU (...)` on stderr, and every
+  default run must say it where there is a GPU, no `--device=cpu` run
+  may: the bytes alone can't tell the devices apart. Then where the flag
+  meets `run.c`: `--device=gpu`, given to both, is a usage error in both
+  (`run.c` calls any flag longer than two characters one); and with
+  every device hidden (`CUDA_VISIBLE_DEVICES=-1`) the default runs on
+  the CPU and still prints `run.c`'s bytes, while `--device=cuda` stops,
+  exit 1, saying there is no GPU. Two lines put the flag elsewhere, last
+  and between two pairs. A build without the flag (a `speed.ps1`
+  baseline from before it) runs each line once, as before. Six
+  mutations each fail it: the CPU by default and `--device=cpu` read as
+  the default (both only through the stderr line), no fallback without a
+  GPU, the flag taking the argument after it, the generation loop
+  running each token a position late, and the flag looked for only
+  after the test that a flag has a value (only the flag-last line shows
+  that one).
 - **Every check was made to fail on purpose** before it was trusted: a
   transposed matrix for `weights`, `sqrt` nudged by one ULP for
   `math`, and for `kernels` a regrouped multiply, a double accumulator,
@@ -1063,7 +1091,9 @@ How the script makes sure of what it measures:
   timed session, for `Rotate`'s bounds on Fcr and Fci, which have a
   source line of their own), none in the others.
 - **Each build still gives `run.c`'s output:** `check.ps1 -Piece text
-  -Llamada <build>` (its 48 command lines), the error paths (missing,
+  -Llamada <build>` (its command lines, on the GPU and on the CPU; the
+  timed runs are `--device=cpu`, as these are CPU speeds), the error
+  paths (missing,
   truncated and malformed checkpoints) as in `checks`, and every timed
   run's output compared byte for byte with `run.c`'s.
 
@@ -1546,12 +1576,15 @@ bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0.8 -p 0.9 -s
 
 `llamada` takes `run.c`'s flags with `run.c`'s defaults: temperature
 1.0, top-p 0.9, and a seed from the clock (`-s 0` too), so give `-s` to
-repeat a run. It refuses `-m chat`, and reads and ignores `-y` (the
-system prompt, only used in chat). Arguments are read as UTF-8, so
-`-i "café"` means `café` (see "Things that bite" for how `run.c` on
-Windows differs). Numbers go through C's own `atof` and `atoi`, so odd
-inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is 12, `-s -5` is
-2^64 - 5; all are `text` cases).
+repeat a run. Its model runs on the GPU where there is one (`llamada: on
+the GPU (...)` on stderr says so), with the same output as on the CPU;
+`--device=cpu`, anywhere a flag may stand, keeps it on the CPU, and
+`--device=cuda` insists on the GPU. It refuses `-m chat`, and reads and
+ignores `-y` (the system prompt, only used in chat). Arguments are read
+as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
+`run.c` on Windows differs). Numbers go through C's own `atof` and
+`atoi`, so odd inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is
+12, `-s -5` is 2^64 - 5; all are `text` cases).
 
 ## Layout
 

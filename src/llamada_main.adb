@@ -11,20 +11,35 @@ with Interfaces.C_Streams;
 with System;
 
 with Llamada;
+with Llamada.CUDA;
+with Llamada.Device_Engine;
 with Llamada.Engine;
 with Llamada.Generation;
+with Llamada.GPU;
 with Llamada.Math;
 with Llamada.Model;
 with Llamada.Sampling;
 with Llamada.Shapes;
 with Llamada.Tokenizer;
+with Llamada.Training;
 
 --  run.c's main (), flags, defaults and validation included:
 --
 --    llamada <checkpoint> [-t temp] [-p topp] [-s seed] [-n steps]
 --            [-i prompt] [-z tokenizer] [-m mode] [-y system prompt]
+--            [--device=cpu|cuda]
 --
 --  Chat mode is not ported yet and is refused.
+--
+--  The model runs on the GPU where there is one (Llamada.CUDA finds
+--  nvcuda.dll and a device): Device_Engine, which gives Engine.Forward's
+--  bits, so the output is the same either way (on the GPU, a line on
+--  stderr says so).  --device=cpu runs it on the CPU; --device=cuda on the
+--  GPU or not at all.  It is llamada's own
+--  flag, one argument where a flag may stand: run.c calls any flag longer
+--  than two characters a usage error, so no command line run.c accepts
+--  means anything else here.  Reading the prompt, the tokenizer, sampling
+--  and printing stay on the CPU either way.
 --
 --  Arguments come through Ada.Command_Line, which on Windows gives them as
 --  UTF-8, as every program gets them on Linux.  run.c on Windows gets them
@@ -79,6 +94,9 @@ procedure Llamada_Main is
       Put_Line (Standard_Error,
                 "  -y <string> (optional) system prompt in chat mode");
       Put_Line (Standard_Error,
+                "  --device=<cpu|cuda> where the model runs, default: cuda"
+                & " if there is a GPU");
+      Put_Line (Standard_Error,
                 "For now: generate mode only.");
       raise Usage_Error;
    end Usage;
@@ -111,6 +129,11 @@ procedure Llamada_Main is
    Steps           : Integer := 256;
    Prompt          : Unbounded_String;
    Mode            : Unbounded_String := To_Unbounded_String ("generate");
+
+   --  llamada's own: where the model runs.
+   type Device_Choice is (Default, CPU, CUDA);
+   Device          : Device_Choice := Default;
+   Device_Flag     : constant String := "--device=";
 begin
    --  run.c's argument loop: flags come in pairs, "-x value".
    if Argument_Count < 1 then
@@ -121,46 +144,69 @@ begin
       I : Positive := 2;
    begin
       while I <= Argument_Count loop
-         if I + 1 > Argument_Count then
-            Usage;  --  must have arg after flag
-         end if;
-         declare
-            Flag  : constant String := Argument (I);
-            Value : constant String := Argument (I + 1);
-         begin
-            --  Length first: an empty argument has no first character to
-            --  test (run.c reads its terminating NUL instead).
-            if Flag'Length /= 2 or else Flag (Flag'First) /= '-' then
-               Usage;
+         --  --device=..., one argument where a flag may stand.
+         if Argument (I)'Length >= Device_Flag'Length
+           and then Argument (I) (Argument (I)'First
+                                  .. Argument (I)'First + Device_Flag'Length
+                                     - 1) = Device_Flag
+         then
+            declare
+               Name : constant String :=
+                 Argument (I) (Argument (I)'First + Device_Flag'Length
+                               .. Argument (I)'Last);
+            begin
+               if Name = "cpu" then
+                  Device := CPU;
+               elsif Name = "cuda" then
+                  Device := CUDA;
+               else
+                  Put_Line (Standard_Error, "unknown device: " & Name);
+                  Usage;
+               end if;
+            end;
+            I := I + 1;
+         else
+            if I + 1 > Argument_Count then
+               Usage;  --  must have arg after flag
             end if;
-            case Flag (Flag'First + 1) is
-               --  -t and -p go to float as in C, except that a value too
-               --  big for a float becomes the largest float rather than
-               --  an infinity, which development builds' validity checks
-               --  reject.  run.c ends up doing the same: a top-p of
-               --  either size is above 1 (so 0.9) or below 0 (so 0.9),
-               --  a temperature of either size below 0 is 0, and logits
-               --  divided by +infinity (0) or by FLT_MAX (about 1e-37)
-               --  both make every exp (x - max) exactly 1.0: equal
-               --  probabilities, bit for bit.
-               when 't' =>
-                  Temperature := Llamada.Math.Atof (C.To_C (Value));
-               when 'n' => Steps := Integer (Atoi (C.To_C (Value)));
-               when 'i' => Prompt := To_Unbounded_String (Value);
-               when 'z' => Tokenizer_Path := To_Unbounded_String (Value);
-               when 'm' => Mode := To_Unbounded_String (Value);
-               when 'p' =>
-                  Top_P := Llamada.Math.Atof (C.To_C (Value));
-               --  An int into an unsigned long long: -5 is 2 ** 64 - 5.
-               when 's' =>
-                  Seed := Llamada.Sampling.Random_State'Mod
-                            (Atoi (C.To_C (Value)));
-               --  The system prompt only matters in chat mode.
-               when 'y' => null;
-               when others => Usage;
-            end case;
-         end;
-         I := I + 2;
+            declare
+               Flag  : constant String := Argument (I);
+               Value : constant String := Argument (I + 1);
+            begin
+               --  Length first: an empty argument has no first character to
+               --  test (run.c reads its terminating NUL instead).
+               if Flag'Length /= 2 or else Flag (Flag'First) /= '-' then
+                  Usage;
+               end if;
+               case Flag (Flag'First + 1) is
+                  --  -t and -p go to float as in C, except that a value too
+                  --  big for a float becomes the largest float rather than
+                  --  an infinity, which development builds' validity checks
+                  --  reject.  run.c ends up doing the same: a top-p of
+                  --  either size is above 1 (so 0.9) or below 0 (so 0.9),
+                  --  a temperature of either size below 0 is 0, and logits
+                  --  divided by +infinity (0) or by FLT_MAX (about 1e-37)
+                  --  both make every exp (x - max) exactly 1.0: equal
+                  --  probabilities, bit for bit.
+                  when 't' =>
+                     Temperature := Llamada.Math.Atof (C.To_C (Value));
+                  when 'n' => Steps := Integer (Atoi (C.To_C (Value)));
+                  when 'i' => Prompt := To_Unbounded_String (Value);
+                  when 'z' => Tokenizer_Path := To_Unbounded_String (Value);
+                  when 'm' => Mode := To_Unbounded_String (Value);
+                  when 'p' =>
+                     Top_P := Llamada.Math.Atof (C.To_C (Value));
+                  --  An int into an unsigned long long: -5 is 2 ** 64 - 5.
+                  when 's' =>
+                     Seed := Llamada.Sampling.Random_State'Mod
+                               (Atoi (C.To_C (Value)));
+                  --  The system prompt only matters in chat mode.
+                  when 'y' => null;
+                  when others => Usage;
+               end case;
+            end;
+            I := I + 2;
+         end if;
       end loop;
    end;
 
@@ -196,10 +242,16 @@ begin
 
       package Shape is new Llamada.Shapes (Cfg);
       package Engine is new Llamada.Engine (Shape);
+      package Train is new Llamada.Training (Engine);
+      package Device_Engine is new Llamada.Device_Engine (Engine, Train);
       package Gen is new Llamada.Generation (Engine);
 
       W       : Engine.Weights;
-      St      : Engine.Run_State;
+      St      : Engine.Run_State;        --  on the CPU
+      DW      : Train.Device_Weights;    --  on the GPU
+      DS      : Device_Engine.Run_State;
+      On_GPU  : Boolean := False;
+      Logits  : Engine.Vocab_Ref;        --  where Forward leaves them
       Tok     : Llamada.Tokenizer.Tokenizer;
       Sampler : Llamada.Sampling.Sampler;
 
@@ -217,6 +269,16 @@ begin
             Started := True;
          end if;
       end Print_Piece;
+
+      --  run.c's forward (), on the device chosen.
+      procedure Forward (Token : Shape.Vocab_Index; Pos : Shape.Position) is
+      begin
+         if On_GPU then
+            Device_Engine.Forward (DW, DS, Token, Pos);
+         else
+            Engine.Forward (W, St, Token, Pos);
+         end if;
+      end Forward;
    begin
       Engine.Load (Path, W);
       if Steps = 0 or else Steps > Cfg.Seq_Len then
@@ -234,7 +296,32 @@ begin
 
       Llamada.Sampling.Build
         (Sampler, Cfg.Vocab_Size, Temperature, Top_P, Seed);
-      Engine.Allocate (St);
+
+      --  Where the model runs: the GPU, unless --device=cpu or there is
+      --  none (then the CPU, unless --device=cuda).  The weights are
+      --  copied there once; its matmuls exact, run.c's bits.
+      if Device /= CPU then
+         begin
+            Llamada.GPU.Open;
+            On_GPU := True;
+         exception
+            when Llamada.CUDA.No_GPU =>
+               if Device = CUDA then
+                  raise;
+               end if;
+         end;
+      end if;
+      if On_GPU then
+         Train.Upload (W, DW, Llamada.GPU.Exact);
+         Device_Engine.Allocate (DS);
+         Logits := DS.Logits;
+         --  Which, on stderr: stdout stays run.c's.
+         Put_Line (Standard_Error,
+                   "llamada: on the GPU (" & Llamada.CUDA.Device_Name & ")");
+      else
+         Engine.Allocate (St);
+         Logits := St.Logits;
+      end if;
       declare
          Text   : constant String := To_String (Prompt);
          Tokens : Llamada.Token_Array (1 .. Text'Length + 3);
@@ -246,7 +333,7 @@ begin
            (Tok, Text, Add_BOS => True, Add_EOS => False,
             Tokens => Tokens, Count => Count);
          Gen.Generate
-           (W, St, Sampler, Tokens (1 .. Count), Steps,
+           (Forward'Access, Logits, Sampler, Tokens (1 .. Count), Steps,
             Print_Piece'Access, Positions);
       end;
       Write ((1 => ASCII.LF));
@@ -284,8 +371,15 @@ exception
    when E : Not_Yet
           | Llamada.Model.Format_Error
           | Llamada.Tokenizer.Format_Error
-          | Ada.IO_Exceptions.Name_Error =>
+          | Ada.IO_Exceptions.Name_Error
+          | Llamada.CUDA.CUDA_Error =>
       Put_Line
         (Standard_Error, "llamada: " & Ada.Exceptions.Exception_Message (E));
+      Set_Exit_Status (Failure);
+   when E : Llamada.CUDA.No_GPU =>
+      --  Only with --device=cuda: otherwise the CPU runs the model.
+      Put_Line
+        (Standard_Error,
+         "llamada: no GPU: " & Ada.Exceptions.Exception_Message (E));
       Set_Exit_Status (Failure);
 end Llamada_Main;

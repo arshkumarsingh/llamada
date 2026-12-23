@@ -10,7 +10,9 @@
 # redirection into files, so PowerShell never re-encodes it. Non-ASCII
 # prompts are compared with run_c_utf8.exe instead, run.c built to run
 # with a UTF-8 code page: llamada reads its arguments as UTF-8, and
-# run_c.exe would get them in the ANSI code page.
+# run_c.exe would get them in the ANSI code page. llamada runs each line
+# twice, on its default device (the GPU, where there is one) and with
+# --device=cpu, its own flag, which run.c doesn't get (see Test-Text).
 #
 # The "shapes" piece checks the compiler instead of run.c: the typed
 # engine must reject wrong-shaped statements. It compiles copies of the
@@ -197,6 +199,7 @@ $textCases = @(
     '-t 0 -n 30 -i "x"',
     '-t 0 -n 30 -i "<s>"',
     '-t 0 -n 30 -i "</s> <unk> <0x0A>"',
+    '-t 0 -n 30 -i --device=cpu',
     '-t 1 -s 42',
     '-t 1 -p 2 -s 42',
     '-t 1 -s 42 -n 60 -i "Once upon a time"',
@@ -236,41 +239,124 @@ $utf8Cases = @(
     "-t 1 -p 0.95 -s 3 -n 60 -i ""caf$e"""
 )
 
+# llamada runs every line twice: on its default device (the GPU, where
+# there is one) and with --device=cpu, right after the checkpoint (where a
+# flag may stand, so the pairs after it are run.c's); run.c gets the line
+# without it. A few once more with --device=cuda. Then where llamada's own
+# flag meets run.c: --device=gpu, a usage error in both (run.c: a flag
+# longer than two characters), the same line given to both; and with every
+# device hidden (CUDA_VISIBLE_DEVICES=-1), the default must fall back to
+# the CPU and still print run.c's bytes, and --device=cuda must stop, exit
+# 1, nothing on stdout, saying there is no GPU. Without a GPU the
+# --device=cuda lines are left out, and the OK line says so. The flag may
+# stand wherever a flag may, so two lines carry it elsewhere: last, and
+# between two pairs. A build without the flag (speed.ps1's -Baseline, from
+# before it) runs each line once, as it always ran. On the GPU,
+# llamada says so on stderr ("llamada: on the GPU (...)"), so that the
+# default's device is checked too: every default run must say it where
+# there is a GPU, and no --device=cpu run may.
+$cudaCases = '-t 0 -n 40', '-t 1 -s 42 -n 60 -i "Once upon a time"',
+             '-t 1e30 -s 11 -n 30'
+
 function Test-Text {
     New-Item -ItemType Directory -Force out\text | Out-Null
     $bad = 0
-    $runs = @($textCases | ForEach-Object { , @('bin\run_c.exe', $_) }) +
-            @($utf8Cases | ForEach-Object { , @('bin\run_c_utf8.exe', $_) })
-    # Eight cases at once, each into files of its own; each program gets
+    # Does this build have the flag, and is there a GPU? llamada on it for
+    # one step, or its refusal.
+    $hasFlag = [bool](Select-String -Path $Llamada -SimpleMatch '--device=' -Quiet)
+    $gpu = $false; $probe = ''
+    if ($hasFlag) {
+        cmd /c "$Llamada $Checkpoint --device=cuda -z $Tokenizer -t 0 -n 1 > nul 2> out\text\probe.err"
+        $gpu = -not $LASTEXITCODE
+        $probe = (Get-Content out\text\probe.err) -join ' '
+        if (-not $gpu -and $probe -notmatch 'no GPU') {
+            Write-Host "  llamada --device=cuda: $probe"; $bad++
+        }
+    }
+    $runs = @()
+    foreach ($pair in @(@('bin\run_c.exe', $textCases), @('bin\run_c_utf8.exe', $utf8Cases))) {
+        foreach ($case in $pair[1]) {
+            $runs += @{ Ref = $pair[0]; Case = $case; Dev = '' }
+            if ($hasFlag) { $runs += @{ Ref = $pair[0]; Case = $case; Dev = 'cpu' } }
+        }
+    }
+    if ($gpu) {
+        foreach ($case in $cudaCases) { $runs += @{ Ref = 'bin\run_c.exe'; Case = $case; Dev = 'cuda' } }
+    }
+    $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 0 -n 20'; Dev = 'gpu'; Both = $true }
+    if ($hasFlag) {
+        $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 0 -n 40'; Ada = '-t 0 -n 40 --device=cpu'; Dev = 'cpu' }
+        $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 1 -s 42 -n 60'; Ada = '-t 1 --device=cpu -s 42 -n 60'; Dev = 'cpu' }
+        $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 1 -s 42 -n 60 -i "Once upon a time"'; Dev = ''; Hide = $true }
+        $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 0 -n 20'; Dev = 'cuda'; Hide = $true; Refuse = $true }
+    }
+    # Eight runs at once, each into files of its own; each program gets
     # the same cmd /c line it got when they ran one at a time, so the same
     # arguments.
     $root = (Get-Location).Path
     $exits = @(0..($runs.Count - 1) | ForEach-Object -ThrottleLimit 8 -Parallel {
         Set-Location $using:root
-        $ref, $case = ($using:runs)[$_]
-        $argLine = "$($using:Checkpoint) -z $($using:Tokenizer) $case"
-        cmd /c "$ref $argLine > out\text\c_$_.out 2>nul"
-        $cExit = $LASTEXITCODE
-        cmd /c "$($using:Llamada) $argLine > out\text\ada_$_.out 2>nul"
+        $r = ($using:runs)[$_]
+        $flag = if ($r.Dev -and -not $r.Ada) { " --device=$($r.Dev)" } else { '' }
+        $tail = " -z $($using:Tokenizer) $($r.Case)"
+        $cFlag = if ($r.Both) { $flag } else { '' }
+        $adaTail = if ($r.Ada) { " -z $($using:Tokenizer) $($r.Ada)" } else { $tail }
+        $hide = if ($r.Hide) { 'set CUDA_VISIBLE_DEVICES=-1&& ' } else { '' }
+        $cExit = 0
+        if (-not $r.Refuse) {
+            cmd /c "$($r.Ref) $($using:Checkpoint)$cFlag$tail > out\text\c_$_.out 2>nul"
+            $cExit = $LASTEXITCODE
+        }
+        cmd /c "$hide$($using:Llamada) $($using:Checkpoint)$flag$adaTail > out\text\ada_$_.out 2> out\text\ada_$_.err"
         [pscustomobject]@{ I = $_; C = $cExit; A = $LASTEXITCODE }
     } | Sort-Object I)
     foreach ($e in $exits) {
-        $ref, $case = $runs[$e.I]
-        $cExit = $e.C; $aExit = $e.A
-        $c = [IO.File]::ReadAllBytes((Join-Path $PWD "out\text\c_$($e.I).out"))
+        $r = $runs[$e.I]
+        $what = if ($r.Ada) { "$($r.Ada) (llamada; run.c without the flag)" } else {
+            "$($r.Case)$(if ($r.Dev) { " --device=$($r.Dev)" })$(if ($r.Hide) { ' (no GPU visible)' })"
+        }
         $a = [IO.File]::ReadAllBytes((Join-Path $PWD "out\text\ada_$($e.I).out"))
+        if ($r.Refuse) {
+            $err = (Get-Content "out\text\ada_$($e.I).err") -join ' '
+            if ($e.A -ne 1 -or $a.Length -or $err -notmatch '^llamada: no GPU: ') {
+                Write-Host ("  {0}: exit {1}, {2} bytes on stdout, stderr '{3}'" -f $what, $e.A, $a.Length, $err)
+                $bad++
+            }
+            continue
+        }
+        $cExit = $e.C; $aExit = $e.A
+        if (-not $r.Both -and -not $aExit) {
+            $said = [bool](Select-String -Path "out\text\ada_$($e.I).err" -Pattern '^llamada: on the GPU \(' -Quiet)
+            $should = ($r.Dev -eq 'cuda') -or ($r.Dev -eq '' -and $gpu -and -not $r.Hide)
+            if ($said -ne $should) {
+                Write-Host ("  {0}: llamada ran on the {1}" -f $what, $(if ($said) { 'GPU' } else { 'CPU' }))
+                $bad++
+            }
+        }
+        $c = [IO.File]::ReadAllBytes((Join-Path $PWD "out\text\c_$($e.I).out"))
         $same = ($cExit -eq $aExit) -and
                 [Linq.Enumerable]::SequenceEqual([byte[]]$c, [byte[]]$a)
         if (-not $same) {
             $at = 0
             while ($at -lt [Math]::Min($c.Length, $a.Length) -and $c[$at] -eq $a[$at]) { $at++ }
             Write-Host ("  {0} vs {1}: run.c exit {2}, {3} bytes; llamada exit {4}, {5} bytes; first difference at byte {6}" -f
-                        $case, $ref, $cExit, $c.Length, $aExit, $a.Length, $at)
+                        $what, $r.Ref, $cExit, $c.Length, $aExit, $a.Length, $at)
             $bad++
         }
     }
     if ($exits.Count -ne $runs.Count) { Write-Host "  $($exits.Count) of $($runs.Count) cases ran"; $bad++ }
-    return @($bad, $runs.Count)
+    $lines = $textCases.Count + $utf8Cases.Count
+    $note = if (-not $hasFlag) {
+        "$lines command lines, and a flag of more than two characters a usage error in both (a build without --device)"
+    } elseif ($gpu) {
+        "$lines command lines, each on the GPU (the default) and with --device=cpu, $($cudaCases.Count) also with" +
+        " --device=cuda; --device=cpu last and between pairs; an unknown device a usage error in both; with no" +
+        " GPU visible, the default on the CPU and --device=cuda refused"
+    } else {
+        "$lines command lines, each by default and with --device=cpu, on the CPU: no GPU ($probe); --device=cpu" +
+        " last and between pairs; an unknown device a usage error in both; --device=cuda refused"
+    }
+    return @($bad, $runs.Count, $note)
 }
 
 # Wrong statements for the "shapes" piece, each swapped into a copy of the
@@ -292,7 +378,7 @@ $shapeCases = @(
     @('engine', 'FFN hidden state into the residual', 'X (J) := X (J) + Xb (J);', 'X (J) := X (J) + Hb (J);'),
     @('engine', 'embedding row by position', 'X (J) := W.Token_Embedding (Token, J);', 'X (J) := W.Token_Embedding (Pos, J);'),
     @('engine', 'cache row by token', 'Values (Pos, J) := V (J);', 'Values (Token, J) := V (J);'),
-    @('generation', 'Forward with token and position swapped', 'E.Forward (W, St, E.S.Vocab_Index (Token), E.S.Position (Pos));', 'E.Forward (W, St, E.S.Position (Pos), E.S.Vocab_Index (Token));'),
+    @('generation', 'Forward with token and position swapped', 'Forward (E.S.Vocab_Index (Token), E.S.Position (Pos));', 'Forward (E.S.Position (Pos), E.S.Vocab_Index (Token));'),
     @('training', 'stored gate from W2', "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W1.all);", "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W2.all);"),
     @('training', 'keys from Wq, rows of every position', "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wk.all);", "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wq.all);"),
     @('training', 'FFN norm over hidden rows', 'RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);', 'RMS_Norm (LA.Xb_FFN (T), LA.Hb2 (T), LW.RMS_FFN.all);'),
@@ -2077,12 +2163,12 @@ foreach ($p in $pieces) {
         continue
     }
     if ($p -eq 'text') {
-        $bad, $n = Test-Text
+        $bad, $n, $note = Test-Text
         if ($bad) {
-            Write-Host ("FAIL {0,-8} {1} of {2} command lines differ" -f $p, $bad, $n)
+            Write-Host ("FAIL {0,-8} {1} of {2} runs differ" -f $p, $bad, $n)
             $failed++
         } else {
-            Write-Host ("OK   {0,-8} {1} command lines give run.c's bytes and exit code" -f $p, $n)
+            Write-Host ("OK   {0,-8} {1} runs give run.c's bytes and exit code: {2}" -f $p, $n, $note)
         }
         continue
     }

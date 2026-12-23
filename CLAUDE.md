@@ -44,7 +44,16 @@ it, then stop for the user's review before starting the next.
   but the port can't yet must be refused with a message; options `run.c`
   itself ignores in that situation (`-p`, `-s` at temperature 0, `-y`
   outside chat) may be read and ignored. Add new behavior to the `text`
-  piece's command lines in `check.ps1`.
+  piece's command lines in `check.ps1`. Its one flag of its own,
+  `--device=cpu|cuda`, is one argument where a flag may stand (`run.c`
+  calls any flag longer than two characters a usage error, so no line
+  `run.c` accepts changes meaning). The model runs on the GPU by default
+  where there is one (`Device_Engine`; the user's choice), on the CPU
+  without one (`CUDA.No_GPU`), and a `CUDA_Error` stops with a message.
+  On the GPU a line on stderr says so, stdout staying `run.c`'s: the
+  `text` piece runs every line on the default device and with
+  `--device=cpu`, and checks each run's device by that line, as the
+  bytes can't tell. `speed.ps1` times `--device=cpu`: CPU speeds.
 - Arguments stay UTF-8, as GNAT's `Ada.Command_Line` gives them (the
   user's choice). `run.c` on Windows gets the ANSI code page instead, so
   `text` cases with non-ASCII bytes compare against `bin/run_c_utf8.exe`

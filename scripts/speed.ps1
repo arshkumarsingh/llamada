@@ -23,9 +23,11 @@
 # calls to GNAT's check-failure routines (__gnat_rcheck_*) per function in
 # its disassembly, and the "failed precondition" messages of the kernels
 # compiled into it; and that each still gives run.c's output: check.ps1's
-# "text" piece (run.c's bytes and exit code on 48 command lines), and the
-# error paths (missing, truncated and malformed checkpoints), which must
-# give the "checks" build's message and exit code.
+# "text" piece (run.c's bytes and exit code on its command lines, on the
+# GPU and on the CPU), and the error paths (missing, truncated and
+# malformed checkpoints), which must give the "checks" build's message and
+# exit code. The timed runs are llamada's on the CPU (--device=cpu): its
+# model runs on the GPU by default, and these are CPU speeds.
 #
 # Timing runs rounds: in each, every program runs once per workload, in an
 # order rotated from round to round. Each Ada build's speed is its ratio to
@@ -364,13 +366,24 @@ function Get-Gradients([string]$Dump) {
 # llamada and run.c, the speed the program reports on stderr (tokens after
 # the first, per second); for the backward workload, windows per second,
 # timed around the process.
+# llamada on the CPU, as these are CPU speeds: --device=cpu for a build
+# that has the flag (its model runs on the GPU by default; older ones,
+# a -Baseline, have only the CPU).
+$cpuFlag = @{}
+foreach ($p in $programs) {
+    $cpuFlag[$p[0]] = if ($p[0] -ne 'run.c' -and
+                          (Select-String -Path $p[1] -SimpleMatch '--device=' -Quiet)) { ' --device=cpu' } else { '' }
+}
 function Measure-Run($P, [string]$Workload) {
     if ($Workload -eq 'backward') {
         $seconds, $hash = Get-Gradients $P[2]
         return @((1.0 / $seconds), ($hash -eq $reference[$Workload]))
     }
-    cmd /c "$($P[1]) $Checkpoint -z $Tokenizer $($selected[$Workload]) > out\speed\run.out 2> out\speed\run.err"
+    cmd /c "$($P[1]) $Checkpoint$($cpuFlag[$P[0]]) -z $Tokenizer $($selected[$Workload]) > out\speed\run.out 2> out\speed\run.err"
     if ($LASTEXITCODE) { throw "$($P[1]) exited with $LASTEXITCODE" }
+    if (Select-String -Path out\speed\run.err -SimpleMatch 'llamada: on the GPU' -Quiet) {
+        throw "$($P[1]) ran on the GPU: these are CPU speeds"
+    }
     $line = Get-Content out\speed\run.err | Where-Object { $_ -like 'achieved tok/s:*' }
     $out = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\speed\run.out'))
     $same = [Linq.Enumerable]::SequenceEqual([byte[]]$out, [byte[]]$reference[$Workload])

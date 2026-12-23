@@ -2,13 +2,15 @@ with Llamada.Engine;
 with Llamada.Sampling;
 
 --  run.c's generation loop (generate ()), at the level of token ids, on
---  one model's typed engine.  Turning tokens into text is the caller's
---  business, through Emit.
+--  one model's typed engine: its forward pass on the CPU (Engine.Forward)
+--  or the caller's (Device_Engine.Forward, on the GPU).  Turning tokens
+--  into text is the caller's business, through Emit.
 generic
    with package E is new Llamada.Engine (<>);
 package Llamada.Generation is
 
    use type E.Dim_Ref;
+   use type E.Vocab_Ref;
 
    --  Run Prompt's first token at position 0, force the rest of the
    --  prompt one position at a time, then let Sampler choose each next
@@ -28,6 +30,24 @@ package Llamada.Generation is
       Emit      : not null access procedure (Prev, Next : Natural);
       Positions : out Natural)
      with Pre => St.X /= null
+                 and then Llamada.Sampling.Vocab_Size (Sampler)
+                          = E.S.Cfg.Vocab_Size
+                 and then Prompt'Length >= 1
+                 and then Steps <= E.S.Cfg.Seq_Len
+                 and then (for all T of Prompt => T < E.S.Cfg.Vocab_Size);
+
+   --  The same with the caller's forward pass: Forward (Token, Pos) runs
+   --  Token at position Pos and leaves the next-token logits in Logits.
+   procedure Generate
+     (Forward   : not null access procedure
+                    (Token : E.S.Vocab_Index; Pos : E.S.Position);
+      Logits    : E.Vocab_Ref;
+      Sampler   : in out Llamada.Sampling.Sampler;
+      Prompt    : Token_Array;
+      Steps     : Positive;
+      Emit      : not null access procedure (Prev, Next : Natural);
+      Positions : out Natural)
+     with Pre => Logits /= null
                  and then Llamada.Sampling.Vocab_Size (Sampler)
                           = E.S.Cfg.Vocab_Size
                  and then Prompt'Length >= 1
