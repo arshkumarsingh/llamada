@@ -9,140 +9,59 @@ covers about 20 languages but not Ada.
 
 The name is *llama* + *Ada*, and *llamada* is Spanish for "a call".
 
+## Quick start
+
+On Windows, with Git and, for the GPU, an NVIDIA driver:
+
+```powershell
+winget install --id AdaLang.Alire.Portable -e   # Alire, once
+alr toolchain --select gnat_native gprbuild     # once
+git clone --recursive https://github.com/arshkumarsingh/llamada
+cd llamada
+alr build --release
+curl.exe -L --create-dirs -o models/stories15M.bin https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
+bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -n 120
+bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -m chat -t 0 -n 120
+```
+
+The first build also fetches GNATprove, as `alire.toml` asks (533 MB,
+for the proofs). `llamada` prints what `run.c` prints, byte for byte, on
+the GPU where there is one, or on the CPU with `--device=cpu`. "Build
+and run" has its flags; "Setup (Windows)" what the checks need, and
+"How it is checked" how each piece is held to `run.c`; "Training data"
+and "The long run" the training side (`bin\llamada_train`).
+
 ## Status
 
-Milestone 1 is done: the checkpoint loader reads `stories15M.bin` and is
-verified bit for bit against `run.c`'s own loader. Milestone 2 is done:
-the full forward pass produces the same logits as `run.c`'s `forward()`,
-bit for bit, at every position of a 256-token sequence, in development
-and release builds. Milestone 3 is done: `llamada -t 0` prints the same
-bytes as `run.c -t 0`, and exits the same way, over a set of command
-lines. Milestone 4 is done: the BPE encoder matches `run.c`'s `encode()`
-on every vocabulary piece and a set of hand-picked texts; sampling
-(`-t`, `-p`, `-s`) matches `run.c`'s random numbers, `sample_mult` and
-`sample_topp` bit for bit, ties included; and `llamada` prints the same
-bytes as `run.c` for greedy and seeded runs, with or without a prompt
-(for non-ASCII prompts, `run.c` running with a UTF-8 code page; see
-"Things that bite"). Milestone 5 is done: the kernels are generic
-over their index types, and `Llamada.Shapes` gives each dimension of a
-model its own index type, so a kernel call with the wrong shapes is a
-compile error. `llamada` now runs on those types: it reads the header,
-instantiates `Shapes` and a typed `Llamada.Engine` (weights, run state,
-`Forward`), and a wrong-shaped statement in `Forward` doesn't compile (the
-`shapes` check tries 13). The kernels are proved in SPARK: GNATprove
-proves every index, range, overflow, division and initialization check
-in them, for the engine's typed instances with any `Config` that
-`Read_Config` accepts (the `prove` check), with 233 float overflow checks
-justified rather than proved (92 when milestone 5 ended; the training
-kernels since have added theirs). And the speed experiment: Ada's run-time
-checks cost about a third of the speed (the release build runs at 0.64
-of `run.c`'s), nearly all of it in the kernels, and with the checks of
-the proved kernels suppressed, the rest kept, `llamada` runs as fast as
-`run.c` (see "Speed").
+All seven milestones are done (see "Milestones").
 
-Milestone 6, training, is done, from the released stories15M rather
-than from scratch (see "Milestones" for why): `Llamada.Training` runs a
-whole sequence through the model layer by layer, keeping every activation
-the backward pass will need, and gives `run.c`'s logits bit for bit (the
-`sequence` check). Its loss is `model.py`'s cross-entropy, checked against
-llama2.c's own PyTorch model run on the same weights and tokens (the
-`loss` check). Every kernel of the backward pass is written: the loss,
-RMS norm, matmul (input and weight gradients), SwiGLU, RoPE and
-attention, each checked against PyTorch's autograd in float64 within a
-bound derived from its float32 rounding (the `backward` check), and
-proved in SPARK with the rest. `Llamada.Training.Backward` puts them
-together: the gradient of the mean loss with respect to every weight,
-within 3e-6 of `model.py`'s float64 autograd for every tensor of every
-layer (the `gradients` check), ten times closer than PyTorch's own
-float32. And `train.py`'s optimizer step, its learning-rate schedule,
-gradient clipping and AdamW, comes within per-element bounds of
-`torch.optim.AdamW` and `clip_grad_norm_` in float64 (the `optimizer`
-check). And the data: `llamada_train` pretokenizes TinyStories'
-validation shard with `run.c`'s encoder, matching `run.c`'s `encode()`
-byte for byte (the `stories` check, on 312 stories; once, on all
-100,000), and gives stories15M a validation loss of 1.0718 (standard
-error 0.0022) over the 12,800 windows `train.py` evaluates, against the
-1.072 published with it. Its window losses are within 2e-4 of
-`model.py`'s (the `validation` check, on 8 windows; once, on the first
-batch of 128 of those 12,800). And the backward pass is faster: its
-input gradients read the weights in memory order and give the same
-bits, and a window's forward and backward passes take 0.61 of the
-time they took (see "Speed"). And `llamada_train train` runs
-`train.py`'s training loop, an iteration at a time: the gradient of a
-batch of windows (its micro-steps, the loss divided by
-`gradient_accumulation_steps`) in tasks, added in window order so the
-result is the same bits for any number of tasks, then clipping, the rate
-and the AdamW step, with `train.py`'s settings and its command line;
-two iterations are within bounds of `model.py` and torch in float64 (the
-`training` check). And the training step runs on the GPU: llamada drives
-the laptop's RTX 4080 through NVIDIA's CUDA driver (`nvcuda.dll`, loaded
-at run time, nothing to install) with kernels written in PTX, the whole
-step there, its activations kept on the device, each kernel computing
-what the CPU's computes in the same order with the same roundings, down
-to an `exp` that is this CPU's `expf` on every float. So `Training`'s
-forward pass on the GPU gives `run.c`'s bits, and `llamada_train eval
---device=cuda` and `train --device=cuda` print and write the CPU's bytes
-(the `gpu` check, with `-matmul exact`). By default, though, the
-matmuls run on the tensor cores in 3xTF32: each float split into two
-TF32s, three of their products added 8 terms at a time, each 8 added
-to the running sum in float, to nearest. That is about float's accuracy
-but not its bits: every element within a bound derived for it, and
-whole passes within the CPU's own tolerances of float64 (the `tf32`
-check). One iteration of `train.py`'s 512 windows then took 6.6 seconds,
-against 66 with the exact kernels and 607 on the CPU (each run once).
-And a run can be saved and resumed: `-save` writes `train.py`'s two
-files into `out_dir`, `model.bin` in `run.c`'s format (which `run.c`
-reads, printing what `llamada` prints from it) and `ckpt.bin`, llamada's
-form of `ckpt.pt` (the iterations done, `best_val_loss`, the weights and
-AdamW's moments); `--init_from=resume` goes on from it, and a run stopped
-and resumed writes what one run writes, byte for byte, on the CPU and on
-the tensor cores (the `training` and `tf32` checks). And, given the
-validation shard, a run evaluates as `train.py` does: `estimate_loss`
-every `eval_interval` iterations, within 2e-4 of `model.py`'s in float64
-(it comes within 1e-7, and 1.7e-7 on the tensor cores), saving where
-`train.py` saves. And training reads on past `data26`, its first shard,
-into the next, as `train.py` does: a folder of shards, its windows those
-`tinystories.py`'s own `PretokDataset` yields, byte for byte, across
-shards and passes over them (the `windows` check); `data24`, the second,
-is prepared, and gives `run.c`'s `encode()`'s bytes. And the long run:
-from stories15M, 1,000 iterations of `train.py`'s 512 windows on the
-tensor cores, over seven shards (each checked against `run.c`'s
-`encode()`), with the user's gentle restart (AdamW's moments at zero, a
-short warmup to 5e-5, cosine down to 0). The validation loss rose by
-0.011 while the rate was high and came most of the way back as it
-annealed: over the 12,800 validation windows, with exact matmuls and
-window by window, the trained model's loss is 0.0031 above stories15M's
-(standard error 0.00005), within the +0.005 fixed before the run, and
-`run.c` and `llamada` print the same bytes from the trained weights (see
-"The long run").
-
-Milestone 7, `run.c`'s chat mode with the model on the GPU, is done.
-Its first piece runs `run.c`'s `forward()` on the GPU a position at a
-time, as generation does: `Llamada.Device_Engine` copies the weights to
-the device once and keeps the KV cache there, computes each position's
-key and value straight into their cache rows, as `run.c` does, through
-views of device memory (`GPU.Rows_Of`), and attends from that position
-over the rows before it; only the logits come back to the host. They are
-`run.c`'s at all 256 positions, bit for bit, on stories15M and on an
-untied copy whose classifier is not the embedding (the `gpu` check). And
-`llamada` now runs its model there by default, where there is a GPU (the
-user's choice), and prints the same bytes as `run.c`: every command line
-of the `text` check runs on the GPU and again with `--device=cpu`, its
-own flag, which keeps the model on the CPU. On the GPU it says so on
-stderr, which lets the check see which device the default picked; with
-no GPU it runs on the CPU, and `--device=cuda` refuses. And `llamada -m
-chat` runs `run.c`'s `chat()`, ported statement for statement: the
-system and user prompts from `-y` and `-i` or from standard input,
-through C's own `fgets` (511 bytes a read, CRLF and Ctrl-Z as the C
-runtime reads them), rendered into Llama 2's `[INST]` schema, a sample
-at every step, the prompt's included, and a turn ended by EOS. On 17
-conversations piped into both programs, it prints `run.c`'s bytes, on
-the GPU and on the CPU (the `text` check), the second user turn
-included: stories15M never picks EOS on its own, so a seed found by
-running `run.c` at temperature 1e30, where every token is equally
-likely, draws it. Where `run.c`'s behaviour is undefined (the input
-ending before the first prompt it reads, `-i` or `-y` past its 512-byte
-buffers), `llamada` stops with a message.
+- **Inference, bit for bit.** `llamada` reads `run.c`'s checkpoints and
+  prints the same bytes as `run.c`: greedy and seeded generation,
+  prompts through the same BPE encoder, and chat mode (`-m chat`), on 67
+  command lines, 17 of them conversations (the `text` check). Its logits
+  are `run.c`'s at every position, bit for bit (`forward`).
+- **Typed and proved.** Every dimension of a model has its own index
+  type, so a kernel call with the wrong shapes doesn't compile
+  (`shapes`), and GNATprove proves the kernels free of run-time errors
+  for any valid model (`prove`: 2,048 checks, 233 float overflow checks
+  justified). Ada's run-time checks cost about a third of the speed
+  (0.64 of `run.c`'s); with the proved kernels' checks suppressed,
+  llamada runs as fast as `run.c` (see "Speed").
+- **Training.** From the released stories15M: the loss, every backward
+  kernel, `train.py`'s optimizer and training loop, its evaluation, its
+  checkpoints and resuming, all held to llama2.c's own PyTorch
+  `model.py` in float64, within bounds fixed in advance (the whole
+  backward pass within 3e-6, ten times closer than PyTorch's own
+  float32), on TinyStories pretokenized with `run.c`'s encoder. A
+  1,000-iteration run ended 0.0031 above stories15M's validation loss,
+  within the +0.005 fixed before it (see "The long run").
+- **On the GPU.** Through NVIDIA's driver alone (`nvcuda.dll`, loaded at
+  run time; no CUDA toolkit), with kernels written in PTX. The training
+  step gives the CPU's bytes, and `run.c`'s for its forward pass; on the
+  tensor cores (3xTF32) an iteration ran about ten times faster (timed
+  once), within the CPU's tolerances of float64 (evaluations within
+  1.7e-7). Generation and chat run there by default, a position at a
+  time, with `run.c`'s output (`--device=cpu` keeps them on the CPU).
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -175,37 +94,6 @@ OK   encode   32094 lines match run.c bit for bit
 OK   text     146 runs give run.c's bytes and exit code: 67 command lines, each on the GPU (the default) and with --device=cpu, 3 also with --device=cuda; --device=cpu last and between pairs; an unknown device a usage error in both; with no GPU visible, the default on the CPU and --device=cuda refused; 17 of the lines chat with standard input, and 4 refusals where run.c is undefined
 OK   gpu      81991 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU; forward () a position at a time, tied and untied); 18345 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
 OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 611 training values within their bounds (worst at 0.80), one task the same bits as three, evaluated and saved where train.py does, saved and resumed the same bits as one run
-```
-
-The pieces run four at a time (`-Jobs`, 1 for one after another), each
-a `check.ps1 -Piece` of its own with a scratch folder of its own, the
-longest first; each piece's lines print as it ends, then each piece's
-time. `-Piece` also takes a list (`-Piece gpu,tf32`). The release build
-runs everything in about half an hour, nearly all of it `prove` (six and
-a half minutes before the backward kernels, whose unbounded float checks
-every prover has to fail before they count as justified); the
-development build (`-Og`, every check on) takes longer, mostly in the
-pieces that train on the CPU (`training`, and `gpu`'s references): there
-a window takes about three minutes, against 17 s at `-O2` without
-validity checks. Nine-tenths of that is `-gnatVa`'s validity checks:
-without the checks on operators' operands (`-gnatVO`) a window took 98
-s, without those on copies as well 44 s, while any one other kind alone
-changed little (one window each, 10 December). One after another, the
-development build's pieces' times added up to about 100 minutes, `prove`
-included; four at a time they took 36 (11 December), `prove` the
-longest and every other piece done before it: `training` 23 minutes,
-`gpu` 17 (its CPU references now start at once, in the background),
-`text` 7 (its cases now eight at a time). On this laptop the development build's `forward` dump
-has taken anywhere from about 16 s to 60 s, from the same compiled
-objects; the cause isn't known, so single timings mean little.
-
-```text
-> bin\llamada_dump info models\stories15M.bin
-checkpoint  models\stories15M.bin
-shape       dim 288, hidden 768, layers 6, heads 6 (kv 6), head size 48
-vocab       32000, context 256, classifier shared with token embedding
-parameters  15191712 (57 MiB as float32)
-loaded in   24 ms
 ```
 
 ## Milestones
@@ -312,8 +200,8 @@ loaded in   24 ms
 7. [x] Chat mode (`run.c`'s `chat()`), the model on the GPU: each
    token's forward pass there, `run.c`'s bits; reading the input, the
    tokenizer, sampling and printing stay on the host (top-p's order of
-   equal probabilities is C's `qsort`'s). Both the user's choice, as is
-   the GPU by default where there is one.
+   equal probabilities is C's `qsort`'s). Both the author's choice, as
+   is the GPU by default where there is one.
    - [x] `run.c`'s `forward()` on the GPU, a position at a time:
      `Llamada.Device_Engine`, the KV cache kept on the device; every
      position's logits bit-identical to `run.c`'s, tied and untied (both
@@ -701,7 +589,7 @@ loaded in   24 ms
   whole step on the GPU. And `llamada_train eval --device=cuda`, with
   one task and with three, must print the bytes the CPU's `eval` prints,
   on 4 windows of the `validation` piece's stories. Without an NVIDIA
-  GPU or driver the piece is skipped, saying why (the user's choice);
+  GPU or driver the piece is skipped, saying why (the author's choice);
   hiding every device (`CUDA_VISIBLE_DEVICES=-1`) shows it does. Its GPU
   runs are `-matmul exact`: the default, the tensor cores, gives other
   bits.
@@ -728,7 +616,7 @@ loaded in   24 ms
   chunk or the weights' gradient's start, or misreading the fragments'
   rows or the chunk's end, each takes elements over (mutations). Then
   whole passes on the GPU against `model.py` in float64, held to the CPU
-  path's own tolerances (the user's choice): the `gradients` dump in
+  path's own tolerances (the author's choice): the `gradients` dump in
   3xTF32 (`tf32x3_gradients`, every tensor within 1e-4 relative L2,
   logits within 1e-4, mean losses within 1e-5), and two iterations of
   `llamada_train train --device=cuda`, the default, within the
@@ -1051,6 +939,29 @@ loaded in   24 ms
 - **Speed.** GNAT is a GCC front end, and `scripts/build-ref.ps1` builds
   `run.c` with the GCC inside the same Alire toolchain. A tokens-per-second
   gap between the two comes from the code, not the compiler.
+
+The pieces run four at a time (`-Jobs`, 1 for one after another), each
+a `check.ps1 -Piece` of its own with a scratch folder of its own, the
+longest first; each piece's lines print as it ends, then each piece's
+time. `-Piece` also takes a list (`-Piece gpu,tf32`). The release build
+runs everything in about half an hour, nearly all of it `prove` (six and
+a half minutes before the backward kernels, whose unbounded float checks
+every prover has to fail before they count as justified); the
+development build (`-Og`, every check on) takes longer, mostly in the
+pieces that train on the CPU (`training`, and `gpu`'s references): there
+a window takes about three minutes, against 17 s at `-O2` without
+validity checks. Nine-tenths of that is `-gnatVa`'s validity checks:
+without the checks on operators' operands (`-gnatVO`) a window took 98
+s, without those on copies as well 44 s, while any one other kind alone
+changed little (one window each, 10 December). One after another, the
+development build's pieces' times added up to about 100 minutes, `prove`
+included; four at a time they took 36 (11 December), `prove` the
+longest and every other piece done before it: `training` 23 minutes,
+`gpu` 17 (its CPU references now start at once, in the background),
+`text` 7 (its cases now eight at a time). On this laptop the development
+build's `forward` dump has taken anywhere from about 16 s to 60 s, from
+the same compiled objects; the cause isn't known, so single timings mean
+little.
 
 ## Speed
 
@@ -1405,7 +1316,7 @@ another (22 December); all five gave `run.c`'s bytes.
 (`--name=value`), with its defaults (`batch_size` 128,
 `gradient_accumulation_steps` 4, `learning_rate` 5e-4, `warmup_iters`
 1000, `max_iters` 100,000, ...), and starts AdamW's moments at zero: the
-released checkpoint has none. The command above is the user's "gentle
+released checkpoint has none. The command above is the author's "gentle
 restart" for continuing stories15M (a tenth of `train.py`'s rate, a
 short warmup, cosine decay to 0), stopped after one iteration with
 `-iters`. That one iteration, 512 windows, took 799 seconds with 32
@@ -1442,7 +1353,7 @@ It goes on in the windows too: iteration K reads windows K·n + 1 to
 (K + 1)·n of the list, resumed or not, so a run stopped and resumed
 computes what one run does, bit for bit. `train.py` instead builds its
 data iterator again with the same seed, so a resumed run reads the
-windows from the first again; going on was the user's choice.
+windows from the first again; going on was the author's choice.
 
 Given the validation shard and its windows after the training windows,
 `train` evaluates as `train.py` does. At each iteration whose number is a
@@ -1468,18 +1379,19 @@ bin\llamada_train train models\stories15M.bin $d\data26.bin $d\train_windows100.
 
 Without them, `train` doesn't evaluate, says so, and refuses the four
 evaluation settings; `train.py` always evaluates, at iteration 0 at
-least. Evaluating only when given the data was the user's choice, as was
-keeping `-save`: `train.py` saves only when it evaluates, so never its
-last iterations (its last save comes before the last step).
+least. Evaluating only when given the data was the author's choice, as
+was keeping `-save`: `train.py` saves only when it evaluates, so never
+its last iterations (its last save comes before the last step).
 
 `tinystories.py` encodes with sentencepiece (`tokenizer.model`);
-llamada encodes with `run.c`'s `encode()` (`tokenizer.bin`), the user's
-choice over installing sentencepiece. `encode()` follows
+llamada encodes with `run.c`'s `encode()` (`tokenizer.bin`), the
+author's choice over installing sentencepiece. `encode()` follows
 sentencepiece's merges but isn't guaranteed to give the same ids, so
 llamada's shard can differ from `tinystories.py`'s in places, and its
-validation loss isn't exactly `train.py`'s data's. Nor was 1.072 computed
-as llamada computes: `train.py` evaluated under bfloat16 autocast on a
-GPU. The two agree well within the standard error all the same.
+validation loss isn't exactly `train.py`'s data's. Nor was 1.072
+computed as llamada computes: `train.py` evaluated under bfloat16
+autocast on a GPU. The two agree well within the standard error all the
+same.
 
 ## The long run
 
@@ -1495,7 +1407,7 @@ nothing, once the run is done.
 .\scripts\long-run.ps1 -Report   # judges it
 ```
 
-The settings are `train.py`'s, with its defaults where the user didn't
+The settings are `train.py`'s, with its defaults where the author didn't
 choose otherwise: `batch_size` 128 and `gradient_accumulation_steps` 4,
 so 512 windows of 256 tokens an iteration; AdamW with `train.py`'s
 `weight_decay`, betas and `grad_clip`, its moments starting at zero (the
@@ -1542,7 +1454,7 @@ estimate, always on the same first 12,800 windows of `data26`
 other way, down by 0.0016: those windows are iterations 0 to 24's,
 trained on early in the run.
 
-`-Report` is the check, its bound fixed before the run (the user's
+`-Report` is the check, its bound fixed before the run (the author's
 choice): it evaluates stories15M and the run's `model.bin` on the 12,800
 validation windows with exact matmuls, so with the CPU's bits
 (stories15M's losses must be the bytes of the CPU's `val_losses.txt`,
@@ -1606,6 +1518,15 @@ alr build --release                         # Ada, -O3, contracts off
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\run_c.exe models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
 bin\llamada_dump info models\stories15M.bin # checkpoint summary
+```
+
+```text
+> bin\llamada_dump info models\stories15M.bin
+checkpoint  models\stories15M.bin
+shape       dim 288, hidden 768, layers 6, heads 6 (kv 6), head size 48
+vocab       32000, context 256, classifier shared with token embedding
+parameters  15191712 (57 MiB as float32)
+loaded in   24 ms
 ```
 
 ```powershell
@@ -2022,7 +1943,7 @@ as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
   `Long_Float` and rounds once, and the gradients came within 2.7e-6 of
   exact, ten times closer than PyTorch's float32. My 1e-4 had assumed
   errors growing like a square root, and no cancellation; the tolerance
-  stayed (the user's choice), and the kernel changed.
+  stayed (the author's choice), and the kernel changed.
 - **A clamp that never binds can replace a counting invariant.** Proving
   that the float64 sum can't overflow by bounding it by count times the
   largest product left cvc5 working for five minutes on the invariant's
@@ -2054,7 +1975,7 @@ as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
   for stories15M, but within only 9.2e-12 for its untied copy, whose
   classifier adds 9.2 million more squares: past the 1e-12 fixed for it.
   Summing each row, then the rows, then the tensors brought both within
-  1.3e-14 (the user's choice over a looser bound), and no clipped
+  1.3e-14 (the author's choice over a looser bound), and no clipped
   gradient changed beyond its float32 rounding either way.
 - **Logits too far apart to subtract.** With a logit at the largest
   float and the target at the most negative, `Cross_Entropy`'s logit minus
