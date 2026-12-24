@@ -2131,5 +2131,5 @@ checkpoint is from
 
 MIT (see `LICENSE`). llamada is a port of llama2.c's `run.c`, and the
 lines `tools/` lifts from llama2.c (in `ref_dump.c`, `torch_ref.py` and
-`tinystories_ref.py`) are llama2.c's: `LICENSE` carries its MIT notice
-too.
+`tinystories_ref.py`) are llama2.c's, under its own MIT notice (see
+`LICENSE-llama2.c`).

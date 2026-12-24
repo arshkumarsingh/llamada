@@ -1,6 +1,7 @@
 """torch_ref.py - llama2.c's own PyTorch model (ref/llama2.c/model.py) as the
 oracle for the training pieces, which run.c does not compute. Its lifted
-get_lr is llama2.c's (train.py), under its MIT license (see LICENSE).
+get_lr is llama2.c's (train.py), under its MIT license (see
+LICENSE-llama2.c).
 
     python tools/torch_ref.py loss <checkpoint.bin> <sequences.txt>
 
