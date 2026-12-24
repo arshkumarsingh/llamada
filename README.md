@@ -2126,3 +2126,10 @@ as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
 contributors, MIT licensed (see `ref/llama2.c/LICENSE`). The stories15M
 checkpoint is from
 [karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas).
+
+## License
+
+MIT (see `LICENSE`). llamada is a port of llama2.c's `run.c`, and the
+lines `tools/` lifts from llama2.c (in `ref_dump.c`, `torch_ref.py` and
+`tinystories_ref.py`) are llama2.c's: `LICENSE` carries its MIT notice
+too.

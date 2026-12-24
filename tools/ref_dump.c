@@ -5,7 +5,8 @@
  * piece can be checked against run.c itself (scripts/check.ps1). run.c is
  * included unmodified; its main() is renamed so this file can supply its
  * own, and the dumps call run.c's own functions with the same arguments
- * forward() passes.
+ * forward() passes. The lines it lifts from run.c are llama2.c's, under
+ * its MIT license (see LICENSE).
  */
 #define __USE_MINGW_ANSI_STDIO 1 /* C99 printf on MinGW */
 #define main llama2c_main

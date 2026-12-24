@@ -1,5 +1,6 @@
 """tinystories_ref.py - the data side of llama2.c's training, lifted from
-ref/llama2.c/tinystories.py, for llamada to read.
+ref/llama2.c/tinystories.py, for llamada to read. The lifted lines are
+llama2.c's, under its MIT license (see LICENSE).
 
     python -I tools/tinystories_ref.py stories <shard.json> <stories> [which]
 
