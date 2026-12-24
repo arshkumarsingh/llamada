@@ -11,6 +11,7 @@ with Interfaces.C_Streams;
 with System;
 
 with Llamada;
+with Llamada.Chat;
 with Llamada.CUDA;
 with Llamada.Device_Engine;
 with Llamada.Engine;
@@ -29,7 +30,8 @@ with Llamada.Training;
 --            [-i prompt] [-z tokenizer] [-m mode] [-y system prompt]
 --            [--device=cpu|cuda]
 --
---  Chat mode is not ported yet and is refused.
+--  Both modes: generate, and chat (Llamada.Chat), whose turns come from
+--  standard input.
 --
 --  The model runs on the GPU where there is one (Llamada.CUDA finds
 --  nvcuda.dll and a device): Device_Engine, which gives Engine.Forward's
@@ -69,7 +71,8 @@ procedure Llamada_Main is
      with Import, Convention => C, External_Name => "_time64";
 
    Usage_Error : exception;
-   Not_Yet     : exception;
+   --  Where run.c's behaviour would be undefined: refused, with a message.
+   Undefined   : exception;
 
    procedure Usage is
    begin
@@ -96,8 +99,6 @@ procedure Llamada_Main is
       Put_Line (Standard_Error,
                 "  --device=<cpu|cuda> where the model runs, default: cuda"
                 & " if there is a GPU");
-      Put_Line (Standard_Error,
-                "For now: generate mode only.");
       raise Usage_Error;
    end Usage;
 
@@ -129,6 +130,11 @@ procedure Llamada_Main is
    Steps           : Integer := 256;
    Prompt          : Unbounded_String;
    Mode            : Unbounded_String := To_Unbounded_String ("generate");
+   System_Prompt   : Unbounded_String;
+   --  Whether -i and -y were given: run.c's NULL, where chat reads the
+   --  prompt from standard input instead.
+   Prompt_Given    : Boolean := False;
+   System_Given    : Boolean := False;
 
    --  llamada's own: where the model runs.
    type Device_Choice is (Default, CPU, CUDA);
@@ -191,7 +197,9 @@ begin
                   when 't' =>
                      Temperature := Llamada.Math.Atof (C.To_C (Value));
                   when 'n' => Steps := Integer (Atoi (C.To_C (Value)));
-                  when 'i' => Prompt := To_Unbounded_String (Value);
+                  when 'i' =>
+                     Prompt := To_Unbounded_String (Value);
+                     Prompt_Given := True;
                   when 'z' => Tokenizer_Path := To_Unbounded_String (Value);
                   when 'm' => Mode := To_Unbounded_String (Value);
                   when 'p' =>
@@ -200,8 +208,10 @@ begin
                   when 's' =>
                      Seed := Llamada.Sampling.Random_State'Mod
                                (Atoi (C.To_C (Value)));
-                  --  The system prompt only matters in chat mode.
-                  when 'y' => null;
+                  --  The system prompt: only chat mode reads it.
+                  when 'y' =>
+                     System_Prompt := To_Unbounded_String (Value);
+                     System_Given := True;
                   when others => Usage;
                end case;
             end;
@@ -225,15 +235,6 @@ begin
       Steps := 0;
    end if;
 
-   --  What this milestone cannot do yet.
-   if Mode /= "generate" then
-      if Mode = "chat" then
-         raise Not_Yet with "chat mode is not ported yet";
-      end if;
-      Put_Line (Standard_Error, "unknown mode: " & To_String (Mode));
-      Usage;
-   end if;
-
    --  The header first: its Config gives every dimension of the model a
    --  type of its own (Llamada.Shapes), and the engine runs on those.
    declare
@@ -245,6 +246,9 @@ begin
       package Train is new Llamada.Training (Engine);
       package Device_Engine is new Llamada.Device_Engine (Engine, Train);
       package Gen is new Llamada.Generation (Engine);
+      package Chat is new Llamada.Chat (Engine);
+
+      type Text_Access is access constant String;
 
       W       : Engine.Weights;
       St      : Engine.Run_State;        --  on the CPU
@@ -297,6 +301,29 @@ begin
       Llamada.Sampling.Build
         (Sampler, Cfg.Vocab_Size, Temperature, Top_P, Seed);
 
+      --  The mode, where run.c looks at it: after the model, the tokenizer
+      --  and the sampler.
+      if Mode /= "generate" and then Mode /= "chat" then
+         Put_Line (Standard_Error, "unknown mode: " & To_String (Mode));
+         Usage;
+      end if;
+      --  chat () copies -i and -y into buffers of Chat.Prompt_Size bytes
+      --  (strcpy): longer ones would overflow them.
+      if Mode = "chat" then
+         if Prompt_Given and then Length (Prompt) >= Chat.Prompt_Size then
+            raise Undefined with
+              "-i is" & Natural'Image (Length (Prompt)) & " bytes: run.c's"
+              & " chat copies it into" & Natural'Image (Chat.Prompt_Size);
+         end if;
+         if System_Given and then Length (System_Prompt) >= Chat.Prompt_Size
+         then
+            raise Undefined with
+              "-y is" & Natural'Image (Length (System_Prompt))
+              & " bytes: run.c's chat copies it into"
+              & Natural'Image (Chat.Prompt_Size);
+         end if;
+      end if;
+
       --  Where the model runs: the GPU, unless --device=cpu or there is
       --  none (then the CPU, unless --device=cuda).  The weights are
       --  copied there once; its matmuls exact, run.c's bits.
@@ -322,6 +349,25 @@ begin
          Engine.Allocate (St);
          Logits := St.Logits;
       end if;
+      if Mode = "chat" then
+         declare
+            User : constant Text_Access :=
+              (if Prompt_Given then new String'(To_String (Prompt))
+               else null);
+            Sys  : constant Text_Access :=
+              (if System_Given then new String'(To_String (System_Prompt))
+               else null);
+         begin
+            Chat.Chat
+              (Forward'Access, Logits, Tok, Sampler, User, Sys, Steps,
+               Write'Access);
+         exception
+            when E : Chat.No_Input =>
+               raise Undefined with Ada.Exceptions.Exception_Message (E);
+         end;
+         return;  --  run.c's chat () reports no speed
+      end if;
+
       declare
          Text   : constant String := To_String (Prompt);
          Tokens : Llamada.Token_Array (1 .. Text'Length + 3);
@@ -368,7 +414,7 @@ exception
          "llamada: temperature too small: the largest logit divided by it"
          & " overflows a float");
       Set_Exit_Status (Failure);
-   when E : Not_Yet
+   when E : Undefined
           | Llamada.Model.Format_Error
           | Llamada.Tokenizer.Format_Error
           | Ada.IO_Exceptions.Name_Error

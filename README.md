@@ -116,7 +116,7 @@ window by window, the trained model's loss is 0.0031 above stories15M's
 `run.c` and `llamada` print the same bytes from the trained weights (see
 "The long run").
 
-Milestone 7, `run.c`'s chat mode with the model on the GPU, has begun.
+Milestone 7, `run.c`'s chat mode with the model on the GPU, is done.
 Its first piece runs `run.c`'s `forward()` on the GPU a position at a
 time, as generation does: `Llamada.Device_Engine` copies the weights to
 the device once and keeps the KV cache there, computes each position's
@@ -130,7 +130,19 @@ user's choice), and prints the same bytes as `run.c`: every command line
 of the `text` check runs on the GPU and again with `--device=cpu`, its
 own flag, which keeps the model on the CPU. On the GPU it says so on
 stderr, which lets the check see which device the default picked; with
-no GPU it runs on the CPU, and `--device=cuda` refuses.
+no GPU it runs on the CPU, and `--device=cuda` refuses. And `llamada -m
+chat` runs `run.c`'s `chat()`, ported statement for statement: the
+system and user prompts from `-y` and `-i` or from standard input,
+through C's own `fgets` (511 bytes a read, CRLF and Ctrl-Z as the C
+runtime reads them), rendered into Llama 2's `[INST]` schema, a sample
+at every step, the prompt's included, and a turn ended by EOS. On 17
+conversations piped into both programs, it prints `run.c`'s bytes, on
+the GPU and on the CPU (the `text` check), the second user turn
+included: stories15M never picks EOS on its own, so a seed found by
+running `run.c` at temperature 1e30, where every token is equally
+likely, draws it. Where `run.c`'s behaviour is undefined (the input
+ending before the first prompt it reads, `-i` or `-y` past its 512-byte
+buffers), `llamada` stops with a message.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -144,7 +156,7 @@ achieved tok/s: ...
 OK   weights  42 lines match run.c bit for bit
 OK   math     3469 lines match run.c bit for bit
 OK   kernels  31842 lines match run.c bit for bit
-OK   shapes   the engine compiles; all 36 wrong statements are type errors on their own line
+OK   shapes   the engine compiles; all 37 wrong statements are type errors on their own line
 OK   prove    2048 checks: 1815 proved, 233 float overflow checks justified
 OK   forward  16256 lines match run.c bit for bit
 OK   sequence 32443 lines match run.c bit for bit
@@ -160,7 +172,7 @@ OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
 OK   encode   32094 lines match run.c bit for bit
-OK   text     106 runs give run.c's bytes and exit code: 49 command lines, each on the GPU (the default) and with --device=cpu, 3 also with --device=cuda; --device=cpu last and between pairs; an unknown device a usage error in both; with no GPU visible, the default on the CPU and --device=cuda refused
+OK   text     146 runs give run.c's bytes and exit code: 67 command lines, each on the GPU (the default) and with --device=cpu, 3 also with --device=cuda; --device=cpu last and between pairs; an unknown device a usage error in both; with no GPU visible, the default on the CPU and --device=cuda refused; 17 of the lines chat with standard input, and 4 refusals where run.c is undefined
 OK   gpu      81991 lines match run.c bit for bit (matmuls; the training step's forward pass, all on the GPU; forward () a position at a time, tied and untied); 18345 lines of the other kernels match the CPU's; exp matches expf on all 4278190082 floats; eval on the GPU gives the CPU's bytes, with 1 and 3 tasks; with the whole step on the GPU, 52 gradient and training outputs are the CPU's bytes (2 models; 1 and 3 tasks)
 OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 of it); on the tensor cores, 168 gradient tensors within the CPU's tolerances of float64 autograd (worst at 0.02), logits within 1.7e-5, mean losses within 2.5e-7; 611 training values within their bounds (worst at 0.80), one task the same bits as three, evaluated and saved where train.py does, saved and resumed the same bits as one run
 ```
@@ -297,7 +309,7 @@ loaded in   24 ms
      by window with exact matmuls, within the +0.005 fixed before it; the
      trained weights give `run.c`'s bytes in `llamada`
      (`scripts/long-run.ps1`)
-7. [ ] Chat mode (`run.c`'s `chat()`), the model on the GPU: each
+7. [x] Chat mode (`run.c`'s `chat()`), the model on the GPU: each
    token's forward pass there, `run.c`'s bits; reading the input, the
    tokenizer, sampling and printing stay on the host (top-p's order of
    equal probabilities is C's `qsort`'s). Both the user's choice, as is
@@ -308,8 +320,8 @@ loaded in   24 ms
      builds)
    - [x] `llamada` on the GPU by default, `--device=cpu` for the CPU,
      the `text` piece's command lines on both (both builds)
-   - [ ] Chat mode: `run.c`'s `chat()`, its turns read from standard
-     input, byte for byte against `run.c`, on both devices
+   - [x] Chat mode: `run.c`'s `chat()`, its turns read from standard
+     input, byte for byte against `run.c`, on both devices (both builds)
 
 ## How it is checked
 
@@ -817,7 +829,34 @@ loaded in   24 ms
   GPU, the flag taking the argument after it, the generation loop
   running each token a position late, and the flag looked for only
   after the test that a flag has a value (only the flag-last line shows
-  that one).
+  that one). Chat mode's 17 lines each come with what both programs read
+  on standard input, from a file: the system and user prompts from the
+  input, an empty system prompt, `-y` and `-i`, `-i` alone, `-y ""`;
+  CRLF, a last line without a newline, Ctrl-Z; a 600-byte line, which
+  `fgets` cuts at 511; `-i` of 511 bytes, the most `run.c`'s buffer
+  holds; the steps ending inside the prompt; UTF-8; seeded sampling; and
+  EOS, which stories15M never picks: at `-t 1e30` every token is equally
+  likely, and seed 60 (found by running `run.c` on 640 seeds) samples
+  it, at `-p 1` and at the default 0.9, so the turn ends with a newline,
+  one more piece, a second "User: " and a second turn; with one line too
+  few that read meets the end of the input, and `run.c` goes on with the
+  last user prompt; and with `-y` and `-i`, the same prompt and draws,
+  the second turn's prompt from the input. Four more are refusals, where
+  `run.c`'s behaviour is undefined: the input ending before the system
+  prompt or the user's, and `-i` or `-y` of 512 bytes; `llamada` must
+  print what `run.c` printed before it, then stop, exit 1, saying why.
+  Each of these inputs was first shown to matter to `run.c`: CRLF prints
+  what LF does, but a CR left in a prompt prints something else; Ctrl-Z
+  prints what the line cut there does; and the 600-byte line prints what
+  `-y` and `-i` of its first 511 bytes and the rest do, but not of its
+  first
+  510. Ten mutations each fail it: the newline kept, `fgets` reading
+  510 bytes (only the 600-byte line shows that one), no sample inside
+  the prompt (`generate()`'s way), the system template never used, the
+  turn ending before the piece after EOS, the end of the input emptying
+  the last prompt, `-y ""` read as no `-y`, a 512-byte `-i` let
+  through, `strcpy` dropping a byte, and `-i` read at every turn (only
+  the line with `-y` and `-i` shows that one).
 - **Every check was made to fail on purpose** before it was trusted: a
   transposed matrix for `weights`, `sqrt` nudged by one ULP for
   `math`, and for `kernels` a regrouped multiply, a double accumulator,
@@ -1572,6 +1611,7 @@ bin\llamada_dump info models\stories15M.bin # checkpoint summary
 ```powershell
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0 -n 60 -i "One day, Tom and his dog"
 bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0.8 -p 0.9 -s 42
+bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -m chat -t 0 -n 120 -y "You are a kind storyteller."
 ```
 
 `llamada` takes `run.c`'s flags with `run.c`'s defaults: temperature
@@ -1579,8 +1619,10 @@ bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0.8 -p 0.9 -s
 repeat a run. Its model runs on the GPU where there is one (`llamada: on
 the GPU (...)` on stderr says so), with the same output as on the CPU;
 `--device=cpu`, anywhere a flag may stand, keeps it on the CPU, and
-`--device=cuda` insists on the GPU. It refuses `-m chat`, and reads and
-ignores `-y` (the system prompt, only used in chat). Arguments are read
+`--device=cuda` insists on the GPU. `-m chat` is `run.c`'s chat:
+without `-y` and `-i` it asks for both on standard input ("Enter system
+prompt (optional): ", then "User: " for each turn), and an empty system
+prompt uses the plain `[INST]` template. Arguments are read
 as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
 `run.c` on Windows differs). Numbers go through C's own `atof` and
 `atoi`, so odd inputs parse as in `run.c` (`-t abc` is 0, `-n 12abc` is
@@ -1611,7 +1653,8 @@ as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
 | `src/llamada-parallel_for.ad[sb]` | Items 1 .. N worked on by Ada tasks, any exception raised again in the caller |
 | `src/llamada-sampling.ad[sb]` | Choosing the next token: `run.c`'s random numbers (a `mod 2**64` type), and, generic over the logits' type, `Argmax`, `Sample_Mult`, `Sample_Top_P` (with C's `qsort`), `Sample` |
 | `src/llamada-sampling-untyped.ads` | The sampling functions over the untyped `Vector`, for the dumps |
-| `src/llamada-generation.ad[sb]` | The generation loop, on token ids, generic over an engine |
+| `src/llamada-generation.ad[sb]` | The generation loop, on token ids, generic over an engine, with the caller's forward pass |
+| `src/llamada-chat.ad[sb]` | `run.c`'s chat loop, generic over an engine, with the caller's forward pass: prompts from `-y`, `-i` or standard input (C's `fgets`), the `[INST]` templates, a sample every step |
 | `src/llamada-tokenizer.ad[sb]` | `tokenizer.bin`, `Encode` (BPE), `Decode`, `safe_printf`'s filter |
 | `src/llamada-tokenizer-hand_built.ad[sb]` | Tokenizers from a hand-written vocabulary, for checks |
 | `src/llamada_main.adb` | `run.c`'s command line (`bin/llamada`) |

@@ -13,6 +13,8 @@
 # run_c.exe would get them in the ANSI code page. llamada runs each line
 # twice, on its default device (the GPU, where there is one) and with
 # --device=cpu, its own flag, which run.c doesn't get (see Test-Text).
+# Chat mode's lines also give both programs the same standard input, from
+# a file.
 #
 # The "shapes" piece checks the compiler instead of run.c: the typed
 # engine must reject wrong-shaped statements. It compiles copies of the
@@ -219,7 +221,61 @@ $textCases = @(
     '-t -1e999 -n 20',
     '-t 1 -p 1e999 -s 7 -n 30',
     '-t 1 -p -1e40 -s 7 -n 30',
-    '-t 8e-38 -s 1 -n 30'
+    '-t 8e-38 -s 1 -n 30',
+    '-m foo -t 0'
+)
+
+# Chat mode's lines, each with what both programs read from standard input
+# (written to a file of its own, byte for byte). The system prompt and the
+# user's from the input; an empty system prompt (the user template); -y
+# and -i (nothing read at position 0), -i alone, -y "" (given and empty:
+# no system prompt read, the user template); CRLF line ends, a last line
+# without one, and Ctrl-Z (the end, in text mode), as C's fgets reads
+# them; a 600-byte line, which fgets cuts at 511 (the rest is the user
+# prompt); -i of 511 bytes, the most run.c's buffer holds (both of words,
+# with the steps past the prompt, so that a cut elsewhere shows: at 510,
+# run.c prints other words); the steps
+# ending inside the prompt; UTF-8 through the input; seeded sampling,
+# which in chat draws at every step. And EOS, which stories15M never
+# picks on its own: at -t 1e30 every token is equally likely, and seed 60
+# (found by running run.c on seeds 1 to 640) samples it, so the first turn
+# ends with a newline, one more piece, a second "User: " and a second
+# turn; given one line too few, that read meets the end of the input and
+# run.c goes on with the last user prompt (a long one, so that its length
+# shows). That is sample_mult's (-p 1); seed 60 also reaches a second turn
+# at the default -p 0.9, where qsort orders the equal probabilities. Last,
+# the first of these with -y and -i: the same tokens, the same draws, but
+# -i only at position 0, the second turn's prompt from the input.
+$e2 = [char]0xE9
+$story = 'Once upon a time there was a cat. ' * 18   # 612 bytes of words
+$chatCases = @(
+    @('-m chat -t 0 -n 120', "You are a kind storyteller.`nTell me about a cat.`n"),
+    @('-m chat -t 0 -n 60', "`nOnce upon a time`n"),
+    @('-m chat -t 0 -n 60 -y "Be brief." -i "Hi"', ''),
+    @('-m chat -t 0 -n 60 -i "Hi"', "Speak like a pirate.`n"),
+    @('-m chat -t 0 -n 60 -y ""', "Tell me a story.`n"),
+    @('-m chat -t 0 -n 60', "Be kind.`r`nTell me about a dog.`r`n"),
+    @('-m chat -t 0 -n 60', "Be kind.`nTell me about a dog."),
+    @('-m chat -t 0 -n 60', "Be kind.`nTell me ab$([char]0x1A)out a dog.`nMore.`n"),
+    @('-m chat -t 0', ($story.Substring(0, 600) + "`nignored`n")),
+    @("-m chat -t 0 -i ""$($story.Substring(0, 511))""", "Be kind.`n"),
+    @('-m chat -t 0 -n 5', "Be kind.`nTell me a long story about a dog.`n"),
+    @('-m chat -t 0 -n 60', "Caf$e2 au lait.`nTell me about a caf$e2.`n"),
+    @('-m chat -t 1 -s 42 -n 100', "Be kind.`nTell me about a dog.`n"),
+    @('-m chat -t 1e30 -p 1 -s 60', "Be brief.`nHi there.`nAnd then?`n"),
+    @('-m chat -t 1e30 -p 1 -s 60', "Be brief.`nOnce upon a time there was a dog named Max.`n"),
+    @('-m chat -t 1e30 -s 60', "Be brief.`nHi there.`nAnd then?`n"),
+    @('-m chat -t 1e30 -p 1 -s 60 -y "Be brief." -i "Hi there."', "And then?`n")
+)
+# Where run.c's behaviour is undefined, llamada stops, exit 1, saying why on
+# stderr, after printing what run.c printed before it: the input ending
+# before the system prompt, or before the user's (run.c would go on with
+# a buffer it never set), and -i or -y of 512 bytes (strcpy past the end).
+$chatRefusals = @(
+    @('-m chat -t 0 -n 20', '', 'Enter system prompt (optional): ', 'standard input ended before the system prompt'),
+    @('-m chat -t 0 -n 20', "Be kind.`n", 'Enter system prompt (optional): User: ', 'standard input ended before the user prompt'),
+    @("-m chat -t 0 -n 20 -i ""$($story.Substring(0, 512))""", "Be kind.`n", '', '-i is 512 bytes'),
+    @("-m chat -t 0 -n 20 -y ""$($story.Substring(0, 512))""", '', '', '-y is 512 bytes')
 )
 
 # Command lines for run_c_utf8.exe: one ASCII line, to show the manifest
@@ -280,6 +336,22 @@ function Test-Text {
             if ($hasFlag) { $runs += @{ Ref = $pair[0]; Case = $case; Dev = 'cpu' } }
         }
     }
+    # Chat's lines with their input, each from a file of its own; none for
+    # a build from before chat (a speed.ps1 baseline).
+    $hasChat = [bool](Select-String -Path $Llamada -SimpleMatch 'Enter system prompt' -Quiet)
+    $k = 0
+    foreach ($c in $(if ($hasChat) { $chatCases + $chatRefusals } else { @() })) {
+        $k++
+        $in = "out\text\chat_in_$k.txt"
+        [IO.File]::WriteAllBytes((Join-Path $PWD $in), [Text.Encoding]::UTF8.GetBytes($c[1]))
+        if ($c.Count -eq 2) {
+            $runs += @{ Ref = 'bin\run_c.exe'; Case = $c[0]; Dev = ''; In = $in; K = $k }
+            if ($hasFlag) { $runs += @{ Ref = 'bin\run_c.exe'; Case = $c[0]; Dev = 'cpu'; In = $in; K = $k } }
+        } else {
+            $runs += @{ Ref = 'bin\run_c.exe'; Case = $c[0]; Dev = ''; In = $in; K = $k; Refuse = $true
+                        Out = $c[2]; Err = 'llamada: ' + [regex]::Escape($c[3]) }
+        }
+    }
     if ($gpu) {
         foreach ($case in $cudaCases) { $runs += @{ Ref = 'bin\run_c.exe'; Case = $case; Dev = 'cuda' } }
     }
@@ -288,7 +360,8 @@ function Test-Text {
         $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 0 -n 40'; Ada = '-t 0 -n 40 --device=cpu'; Dev = 'cpu' }
         $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 1 -s 42 -n 60'; Ada = '-t 1 --device=cpu -s 42 -n 60'; Dev = 'cpu' }
         $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 1 -s 42 -n 60 -i "Once upon a time"'; Dev = ''; Hide = $true }
-        $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 0 -n 20'; Dev = 'cuda'; Hide = $true; Refuse = $true }
+        $runs += @{ Ref = 'bin\run_c.exe'; Case = '-t 0 -n 20'; Dev = 'cuda'; Hide = $true; Refuse = $true
+                    Out = ''; Err = '^llamada: no GPU: ' }
     }
     # Eight runs at once, each into files of its own; each program gets
     # the same cmd /c line it got when they ran one at a time, so the same
@@ -302,24 +375,29 @@ function Test-Text {
         $cFlag = if ($r.Both) { $flag } else { '' }
         $adaTail = if ($r.Ada) { " -z $($using:Tokenizer) $($r.Ada)" } else { $tail }
         $hide = if ($r.Hide) { 'set CUDA_VISIBLE_DEVICES=-1&& ' } else { '' }
+        $in = if ($r.In) { " < $($r.In)" } else { '' }
         $cExit = 0
         if (-not $r.Refuse) {
-            cmd /c "$($r.Ref) $($using:Checkpoint)$cFlag$tail > out\text\c_$_.out 2>nul"
+            cmd /c "$($r.Ref) $($using:Checkpoint)$cFlag$tail$in > out\text\c_$_.out 2>nul"
             $cExit = $LASTEXITCODE
         }
-        cmd /c "$hide$($using:Llamada) $($using:Checkpoint)$flag$adaTail > out\text\ada_$_.out 2> out\text\ada_$_.err"
+        cmd /c "$hide$($using:Llamada) $($using:Checkpoint)$flag$adaTail$in > out\text\ada_$_.out 2> out\text\ada_$_.err"
         [pscustomobject]@{ I = $_; C = $cExit; A = $LASTEXITCODE }
     } | Sort-Object I)
     foreach ($e in $exits) {
         $r = $runs[$e.I]
         $what = if ($r.Ada) { "$($r.Ada) (llamada; run.c without the flag)" } else {
-            "$($r.Case)$(if ($r.Dev) { " --device=$($r.Dev)" })$(if ($r.Hide) { ' (no GPU visible)' })"
+            "$($r.Case)$(if ($r.Dev) { " --device=$($r.Dev)" })$(if ($r.Hide) { ' (no GPU visible)' })" +
+            "$(if ($r.In) { " < chat input $($r.K)" })"
         }
+        if ($what.Length -gt 160) { $what = $what.Substring(0, 157) + '...' }
         $a = [IO.File]::ReadAllBytes((Join-Path $PWD "out\text\ada_$($e.I).out"))
         if ($r.Refuse) {
-            $err = (Get-Content "out\text\ada_$($e.I).err") -join ' '
-            if ($e.A -ne 1 -or $a.Length -or $err -notmatch '^llamada: no GPU: ') {
-                Write-Host ("  {0}: exit {1}, {2} bytes on stdout, stderr '{3}'" -f $what, $e.A, $a.Length, $err)
+            $err = @(Get-Content "out\text\ada_$($e.I).err")
+            $out = [Text.Encoding]::ASCII.GetBytes($r.Out)
+            if ($e.A -ne 1 -or -not [Linq.Enumerable]::SequenceEqual([byte[]]$out, [byte[]]$a) -or
+                -not ($err -match $r.Err)) {
+                Write-Host ("  {0}: exit {1}, {2} bytes on stdout, stderr '{3}'" -f $what, $e.A, $a.Length, ($err -join ' '))
                 $bad++
             }
             continue
@@ -345,25 +423,30 @@ function Test-Text {
         }
     }
     if ($exits.Count -ne $runs.Count) { Write-Host "  $($exits.Count) of $($runs.Count) cases ran"; $bad++ }
-    $lines = $textCases.Count + $utf8Cases.Count
+    $lines = $textCases.Count + $utf8Cases.Count + $(if ($hasChat) { $chatCases.Count } else { 0 })
+    $chatNote = if ($hasChat) {
+        "; $($chatCases.Count) of the lines chat with standard input, and $($chatRefusals.Count) refusals where" +
+        " run.c is undefined"
+    } else { '; no chat lines (a build without chat)' }
     $note = if (-not $hasFlag) {
         "$lines command lines, and a flag of more than two characters a usage error in both (a build without --device)"
     } elseif ($gpu) {
         "$lines command lines, each on the GPU (the default) and with --device=cpu, $($cudaCases.Count) also with" +
         " --device=cuda; --device=cpu last and between pairs; an unknown device a usage error in both; with no" +
-        " GPU visible, the default on the CPU and --device=cuda refused"
+        " GPU visible, the default on the CPU and --device=cuda refused$chatNote"
     } else {
         "$lines command lines, each by default and with --device=cpu, on the CPU: no GPU ($probe); --device=cpu" +
-        " last and between pairs; an unknown device a usage error in both; --device=cuda refused"
+        " last and between pairs; an unknown device a usage error in both; --device=cuda refused$chatNote"
     }
     return @($bad, $runs.Count, $note)
 }
 
 # Wrong statements for the "shapes" piece, each swapped into a copy of the
 # engine's real source: Forward in src/llamada-engine.adb, its caller in
-# src/llamada-generation.adb, the sequence Forward and Backward in
-# src/llamada-training.adb, and Forward on the GPU a position at a time in
-# src/llamada-device_engine.adb. All are generic bodies, compiled with no
+# src/llamada-generation.adb and the chat loop's in src/llamada-chat.adb,
+# the sequence Forward and Backward in src/llamada-training.adb, and Forward
+# on the GPU a position at a time in src/llamada-device_engine.adb. All are
+# generic bodies, compiled with no
 # dimension known, so only the index types can reject these.
 $shapeCases = @(
     @('engine', 'Wq into the FFN buffer', 'Matmul (Q, Xb, LW.Wq.all);', 'Matmul (Hb, Xb, LW.Wq.all);'),
@@ -379,6 +462,7 @@ $shapeCases = @(
     @('engine', 'embedding row by position', 'X (J) := W.Token_Embedding (Token, J);', 'X (J) := W.Token_Embedding (Pos, J);'),
     @('engine', 'cache row by token', 'Values (Pos, J) := V (J);', 'Values (Token, J) := V (J);'),
     @('generation', 'Forward with token and position swapped', 'Forward (E.S.Vocab_Index (Token), E.S.Position (Pos));', 'Forward (E.S.Position (Pos), E.S.Vocab_Index (Token));'),
+    @('chat', 'chat, Forward with token and position swapped', 'Forward (E.S.Vocab_Index (Token), E.S.Position (Pos));', 'Forward (E.S.Position (Pos), E.S.Vocab_Index (Token));'),
     @('training', 'stored gate from W2', "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W1.all);", "Matmul_Rows (LA.Hb (R'Range), LA.Xb_FFN (R'Range), LW.W2.all);"),
     @('training', 'keys from Wq, rows of every position', "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wk.all);", "Matmul_Rows (K_Rows (R'Range), LA.Xb_Att (R'Range), LW.Wq.all);"),
     @('training', 'FFN norm over hidden rows', 'RMS_Norm (LA.Xb_FFN (T), LA.X_Mid (T), LW.RMS_FFN.all);', 'RMS_Norm (LA.Xb_FFN (T), LA.Hb2 (T), LW.RMS_FFN.all);'),
@@ -404,7 +488,8 @@ $shapeCases = @(
     @('device', 'a position at a time, the logits from Wq', 'Matmul (St.Device_Logits, St.Xb, D.Classifier, Space);', 'Matmul (St.Device_Logits, St.Xb, D.Layers (Layer_Index''First).Wq, Space);')
 )
 $shapeTargets = @{ engine = 'llamada-engine.adb'; generation = 'llamada-generation.adb'
-                   training = 'llamada-training.adb'; device = 'llamada-device_engine.adb' }
+                   training = 'llamada-training.adb'; device = 'llamada-device_engine.adb'
+                   chat = 'llamada-chat.adb' }
 
 # Compile out\shapes\<File> (semantic check only) with the project's own
 # switches; return the exit code and the compiler's lines.

@@ -53,7 +53,19 @@ it, then stop for the user's review before starting the next.
   On the GPU a line on stderr says so, stdout staying `run.c`'s: the
   `text` piece runs every line on the default device and with
   `--device=cpu`, and checks each run's device by that line, as the
-  bytes can't tell. `speed.ps1` times `--device=cpu`: CPU speeds.
+  bytes can't tell. `speed.ps1` times `--device=cpu`: CPU speeds. Chat
+  mode (`Llamada.Chat`) is `run.c`'s `chat()` statement for statement
+  (it samples at every step, the prompt's included): its input through
+  C's own `fgets` on C's `stdin`, never `Text_IO`, so lines, CRLF and
+  Ctrl-Z read as `run.c`'s do. Where `run.c`'s behaviour is undefined
+  (the input ending before the first prompt it reads, `-i` or `-y` of
+  512 bytes or more) `llamada` prints what `run.c` printed before that,
+  then stops with a message. The `text` piece's chat lines carry their
+  standard input; a line meant to test what is read must run past its
+  prompt, and `run.c` must print something else for the input it rules
+  out (a 600-byte line cut at 510 instead of 511). stories15M never
+  samples EOS: the second turn needs `-t 1e30` and a seed found with
+  `run.c` (60).
 - Arguments stay UTF-8, as GNAT's `Ada.Command_Line` gives them (the
   user's choice). `run.c` on Windows gets the ANSI code page instead, so
   `text` cases with non-ASCII bytes compare against `bin/run_c_utf8.exe`
