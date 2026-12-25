@@ -19,7 +19,9 @@ it, then stop for the user's review before starting the next.
   `llamada_train`, `Trainer` or `Data`: `stories`, `windows`,
   `validation`, `training`; `Engine`, `Forward` or the kernels: nearly all), with
   `-Piece`, under both `alr build` and `alr build --release`; `prove`
-  only when a SPARK unit or `Math`'s contracts change. Say in the commit
+  only when a SPARK unit or `Math`'s contracts change (it keeps a proof
+  that passed until something the proof read changes, and says so;
+  `-Reprove` runs GNATprove regardless). Say in the commit
   which ran. Before closing a milestone, or every few pieces, run the
   whole `scripts/check.ps1`, `prove` included, in both builds, to catch
   what the scoping missed. The development build is slow (`forward`,

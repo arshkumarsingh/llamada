@@ -682,7 +682,11 @@ OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 o
   be proved. The float overflow checks of sums and products of
   activations, weights and gradients, which nothing bounds, are justified
   in the source instead, and their number (233) is pinned, so a new one
-  has to be added on purpose. The proofs rest on the contracts of `Llamada.Math`,
+  has to be added on purpose. A proof that passed is kept, per build
+  profile, for as long as what it read is the same: the sources GNATprove's
+  own `.ali` files list, the project and configuration files, the command
+  and the tools' versions. The piece then says it is the earlier proof;
+  `check.ps1 -Reprove` runs it again. The proofs rest on the contracts of `Llamada.Math`,
   which GNATprove trusts: `Sqrt` is non-negative, positive for a
   positive input, at least 1 for an input of at least 1, and at most
   2e19 (the largest float's root is about 1.84e19); `Pow`, on

@@ -69,12 +69,15 @@
 # AdamW update. Every check must be proved, except float overflow checks
 # justified in the source, whose number is pinned below. A step limit,
 # not a time limit, so the result does not depend on the machine's speed.
-# Needs alr; takes about half an hour.
+# Needs alr; takes about half an hour. A proof that passed is kept, and the
+# piece says so, until something it read changes (see Get-KeptProof);
+# -Reprove proves again regardless.
 #
 #   .\scripts\check.ps1                   # every piece
 #   .\scripts\check.ps1 -Piece kernels    # one piece
 #   .\scripts\check.ps1 -Piece gpu,tf32   # some, side by side
 #   .\scripts\check.ps1 -Jobs 1           # every piece, one at a time
+#   .\scripts\check.ps1 -Reprove          # every piece, no kept proof
 #   .\scripts\check.ps1 -Piece text -Llamada out\speed\proved\llamada.exe
 #                                         # "text" on another build
 #
@@ -94,7 +97,8 @@ param(
     [string]$Llamada = 'bin\llamada.exe',   # the program "text" runs
     [int]$Show = 10,  # mismatching lines to print per piece
     # pieces run at once when there are several (1: one after another)
-    [int]$Jobs = 4
+    [int]$Jobs = 4,
+    [switch]$Reprove  # "prove" runs GNATprove even if its last proof still holds
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -128,6 +132,7 @@ if ($Jobs -gt 1 -and $pieces.Count -gt 1) {
     }
     $common = @('-Checkpoint', $Checkpoint, '-Sequences', $Sequences, '-Tokenizer', $Tokenizer,
                 '-Data', $Data, '-Llamada', $Llamada, '-Show', $Show, '-Jobs', 1)
+    if ($Reprove) { $common += '-Reprove' }
     $base = Join-Path $env:TEMP 'llamada-jobs'
     New-Item -ItemType Directory -Force out | Out-Null
     $running = @{}; $times = @{}; $failedPieces = @()
@@ -565,6 +570,58 @@ function Test-Shapes {
 # here on purpose.
 $proveJustified = 233
 
+# A proof with nothing left unproved is recorded in
+# obj\<profile>\prove-passed.json (each profile has its own compiler
+# switches, so its own proof) with everything it read: the command, whose
+# --RTS names the run-time library's release; the versions of GNATprove and
+# its provers; ADAFLAGS, which config's switches take in; and the SHA-256 of
+# each source. Which sources is GNATprove's own account, the "D" lines of
+# the .ali files it leaves, not a list to keep in step here. It counts for
+# as long as all of that is the same; anything missing or unknown means
+# proving again.
+$proveUnits = 'llamada-kernel_proofs.adb', 'llamada-kernels.ads', 'llamada-optimizer.adb'
+$proveProject = 'llamada.gpr', 'llamada.adc', 'config\llamada_config.gpr'
+
+function Get-ProveHashes([string[]]$files) {
+    $hashes = @{}
+    foreach ($f in $files) {
+        $hashes[$f] = if (Test-Path -LiteralPath $f) {
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash
+        } else { 'absent' }
+    }
+    return $hashes
+}
+
+# The project's files the proof in $dir read, or nothing if they can't all
+# be told: a source found in neither the project nor the run-time library,
+# or no account of a unit that was to be proved.
+function Get-ProvedFiles([string]$dir, [string]$rts) {
+    $names = Get-ChildItem $dir -Recurse -Filter *.ali | Get-Content |
+        ForEach-Object { if ($_ -match '^D (?:"([^"]+)"|(\S+))') { Split-Path -Leaf "$($Matches[1])$($Matches[2])" } } |
+        Sort-Object -Unique
+    $files = @($proveProject)
+    foreach ($n in $names) {
+        $own = "src\$n", "config\$n", $n | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if ($own) { $files += $own }
+        elseif (-not (Test-Path -LiteralPath "$rts\adainclude\$n")) { return }
+    }
+    if ($proveUnits | Where-Object { "src\$_" -notin $files }) { return }
+    return $files | Sort-Object -Unique
+}
+
+# The recorded proof, if it was made with $about and its files are as they
+# were; otherwise nothing.
+function Get-KeptProof([string]$record, [hashtable]$about) {
+    if (-not (Test-Path $record)) { return }
+    try { $kept = Get-Content $record -Raw | ConvertFrom-Json } catch { return }
+    foreach ($k in $about.Keys) { if ($kept.$k -cne $about[$k]) { return } }
+    $files = @($kept.files.PSObject.Properties)
+    if (-not $files -or @($kept.counts).Count -ne 5) { return }
+    $now = Get-ProveHashes $files.Name
+    foreach ($f in $files) { if ($now[$f.Name] -ne $f.Value) { return } }
+    return $kept
+}
+
 function Test-Prove {
     if (-not (Get-Command alr -ErrorAction SilentlyContinue)) {
         Write-Host '  alr is not on the PATH'
@@ -577,11 +634,28 @@ function Test-Prove {
     $profile = [regex]::Match((Get-Content config/llamada_config.gpr -Raw),
                               'Build_Profile_Kind := "(\w+)"').Groups[1].Value
     $dir = "obj\$profile\gnatprove"
-    # Stale result files (of units since renamed) count in the summary.
-    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-    $command = "alr gnatprove -f -u llamada-kernel_proofs.adb -u llamada-kernels.ads -u llamada-optimizer.adb" +
+    $command = "alr gnatprove -f $(($proveUnits | ForEach-Object { "-u $_" }) -join ' ')" +
                " ""--RTS=$rts"" --mode=silver -j0 --prover=cvc5,altergo,z3 --steps=100000" +
                " --timeout=0 --checks-as-errors=on --report=fail --output=brief"
+    $record = "obj\$profile\prove-passed.json"
+    $tools = (cmd /c "alr gnatprove --version 2>nul") -join "`n"
+    $about = @{ command = $command; tools = $tools; adaflags = "$env:ADAFLAGS" }
+    $kept = if ($tools -and -not $Reprove) { Get-KeptProof $record $about }
+    if ($kept) {
+        $counts = @($kept.counts)
+        $bad = $counts[3] -ne $proveJustified
+        if ($bad) {
+            Write-Host ("  {0} justified in the proof of {1}, expected {2}" -f $counts[3], $kept.date, $proveJustified)
+        }
+        return @($bad, $counts, $kept.date)
+    }
+    Remove-Item $record -ErrorAction SilentlyContinue
+    # Before the proof, so that a file edited during its half hour isn't
+    # recorded as proved.
+    $before = Get-ProveHashes ($proveProject + @(Get-ChildItem src, config -Filter *.ad? |
+                                                 ForEach-Object { Join-Path $_.Directory.Name $_.Name }))
+    # Stale result files (of units since renamed) count in the summary.
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     cmd /c "$command > out\prove.log 2>&1"
     $code = $LASTEXITCODE
     $total = (Get-Content "$dir\gnatprove.out" -ErrorAction SilentlyContinue |
@@ -594,6 +668,17 @@ function Test-Prove {
     # Total, flow, provers, justified, unproved ("." for none).
     $counts = @(($total -replace '\(\d+%\)', '') -split '\s+' | Select-Object -Skip 1 |
                 Where-Object { $_ } | ForEach-Object { if ($_ -eq '.') { 0 } else { [int]$_ } })
+    # Recorded whatever the number justified: only the pin above judges it.
+    if ($tools -and $code -eq 0 -and $counts[4] -eq 0) {
+        $files = @(Get-ProvedFiles $dir $rts)
+        $after = Get-ProveHashes $files
+        if ($files -and -not ($files | Where-Object { $after[$_] -ne $before[$_] })) {
+            $about + @{ date = Get-Date -Format 'yyyy-MM-dd HH:mm'; counts = $counts; files = $after } |
+                ConvertTo-Json | Set-Content $record
+        } else {
+            Write-Host '  the proof is not kept: its sources changed during it, or could not all be told'
+        }
+    }
     $bad = ($code -ne 0) -or ($counts[4] -ne 0) -or ($counts[3] -ne $proveJustified)
     if ($bad) {
         Write-Host ("  gnatprove exit {0}; {1} unproved; {2} justified, expected {3}" -f
@@ -2328,14 +2413,15 @@ foreach ($p in $pieces) {
         continue
     }
     if ($p -eq 'prove') {
-        $bad, $counts = Test-Prove
+        $bad, $counts, $keptFrom = Test-Prove
         if ($bad) {
             Write-Host ("FAIL {0,-8} the kernels are not proved as pinned" -f $p)
             $failed++
         } else {
             $proved = $counts[1] + $counts[2]
-            Write-Host ("OK   {0,-8} {1} checks: {2} proved, {3} float overflow checks justified" -f
-                        $p, $counts[0], $proved, $counts[3])
+            $note = if ($keptFrom) { " (the proof of $keptFrom, nothing it read having changed; -Reprove runs it)" }
+            Write-Host ("OK   {0,-8} {1} checks: {2} proved, {3} float overflow checks justified{4}" -f
+                        $p, $counts[0], $proved, $counts[3], $note)
         }
         continue
     }
