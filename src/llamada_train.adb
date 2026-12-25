@@ -48,9 +48,10 @@ with Llamada.Training;
 --
 --  train.py's estimate_loss on the windows listed (Llamada.Evaluation):
 --  "window <k> start <s> loss <loss>" for each, then their mean and its
---  standard error.  --device=cuda (train.py's setting; llamada's default
---  is cpu, train.py's cuda) runs the forward passes and the loss on the
---  GPU; without a GPU it stops with a message.
+--  standard error.  The forward passes and the loss run on the GPU
+--  where there is one (train.py's device, cuda; a line on standard error
+--  says so), on the CPU without one; --device=cpu runs them on the CPU,
+--  --device=cuda on the GPU, and without a GPU it stops with a message.
 --
 --  -matmul says how the GPU's matmuls compute (Llamada.GPU.Precision):
 --  tf32x3, the default, on the tensor cores, at about float's accuracy
@@ -75,11 +76,12 @@ with Llamada.Training;
 --  weight_decay, beta1, beta2, grad_clip, decay_lr, warmup_iters,
 --  eval_interval, eval_iters, eval_only, always_save_checkpoint, out_dir,
 --  init_from (resume only: llamada starts from a checkpoint, not from
---  random weights), and device: cpu (llamada's default) or cuda
---  (train.py's), which runs the whole step (forward pass, loss, backward
---  pass) on the GPU, its matmuls as -matmul says (the CPU's output only
---  with -matmul exact).  It runs iterations 0 .. max_iters, as train.py
---  does, or the first n with -iters n (0 included).  Each iteration
+--  random weights), and device: cpu or cuda (train.py's default, and
+--  llamada's where there is a GPU, the CPU without one), which runs the
+--  whole step (forward pass, loss, backward pass) on the GPU, its matmuls
+--  as -matmul says (the CPU's output only with -matmul exact).  It runs
+--  iterations 0 .. max_iters, as train.py does, or the first n with
+--  -iters n (0 included).  Each iteration
 --  prints train.py's log line (its loss being the last micro-step's batch
 --  mean), and its times to standard error.
 --  With a validation shard and its windows (tinystories_ref.py windows),
@@ -193,8 +195,8 @@ procedure Llamada_Train is
    function Saved_Checkpoint return String is
      (Ada.Directories.Compose (Setting_Value ("out_dir", "out"), "ckpt.bin"));
 
-   --  train.py's device setting, the last --device= given: "cpu" (llamada's
-   --  default; train.py's is "cuda") or "cuda".
+   --  train.py's device setting, the last --device= given: "cpu" or
+   --  "cuda", or "" without one (Open_GPU's default).
    function Device return String is
       Key : constant String := "--device=";
    begin
@@ -212,8 +214,34 @@ procedure Llamada_Train is
             end;
          end if;
       end loop;
-      return "cpu";
+      return "";
    end Device;
+
+   --  Opens the GPU for the device asked for (Device), True where the run
+   --  goes on it: "cpu", the CPU; "cuda", the GPU, Llamada.CUDA.No_GPU
+   --  stopping the run without one; "", train.py's default, the GPU where
+   --  there is one (a line on standard error says so), else the CPU.
+   function Open_GPU (Asked : String) return Boolean is
+   begin
+      if Asked = "cpu" then
+         return False;
+      end if;
+      begin
+         Llamada.GPU.Open;
+      exception
+         when Llamada.CUDA.No_GPU =>
+            if Asked = "cuda" then
+               raise;
+            end if;
+            return False;
+      end;
+      if Asked = "" then
+         Put_Line
+           (Standard_Error,
+            "llamada_train: on the GPU (" & Llamada.CUDA.Device_Name & ")");
+      end if;
+      return True;
+   end Open_GPU;
 
    --  The GPU's matmuls, once it is open: -matmul's form, or by default
    --  3xTF32, or exact on a GPU without TF32 tensor cores.  With
@@ -334,8 +362,7 @@ procedure Llamada_Train is
       Llamada.Data.Read_Shards
         (Shard, Windows, Cfg.Seq_Len, Shards, Starts.all, Offsets, Ids);
       Engine.Load (Checkpoint, W);
-      if Device = "cuda" then
-         Llamada.GPU.Open;
+      if Open_GPU (Device) then
          Train.Upload (W, Device_W, GPU_Matmul);
          On := Device_W'Access;
       else
@@ -420,7 +447,7 @@ procedure Llamada_Train is
       package Long_IO is new Ada.Text_IO.Float_IO (Long_Float);
 
       Set     : Loop_Of.Settings;
-      Use_GPU : Boolean := False;  --  --device=cuda
+      Use_GPU : Boolean := False;  --  Open_GPU's answer
 
       --  One --name=value of the command line into Set.
       procedure Apply (S : String) is
@@ -485,10 +512,10 @@ procedure Llamada_Train is
             elsif Name = "always_save_checkpoint" then
                raise Setting_Error with
                  S & ": always_save_checkpoint is True or False";
-            elsif Name = "device" and then Value = "cpu" then
-               Use_GPU := False;
-            elsif Name = "device" and then Value = "cuda" then
-               Use_GPU := True;
+            elsif Name = "device"
+              and then (Value = "cpu" or else Value = "cuda")
+            then
+               null;  --  Device's, for Open_GPU
             elsif Name = "device" then
                raise Setting_Error with S & ": device is cpu or cuda";
             elsif Name = "out_dir" then
@@ -639,8 +666,8 @@ procedure Llamada_Train is
                Val_Starts.all, Val_Offsets, Val_Ids);
          end if;
          Tr.Allocate_Gradients (W, G);
+         Use_GPU := Open_GPU (Device);
          if Use_GPU then
-            Llamada.GPU.Open;
             Tr.Upload (W, Device_W, GPU_Matmul);
             On := Device_W'Access;
          else

@@ -1134,10 +1134,10 @@ function Test-Validation {
     if ($LASTEXITCODE) { Get-Content out\validation_py.err | ForEach-Object { Write-Host "  $_" }; return $none }
     [IO.File]::WriteAllText($first, ((@(Get-Content $windows) | Select-Object -First 3) -join "`n") + "`n")
     $single = Start-Process -PassThru -NoNewWindow -FilePath bin\llamada_train.exe `
-        -ArgumentList "eval $Checkpoint ""$shard"" ""$first"" -j 1" `
+        -ArgumentList "eval $Checkpoint ""$shard"" ""$first"" --device=cpu -j 1" `
         -RedirectStandardOutput out\validation_ada1.txt -RedirectStandardError out\validation_ada1.err
     $null = $single.Handle   # so that ExitCode is kept
-    cmd /c "bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$windows"" -j 8 > out\validation_ada.txt 2> out\validation_ada.err"
+    cmd /c "bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$windows"" --device=cpu -j 8 > out\validation_ada.txt 2> out\validation_ada.err"
     $code = $LASTEXITCODE
     $single.WaitForExit()
     if ($code) { Get-Content out\validation_ada.err | ForEach-Object { Write-Host "  $_" }; return $none }
@@ -1283,9 +1283,9 @@ $trainSettings = '--batch_size=2 --gradient_accumulation_steps=2 --max_iters=2 -
 $evalSettings = '--eval_interval=1 --eval_iters=2'
 $trainTol = @{ Loss = 2e-4; L2 = 1e-4; Max = 1e-3; Norm = 1e-4; Moved = 1e-2 }
 
-# $Extra: more of llamada_train's options for both runs (--device=cuda
-# for "tf32"); $Name: the runs' files' name.
-function Test-Training([string]$Extra = '', [string]$Name = 'training') {
+# $Extra: more of llamada_train's options for both runs (--device=cpu,
+# or --device=cuda for "tf32"); $Name: the runs' files' name.
+function Test-Training([string]$Extra = '--device=cpu', [string]$Name = 'training') {
     $none = @(1, 0, 0.0, 0.0)
     cmd /c "python -c ""import torch, numpy"" > nul 2>&1"
     if ($LASTEXITCODE) {
@@ -1667,7 +1667,7 @@ function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [s
         $rt = Join-Path $scratchDir "training_round$k"
         Remove-Item -Recurse -Force $rt -ErrorAction SilentlyContinue
         $count++
-        cmd /c "bin\llamada_train.exe train ""$mdl"" ""$Shard"" ""$Windows"" -iters 0 -save --out_dir=""$rt"" > nul 2> out\training_round.err"
+        cmd /c "bin\llamada_train.exe train ""$mdl"" ""$Shard"" ""$Windows"" --device=cpu -iters 0 -save --out_dir=""$rt"" > nul 2> out\training_round.err"
         if ($LASTEXITCODE) {
             Get-Content out\training_round.err | ForEach-Object { Write-Host "  $_" }
             Note "-iters 0 -save failed on $(Split-Path -Leaf $mdl)"; $script:badCount++
@@ -1754,7 +1754,7 @@ function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [s
     foreach ($c in $cases) {
         $why, $line, $words = $c
         $count++
-        cmd /c "bin\llamada_train.exe $line > out\training_refused.txt 2> out\training_refused.err"
+        cmd /c "bin\llamada_train.exe $line --device=cpu > out\training_refused.txt 2> out\training_refused.err"
         $code = $LASTEXITCODE
         $err = @(Get-Content out\training_refused.err)
         if ($code -ne 1 -or (Get-Item out\training_refused.txt).Length -ne 0 -or $err.Count -lt 1 -or
@@ -1826,7 +1826,7 @@ function Start-GPUBackward {
     foreach ($model in $models) {
         $m++
         foreach ($r in @(@("bin\llamada_dump.exe gradients $model $Sequences ""{0}\g""", 'grad'),
-                         @("bin\llamada_train.exe train $model $data -iters 2 -dump ""{0}"" -j 4", 'train'))) {
+                         @("bin\llamada_train.exe train $model $data --device=cpu -iters 2 -dump ""{0}"" -j 4", 'train'))) {
             $line, $name = $r
             $dir = Join-Path $scratchDir "gpu_m$m`_$name"
             New-Item -ItemType Directory -Force $dir | Out-Null
