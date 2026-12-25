@@ -37,7 +37,9 @@
 # llamada_train's training loop, two iterations of train.py's, against
 # model.py and torch, one task against three, and its saved checkpoints
 # (model.bin, which run.c reads, and ckpt.bin) and a resumed run against
-# one that wasn't stopped, byte for byte. They need the shard
+# one that wasn't stopped, byte for byte. Those two also check the device
+# eval and train pick (the GPU by default where there is one, saying so on
+# stderr; the CPU with --device=cpu or without one). They need the shard
 # (-Data; README: Training data). "windows" checks the windows training
 # reads across shards and passes over them against tinystories.py's own
 # PretokDataset, on small shards it makes.
@@ -1107,7 +1109,18 @@ function Test-Windows {
 # read from the stories above, pretokenized, with eight tasks; and at the
 # same time the first 2 with one task, the second on the activations the
 # first left, which must give the same lines, bit for bit. (A window takes
-# about a minute in a development build.)
+# about a minute in a development build.) Both run with --device=cpu. Then
+# where eval runs, as "text" checks llamada's device: no --device=cpu run
+# may say "llamada_train: on the GPU (...)" on stderr; on the first 2
+# windows, with exact matmuls, so that every device must print the
+# one-task run's bytes, --device=cuda tells whether there is a GPU (without
+# one it must say so); no --device must say that line where there is one
+# and nothing where there isn't (llamada_train says it only for the
+# default, so --device=cuda isn't held to it); and with every device hidden
+# (CUDA_VISIBLE_DEVICES=-1) no --device runs on the CPU, saying nothing,
+# while --device=cuda stops, exit 1, nothing on stdout, saying there is no
+# GPU.
+$gpuLine = '^llamada_train: on the GPU \('   # its line, as "training" reads it too
 # Its bound, fixed before the first comparison: each window's loss, and
 # their mean, within 2e-4 of model.py's, the "loss" piece's bound for a
 # sequence's mean loss, for the same reason: the same functions with sums
@@ -1190,7 +1203,54 @@ function Test-Validation {
             $bad++
         }
     }
-    return @($bad, $n, $worst)
+    # Where eval runs (above).
+    foreach ($e in 'out\validation_ada.err', 'out\validation_ada1.err') {
+        if (Select-String -Path $e -Pattern $gpuLine -Quiet) {
+            Write-Host "  eval --device=cpu ($e): said it ran on the GPU"; $bad++
+        }
+    }
+    $oneBytes = [IO.File]::ReadAllBytes((Join-Path $PWD 'out\validation_ada1.txt'))
+    $hide = 'set CUDA_VISIBLE_DEVICES=-1&& '
+    $gpu = $false; $probe = ''
+    foreach ($r in @(@('cuda', ' --device=cuda', ''), @('default', '', ''),
+                     @('hidden', '', $hide), @('hidden_cuda', ' --device=cuda', $hide))) {
+        $name, $dev, $h = $r
+        $what = "eval$(if ($dev) { $dev } else { ' (no --device)' })$(if ($h) { ' (no GPU visible)' })"
+        cmd /c "${h}bin\llamada_train.exe eval $Checkpoint ""$shard"" ""$first""$dev -matmul exact -j 2 > out\validation_$name.txt 2> out\validation_$name.err"
+        $code = $LASTEXITCODE
+        $out = [IO.File]::ReadAllBytes((Join-Path $PWD "out\validation_$name.txt"))
+        $err = @(Get-Content "out\validation_$name.err")
+        if ($name -eq 'hidden_cuda' -or ($name -eq 'cuda' -and $code)) {
+            # refused: every device hidden, or no GPU at all
+            if ($name -eq 'cuda') { $probe = $err -join ' ' }
+            if ($code -ne 1 -or $out.Length -ne 0 -or -not ($err -match '^llamada_train: no GPU: ')) {
+                Write-Host ("  {0}: exit {1}, {2} bytes on stdout, stderr '{3}'" -f $what, $code, $out.Length, ($err -join ' '))
+                $bad++
+            }
+            continue
+        }
+        if ($name -eq 'cuda') { $gpu = $true }
+        if ($code -or -not [Linq.Enumerable]::SequenceEqual([byte[]]$oneBytes, [byte[]]$out)) {
+            Write-Host "  ${what}: exit $code, not the bytes eval --device=cpu printed"
+            $err | ForEach-Object { Write-Host "    $_" }
+            $bad++
+        }
+        $said = [bool]($err -match $gpuLine)
+        if ($name -ne 'cuda' -and $said -ne ($gpu -and -not $h)) {
+            Write-Host ("  {0}: {1}" -f $what, $(if ($said) { 'said it ran on the GPU' } else {
+                "no 'llamada_train: on the GPU (...)' line on stderr, with a GPU" }))
+            $bad++
+        }
+    }
+    $note = if ($gpu) {
+        'with exact matmuls the same bytes by default, on the GPU (saying so on stderr), with --device=cuda, and' +
+        ' with no GPU visible, on the CPU (saying nothing; --device=cuda then refused); no --device=cpu run says' +
+        ' it is on the GPU'
+    } else {
+        "with exact matmuls the same bytes by default, on the CPU, saying nothing: no GPU ($probe);" +
+        ' --device=cuda refused, also with no GPU visible; no --device=cpu run says it is on the GPU'
+    }
+    return @($bad, $n, $worst, $note)
 }
 
 # The "training" piece: llamada_train train, train.py's training loop, on
@@ -1277,7 +1337,12 @@ function Test-Validation {
 # init_from=scratch, a checkpoint given with init_from=resume, an
 # evaluation setting without validation data, and training or validation
 # windows fewer than an evaluation reads must each be refused with its own
-# line of llamada_train's.
+# line of llamada_train's. And train's device, as "validation" checks
+# eval's: the checkpoint saved untouched (-iters 0) with --device=cuda,
+# where there is a GPU (refused, saying so, without one), and with no
+# --device, which must say "llamada_train: on the GPU (...)" on stderr
+# where there is a GPU and nothing where there isn't; no --device=cpu
+# round trip may say it.
 $trainSettings = '--batch_size=2 --gradient_accumulation_steps=2 --max_iters=2 --warmup_iters=0 --grad_clip=12.0'
 # An evaluation at every iteration, two batches of each split.
 $evalSettings = '--eval_interval=1 --eval_iters=2'
@@ -1654,8 +1719,9 @@ function Get-BytesHash($Parts, [long]$Zeros = 0) {
 }
 
 # "training"'s own cases of -save and --init_from=resume (Test-Training):
-# a model saved untouched, tied and untied, and twelve resumes or starts
-# that must be refused. Returns how many it compared.
+# a model saved untouched, tied and untied, then by default and with
+# --device=cuda (train's device), and twelve resumes or starts that must
+# be refused. Returns how many it compared.
 function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [string]$ValWindows) {
     $count = 0
     $models = @($Checkpoint)
@@ -1673,6 +1739,9 @@ function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [s
             Note "-iters 0 -save failed on $(Split-Path -Leaf $mdl)"; $script:badCount++
             continue
         }
+        if (Select-String -Path out\training_round.err -Pattern $gpuLine -Quiet) {
+            Note "--device=cpu -iters 0 -save on $(Split-Path -Leaf $mdl): said it ran on the GPU"; $script:badCount++
+        }
         $ck = [IO.File]::ReadAllBytes((Resolve-Path $mdl))
         $heads = [BitConverter]::ToInt32($ck, 12); $seq = [BitConverter]::ToInt32($ck, 24)
         $rope = [long]$seq * ([BitConverter]::ToInt32($ck, 0) / $heads) * 4
@@ -1687,6 +1756,39 @@ function Test-SavedForms([string]$Shard, [string]$Windows, [string]$ValShard, [s
         if ($k -gt 1) { Remove-Item -Recurse -Force $rt -ErrorAction SilentlyContinue }
     }
     Remove-Item -Force $untied -ErrorAction SilentlyContinue
+    # Where train runs, from its own call to Open_GPU, as "validation"
+    # checks eval's: the checkpoint saved untouched with --device=cuda,
+    # which tells whether there is a GPU (without one it must be refused,
+    # saying so), and with no --device, which must say "llamada_train: on
+    # the GPU (...)" on stderr where there is one and nothing where there
+    # isn't. (The --device=cpu round trips above must not say it.)
+    $gpu = $false
+    $rt = Join-Path $scratchDir 'training_device'
+    foreach ($dev in ' --device=cuda', '') {
+        Remove-Item -Recurse -Force $rt -ErrorAction SilentlyContinue
+        $what = "-iters 0 -save$(if ($dev) { $dev } else { ', no --device' })"
+        $count++
+        cmd /c "bin\llamada_train.exe train $Checkpoint ""$Shard"" ""$Windows""$dev -iters 0 -save --out_dir=""$rt"" > nul 2> out\training_device.err"
+        $code = $LASTEXITCODE
+        $err = @(Get-Content out\training_device.err)
+        if ($dev -and $code) {
+            if ($code -ne 1 -or -not ($err -match '^llamada_train: no GPU: ')) {
+                Note "${what}: status $code, $($err -join ' / ')"; $script:badCount++
+            }
+            continue
+        }
+        if ($dev) { $gpu = $true }
+        if ($code) { Note "${what}: status $code, $($err -join ' / ')"; $script:badCount++; continue }
+        $said = [bool]($err -match $gpuLine)
+        if (-not $dev -and $said -ne $gpu) {
+            Note "${what}: $(if ($said) { 'said it ran on the GPU, with none' } else { "no 'llamada_train: on the GPU (...)' line on stderr, with a GPU" })"
+            $script:badCount++
+        }
+        if ((Get-FileHash -Algorithm SHA256 (Join-Path $rt 'model.bin')).Hash -ne (Get-FileHash -Algorithm SHA256 $Checkpoint).Hash) {
+            Note "${what}: model.bin is not the checkpoint, byte for byte"; $script:badCount++
+        }
+    }
+    Remove-Item -Recurse -Force $rt -ErrorAction SilentlyContinue
     # Refused, each with its own one line of llamada_train's (the run's
     # settings valid, so that nothing else refuses it): no ckpt.bin; a
     # truncated one; run.c's checkpoint as one; one of version 1 (no
@@ -2113,23 +2215,24 @@ foreach ($p in $pieces) {
                        " where train.py does (always_save_checkpoint, an improvement, an equal loss, eval_interval," +
                        " eval_only, at iteration 0 only); saved and resumed, the same bits as one run, model.bin the trained weights in" +
                        " run.c's format (run.c prints what llamada does from it), a model saved untouched its own" +
-                       " file (tied and untied), and twelve bad starts refused"
+                       " file (tied and untied; on the GPU by default, saying so, where there is one, and never" +
+                       " with --device=cpu), and twelve bad starts refused"
             Write-Host ($message -f $p, $n, $worst, $moved)
         }
         continue
     }
     if ($p -eq 'validation') {
-        $bad, $n, $worst = Test-Validation
+        $bad, $n, $worst, $note = Test-Validation
         if ($bad -and -not $n) {
             Write-Host ("FAIL {0,-8} no comparison: a program failed (above)" -f $p)
             $failed++
         } elseif ($bad) {
-            Write-Host ("FAIL {0,-8} {1} lines outside the bound or different" -f $p, $bad)
+            Write-Host ("FAIL {0,-8} {1} lines outside the bound or different, or runs on the wrong device (above)" -f $p, $bad)
             $failed++
         } else {
             $message = "OK   {0} {1} window losses and their mean within {2:0.0e+0} of model.py's;" +
-                       " one task gives the same bits as eight"
-            Write-Host ($message -f $p, $n, $worst)
+                       " one task gives the same bits as eight; {3}"
+            Write-Host ($message -f $p, $n, $worst, $note)
         }
         continue
     }

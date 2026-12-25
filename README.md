@@ -61,7 +61,8 @@ All seven milestones are done (see "Milestones").
   tensor cores (3xTF32) an iteration ran about ten times faster (timed
   once), within the CPU's tolerances of float64 (evaluations within
   1.7e-7). Generation and chat run there by default, a position at a
-  time, with `run.c`'s output (`--device=cpu` keeps them on the CPU).
+  time, with `run.c`'s output (`--device=cpu` keeps them on the CPU), and
+  so do `llamada_train`'s `train` and `eval`, in 3xTF32.
 
 ```text
 > bin\llamada models\stories15M.bin -z ref\llama2.c\tokenizer.bin -t 0
@@ -85,8 +86,8 @@ OK   gradients 168 gradient tensors within tolerance of float64 autograd (worst 
 OK   optimizer 470 learning rates, norms and tensors within bounds of torch in float64 (worst at 0.76 of its bound); torch's own float32 AdamW at 0.73
 OK   stories  312 stories, 65065 ids match run.c's encode() byte for byte, with 1 and 8 tasks
 OK   windows  400 windows over 132 readings of 49 shards (past two passes) read as tinystories.py's own PretokDataset yields them, byte for byte; a list made from data26 alone the start of one made from the folder; a count past the shards there refused, and seven bad shard folders and files
-OK   validation 8 window losses and their mean within 1.2e-5 of model.py's; one task gives the same bits as eight
-OK   training 625 losses, gradients, norms, rates, steps and evaluations of two iterations within bounds of model.py and torch in float64 (worst at 0.87 of its bound); the step moved the gradient 9.1e-1; one task gives the same bits as three; evaluated and saved where train.py does (always_save_checkpoint, an improvement, an equal loss, eval_interval, eval_only, at iteration 0 only); saved and resumed, the same bits as one run, model.bin the trained weights in run.c's format (run.c prints what llamada does from it), a model saved untouched its own file (tied and untied), and twelve bad starts refused
+OK   validation 8 window losses and their mean within 1.2e-5 of model.py's; one task gives the same bits as eight; with exact matmuls the same bytes by default, on the GPU (saying so on stderr), with --device=cuda, and with no GPU visible, on the CPU (saying nothing; --device=cuda then refused); no --device=cpu run says it is on the GPU
+OK   training 627 losses, gradients, norms, rates, steps and evaluations of two iterations within bounds of model.py and torch in float64 (worst at 0.87 of its bound); the step moved the gradient 9.1e-1; one task gives the same bits as three; evaluated and saved where train.py does (always_save_checkpoint, an improvement, an equal loss, eval_interval, eval_only, at iteration 0 only); saved and resumed, the same bits as one run, model.bin the trained weights in run.c's format (run.c prints what llamada does from it), a model saved untouched its own file (tied and untied; on the GPU by default, saying so, where there is one, and never with --device=cpu), and twelve bad starts refused
 OK   generate 598 lines match run.c bit for bit
 OK   sample   77 lines match run.c bit for bit
 OK   decode   32000 lines match run.c bit for bit
@@ -426,7 +427,15 @@ OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 o
   and their mean must be within 2e-4 of `model.py`'s, the `loss` piece's
   bound, fixed before the first comparison. Meanwhile the first two
   windows run again with one task, the second on the activations the
-  first left, and must give the same lines bit for bit.
+  first left, and must give the same lines bit for bit. Both run with
+  `--device=cpu`. Then where `eval` runs, as `text` checks `llamada`'s
+  device: no `--device=cpu` run may say `llamada_train: on the GPU (...)`
+  on stderr; on those two windows with exact matmuls, so that every
+  device must print the one-task run's bytes, `--device=cuda` tells
+  whether there is a GPU, no `--device` must say that line where there is
+  one and nothing where there isn't, and with every device hidden
+  (`CUDA_VISIBLE_DEVICES=-1`) no `--device` runs on the CPU, saying
+  nothing, while `--device=cuda` stops, exit 1, saying there is no GPU.
 - **The training loop, against model.py and torch.** The `training`
   piece runs `llamada_train train` on windows of those stories, as
   `train.py`'s training batches would read them from its first training
@@ -478,7 +487,15 @@ OK   tf32     10990076 elements of 20 cases within their bounds (worst at 0.14 o
   iteration 1's moments, and no `.tmp` file left. The `tf32` piece does
   the same on the tensor cores. Then a model saved untouched (`-iters 0
   -save`) must write back the file it came from, tied and untied, its
-  `ckpt.bin` the count 0, those bytes and zero moments. And twelve starts
+  `ckpt.bin` the count 0, those bytes and zero moments; so must
+  `--device=cuda` where there is a GPU, and no `--device`, which must say
+  `llamada_train: on the GPU (...)` on stderr where there is one and
+  nothing where there isn't (train's own call into the device choice;
+  the `--device=cpu` runs never say it). Four mutations each fail these
+  device checks: the line dropped, `--device=cpu` read as the default
+  (in `training` only through the line), no fallback without a GPU
+  (`validation`'s hidden run), and `train`'s own call defaulting to the
+  CPU (`training` alone). And twelve starts
   must each be refused with its own line of `llamada_train`'s, the run's
   settings otherwise valid: no `ckpt.bin`, a truncated one, `run.c`'s
   checkpoint as one, one of version 1 (no `best_val_loss`), one whose
@@ -1211,7 +1228,7 @@ python -I tools\tinystories_ref.py stories $d\data00.json $d\data00.stories
 bin\llamada_train pretokenize models\stories15M.bin ref\llama2.c\tokenizer.bin $d\data00.stories $d\data00.bin
 python -I tools\tinystories_ref.py windows $d\data00.bin 12800 $d\val_windows.txt
 alr build --release   # eval: a development build takes about a minute a window
-bin\llamada_train eval models\stories15M.bin $d\data00.bin $d\val_windows.txt
+bin\llamada_train eval models\stories15M.bin $d\data00.bin $d\val_windows.txt --device=cpu
 ```
 
 The archive is 1,608,001,638 bytes, SHA-256 `26cf7605aca15bc4ea6fa637256400d9d01317b28ed296172b2d1dd160cd7699`
@@ -1228,8 +1245,14 @@ their mean, as `train.py`'s `estimate_loss` does. Both run in Ada tasks,
 one per processor unless `-j` says otherwise, with the same output
 whatever the number.
 
-With `--device=cuda`, `eval` runs its forward passes and the loss on the
-GPU and prints the same bytes. When only the matmuls ran there, it ran
+Where there is an NVIDIA GPU, `eval` runs its forward passes and the
+loss there by default, as `train` runs its whole step, the way
+`train.py` (whose `device` is `cuda`) and `llamada` do; a line on stderr
+says so (`llamada_train: on the GPU (...)`, printed only when no
+`--device` is given). Without one both run on the CPU. `--device=cpu`
+keeps them on the CPU, and `--device=cuda` insists on the GPU. There
+the matmuls are 3xTF32 unless `-matmul exact` is given, and only exact
+ones print the CPU's bytes. When only the matmuls ran there, it ran
 once on those 12,800 windows: every window's loss and the mean matched
 the CPU run's, in 817 seconds with 32 tasks against its 87
 minutes with 24 (one rough figure). Where a window's time went, timed
@@ -1265,7 +1288,7 @@ foreach ($n in 'data26', 'data24') {
   bin\llamada_train pretokenize models\stories15M.bin ref\llama2.c\tokenizer.bin $d\$n.stories $d\$n.bin
 }
 python -I tools\tinystories_ref.py train-windows $d\data26.bin 512 $d\train_windows.txt
-bin\llamada_train train models\stories15M.bin $d\data26.bin $d\train_windows.txt --learning_rate=5e-5 --warmup_iters=10 --max_iters=1000 -iters 1
+bin\llamada_train train models\stories15M.bin $d\data26.bin $d\train_windows.txt --learning_rate=5e-5 --warmup_iters=10 --max_iters=1000 --device=cpu -iters 1
 ```
 
 (`data26` and `data24`: 20,668,097 and 20,612,077 ids, 80,733 and 80,514
