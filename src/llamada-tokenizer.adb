@@ -1,5 +1,6 @@
 with Ada.Containers.Generic_Array_Sort;
 with Ada.Streams.Stream_IO;
+with Ada.Unchecked_Deallocation;
 with Interfaces;
 
 package body Llamada.Tokenizer is
@@ -9,6 +10,12 @@ package body Llamada.Tokenizer is
 
    --  str_lookup's answer when a string is not in the vocabulary.
    Not_Found : constant := -1;
+
+   --  Encode's lookups of adjacent pairs: an id, or Not_Found.
+   type Pair_Ids is array (Natural range <>) of Integer;
+   type Pair_Ids_Access is access Pair_Ids;
+   procedure Free is new Ada.Unchecked_Deallocation
+     (Pair_Ids, Pair_Ids_Access);
 
    --  run.c's pieces are C strings, which end at the first NUL byte.  So
    --  "<0x00>" decodes to the empty string, not to one NUL.
@@ -207,43 +214,85 @@ package body Llamada.Tokenizer is
       --  Merge the best adjacent pair until none is in the vocabulary.
       --  Pairs are the stored pieces side by side, BOS included (a byte
       --  token contributes its text, "<0x0A>", not the byte).
-      loop
-         declare
-            Best_Score : Real := -1.0E10;
-            Best_Id    : Integer := Not_Found;
-            Best_Idx   : Integer := -1;
+      --
+      --  run.c looks every pair up again in every round, which makes a
+      --  story cost about the square of its length.  Ids (I) keeps the
+      --  lookup of pair (I, I + 1) instead.  A merge at Best_Idx changes
+      --  only the two pairs that hold the merged token, Best_Idx - 1 and
+      --  Best_Idx, which are looked up again; every later pair is the
+      --  same two tokens one place down, so its id moves down with them.
+      --  Ids is then what run.c's lookups would give, and the scan over
+      --  it is run.c's (the same order, the same -1e10 start, strictly
+      --  greater), so each round merges the pair run.c merges and the
+      --  tokens are run.c's.  On the heap: one Integer a token, for text
+      --  of any length.
+      declare
+         Ids : Pair_Ids_Access := new Pair_Ids (0 .. N - 2);
+
+         --  run.c's lookup of pair (I, I + 1).
+         function Pair_Id (I : Natural) return Integer is
+            A : String renames T.Pieces (Tokens (F + I)).all;
+            B : String renames T.Pieces (Tokens (F + I + 1)).all;
+            L : constant Natural := A'Length + B'Length;
          begin
-            for I in 0 .. N - 2 loop
-               declare
-                  A  : String renames T.Pieces (Tokens (F + I)).all;
-                  B  : String renames T.Pieces (Tokens (F + I + 1)).all;
-                  L  : constant Natural := A'Length + B'Length;
-                  Id : Integer;
-               begin
-                  Pair (1 .. A'Length) := A;
-                  Pair (A'Length + 1 .. L) := B;
-                  Id := Lookup (T, Pair (1 .. L));
-                  --  Strictly greater: of equal scores, the leftmost
-                  --  pair wins.
-                  if Id /= Not_Found and then T.Scores (Id) > Best_Score
-                  then
-                     Best_Score := T.Scores (Id);
-                     Best_Id := Id;
-                     Best_Idx := I;
-                  end if;
-               end;
-            end loop;
+            Pair (1 .. A'Length) := A;
+            Pair (A'Length + 1 .. L) := B;
+            return Lookup (T, Pair (1 .. L));
+         end Pair_Id;
+      begin
+         for I in 0 .. N - 2 loop
+            Ids (I) := Pair_Id (I);
+         end loop;
+         loop
+            declare
+               Best_Score : Real := -1.0E10;
+               Best_Id    : Integer := Not_Found;
+               Best_Idx   : Integer := -1;
+            begin
+               for I in 0 .. N - 2 loop
+                  declare
+                     Id : constant Integer := Ids (I);
+                  begin
+                     --  Strictly greater: of equal scores, the leftmost
+                     --  pair wins.
+                     if Id /= Not_Found and then T.Scores (Id) > Best_Score
+                     then
+                        Best_Score := T.Scores (Id);
+                        Best_Id := Id;
+                        Best_Idx := I;
+                     end if;
+                  end;
+               end loop;
 
-            exit when Best_Idx = -1;
+               exit when Best_Idx = -1;
 
-            --  The pair becomes one token; the rest shift down by one.
-            Tokens (F + Best_Idx) := Best_Id;
-            for I in Best_Idx + 1 .. N - 2 loop
-               Tokens (F + I) := Tokens (F + I + 1);
-            end loop;
-            N := N - 1;
-         end;
-      end loop;
+               --  The pair becomes one token; the rest shift down by one,
+               --  and so do the pairs after it.
+               Tokens (F + Best_Idx) := Best_Id;
+               for I in Best_Idx + 1 .. N - 2 loop
+                  Tokens (F + I) := Tokens (F + I + 1);
+               end loop;
+               for I in Best_Idx + 1 .. N - 3 loop
+                  Ids (I) := Ids (I + 1);
+               end loop;
+               N := N - 1;
+
+               --  The merged token's pairs, with its left and right
+               --  neighbours, where it has them.
+               if Best_Idx > 0 then
+                  Ids (Best_Idx - 1) := Pair_Id (Best_Idx - 1);
+               end if;
+               if Best_Idx < N - 1 then
+                  Ids (Best_Idx) := Pair_Id (Best_Idx);
+               end if;
+            end;
+         end loop;
+         Free (Ids);
+      exception
+         when others =>
+            Free (Ids);
+            raise;
+      end;
 
       --  EOS goes on after merging, so it never merges.
       if Add_EOS then

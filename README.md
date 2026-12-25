@@ -1277,9 +1277,10 @@ with 24 tasks, in a release build. The windows vary from 0.54 to 2.86.
 Training reads `train.py`'s training split. Its batches come from the
 49 training shards in an order Python's `random` picks, `data26` first,
 then `data24`, `data20`, `data12`, `data05`, ...; only those two are
-unpacked so far. A shard takes about 6 minutes to pretokenize with 32
-tasks (`data26`: 340 seconds in a release build; `data24`: 370), and
-holds about 80,700 windows, 157 iterations of `train.py`'s 512:
+unpacked so far. A shard took about 6 minutes to pretokenize with 32
+tasks (`data26`: 340 seconds in a release build; `data24`: 370), before
+`Encode` kept its lookups (see "Things that bite"), and holds about
+80,700 windows, 157 iterations of `train.py`'s 512:
 
 ```powershell
 tar -xzf C:\llamada-data\TinyStories_all_data.tar.gz -C C:\llamada-data\TinyStories_all_data ./data26.json ./data24.json
@@ -2043,10 +2044,15 @@ as UTF-8, so `-i "café"` means `café` (see "Things that bite" for how
 - **`encode()` is slow on whole stories.** Each merge scans every
   adjacent pair and looks the merged piece up, so a story costs about the
   square of its length: `run.c`'s `encode()` takes about 60 ms a story,
-  100 minutes for one shard on one thread. llamada's `Encode` is the same
-  algorithm (it must give the same ids), so `pretokenize` runs it in
-  tasks: the validation shard took 503 s with 32 tasks in a development
-  build.
+  100 minutes for one shard on one thread. llamada's `Encode` did the
+  same at first (the validation shard took 503 s with 32 tasks in a
+  development build). It now keeps each pair's lookup and, after a
+  merge, looks up only the merged token's two pairs; the scan for the
+  best pair is unchanged, so the ids stay `run.c`'s (piece `stories`).
+  `pretokenize` got 28 to 46 times faster in release builds, with
+  `run.c`'s ids from both (1,000 stories with one task: 57 s before,
+  1.2 to 1.9 s after; 4,000 with 32 tasks: 16 to 18 s, 0.5 s; one
+  round against the old build, each run twice).
 - **An exception ends an Ada task silently.** A task that raises just
   stops, and whoever waits for it never hears why. `Parallel_For` catches
   the first exception in any task, hands out no more items, and raises it
