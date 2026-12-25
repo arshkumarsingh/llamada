@@ -212,9 +212,14 @@ it, then stop for the user's review before starting the next.
   loaded at run time (`Llamada.CUDA`): no program may need it to start,
   and the `gpu` piece skips without it (the user's choice). The matmuls
   also run on the tensor cores in 3xTF32 (`GPU.TF32x3`, set per
-  `Workspace` from `Device_Weights`): `llamada_train`'s default with
-  `--device=cuda` (the user's choice), so every bit-for-bit GPU run in
-  `check.ps1` passes `-matmul exact`. Piece `tf32` holds each element
+  `Workspace` from `Device_Weights`): `llamada_train`'s default on the
+  GPU (the user's choice), so every bit-for-bit GPU run in `check.ps1`
+  passes `-matmul exact`. `llamada_train`'s `train` and `eval` run on the
+  GPU by default where there is one, the CPU without one (stderr:
+  `llamada_train: on the GPU (...)`, only when no `--device` is given),
+  so `check.ps1`'s CPU runs pass `--device=cpu`; `validation` and
+  `training` check the default's device by that line, and the fallback
+  with `CUDA_VISIBLE_DEVICES=-1`. Piece `tf32` holds each element
   within a bound derived beside `Dump_TF32`'s `Bound`, against the CPU's
   kernels, and whole passes to the CPU path's own tolerances of float64
   (`$gradTol`, `$trainTol`), not looser ones (the user's choice). The
